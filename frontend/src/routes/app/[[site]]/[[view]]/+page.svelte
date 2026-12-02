@@ -1405,7 +1405,7 @@
             <div>
               <span class="label"><Users size={15} aria-hidden="true" /> Visitors</span>
               <strong>{summariesPending ? '—' : compactNumber(totals.visitors)}</strong>
-              {#if !summariesPending}<ChangeBadge change={totals.change} label={compareText(range)} />{/if}
+              {#if !summariesPending}<ChangeBadge change={totals.change} label={compareText(range, today)} />{/if}
             </div>
             <div>
               <span class="label"><FileText size={15} aria-hidden="true" /> Page views</span>
@@ -1493,9 +1493,9 @@
           <article class="metric-card featured">
             <div><small>Visitors</small><Users size={17} aria-hidden="true" /></div>
             <strong>{overview.visitors.toLocaleString()}</strong>
-            <ChangeBadge change={overview.change} label={compareText(range)} />
+            <ChangeBadge change={overview.change} label={compareText(range, today)} />
             {#if overview.previousVisitors !== undefined}
-              <span class="metric-note">{overview.previousVisitors.toLocaleString()} {compareText(range)}</span>
+              <span class="metric-note">{overview.previousVisitors.toLocaleString()} {compareText(range, today)}</span>
             {/if}
           </article>
           <article class="metric-card">
@@ -1539,10 +1539,10 @@
             </div>
             <div class="legend" aria-hidden="true">
               <span><i class="visitors"></i>Visitors</span><span><i class="views"></i>Page views</span
-              >{#if overview.hourly}<span><i class="previous"></i>Visitors {compareText(range).replace(' at this time', '').replace('vs. ', '')}</span>{/if}
+              >{#if overview.hourly}<span><i class="previous"></i>Visitors {compareText(range, today).replace(' at this time', '').replace('vs. ', '')}</span>{/if}
             </div>
           </div>
-          <TrafficChart trend={overview.trend} hourly={overview.hourly} compareLabel={compareText(range).replace(' at this time', '')} />
+          <TrafficChart trend={overview.trend} hourly={overview.hourly} compareLabel={compareText(range, today).replace(' at this time', '')} />
         </section>
         <div class="two-col">
           <ReportTable

@@ -196,8 +196,30 @@ describe('date range picker', () => {
     await fireEvent.click(day(/December 1, 2026/));
     const previous = screen.getByRole('button', { name: 'Previous month' });
     for (let i = 0; i < 20 && !(previous as HTMLButtonElement).disabled; i++) await fireEvent.click(previous);
-    // The earliest end within 367 days is December 1, 2025.
-    expect(screen.getAllByRole('grid').map((grid) => grid.getAttribute('aria-label'))).toEqual(['December 2025', 'January 2026']);
-    expect(day(/December 1, 2025/)).toHaveAttribute('tabindex', '0');
+    // The earliest end within 367 days is November 30, 2025.
+    expect(screen.getAllByRole('grid').map((grid) => grid.getAttribute('aria-label'))).toEqual(['November 2025', 'December 2025']);
+    expect(day(/November 30, 2025/)).toBeEnabled();
+    expect(day(/November 29, 2025/)).toBeDisabled();
+    const stops = document.querySelectorAll<HTMLButtonElement>('[data-date][tabindex="0"]');
+    expect(stops).toHaveLength(1);
+    expect(stops[0]).toBeEnabled();
+  });
+
+  it('brings the start back into view when the end is cleared', async () => {
+    setup('today');
+    const previous = screen.getByRole('button', { name: 'Previous month' });
+    for (let i = 0; i < 20; i++) await fireEvent.click(previous);
+    await fireEvent.change(screen.getByLabelText('End date'), { target: { value: '' } });
+    expect(screen.getAllByRole('grid').map((grid) => grid.getAttribute('aria-label'))).toEqual(['November 2026', 'December 2026']);
+    expect(day(/December 1, 2026/)).toHaveAttribute('tabindex', '0');
+  });
+
+  it('lets the next click start over when a cleared end leaves an unpickable start', async () => {
+    const onchange = setup('2030-01-01..2030-01-02');
+    await fireEvent.change(screen.getByLabelText('End date'), { target: { value: '' } });
+    expect(screen.getByLabelText('Start date')).toHaveValue('');
+    await fireEvent.click(day(/November 10, 2026/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(onchange).toHaveBeenCalledWith('2026-11-10..2026-11-10');
   });
 });

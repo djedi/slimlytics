@@ -196,6 +196,15 @@
       // A cleared field clears its end of the range, so Apply never uses a date no longer shown.
       if (which === 'start') start = null;
       else end = null;
+      // The start left behind becomes the anchor for picking an end: bring it into view, or
+      // drop it when it cannot be picked at all (so the next click starts a new range).
+      if (start && (start > today || start < EARLIEST_DATE)) {
+        start = null;
+        syncFields();
+      } else if (start) {
+        cursor = start;
+        showMonth(start);
+      }
       return;
     }
     if (!isDate(value)) return;

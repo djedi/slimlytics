@@ -112,6 +112,9 @@ describe('dashboard routes', () => {
     expect(compareOptions(day).map((option) => option.value)).toEqual(['previous', 'week']);
     expect(compareText({ period: day, compare: 'previous' })).toBe('vs. the day before');
     expect(compareText({ period: day, compare: 'week' })).toBe('vs. same day last week');
+    // Today picked on the calendar is still in progress, like the Today shortcut.
+    expect(compareText({ period: day, compare: 'previous' }, '2026-11-03')).toBe('vs. the day before at this time');
+    expect(compareText({ period: day, compare: 'previous' }, '2026-11-04')).toBe('vs. the day before');
     expect(rangeKey({ period: day, compare: 'week' })).toBe('2026-11-03..2026-11-03:week');
   });
 

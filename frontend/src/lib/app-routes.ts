@@ -140,10 +140,15 @@ export function compareOptions(period: Period): readonly { value: Compare; label
   if (isSingleDay(period)) return [{ value: 'previous', label: 'vs. the day before' }, { value: 'week', label: 'vs. same day last week' }];
   return [{ value: 'previous', label: 'vs. previous period' }];
 }
-/** What a range's change badges compare against, e.g. "vs. yesterday at this time". */
-export function compareText({ period, compare }: DateRange) {
+/**
+ * What a range's change badges compare against, e.g. "vs. yesterday at this time". While the
+ * day is in progress (Today, or today picked on the calendar) the API cuts the comparison off
+ * at the same time of day, so the text says so.
+ */
+export function compareText({ period, compare }: DateRange, today = viewerToday()) {
   const earlier = compare === 'week' ? 'same day last week' : period === 'today' ? 'yesterday' : isSingleDay(period) ? 'the day before' : 'previous period';
-  return `vs. ${earlier}${period === 'today' ? ' at this time' : ''}`;
+  const inProgress = period === 'today' || (isCustomPeriod(period) && isSingleDay(period) && customDates(period).from === today);
+  return `vs. ${earlier}${inProgress ? ' at this time' : ''}`;
 }
 /** A stable key for caching data loaded for a range. */
 export function rangeKey(range: DateRange) { return `${range.period}:${range.compare}`; }
