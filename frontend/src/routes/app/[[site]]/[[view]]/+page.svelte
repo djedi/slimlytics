@@ -353,7 +353,11 @@
       source?.close();
       site = null;
       view = 'rollup';
+      // A site load still in flight no longer owns the spinner or the error banner.
+      viewLoads++;
+      latestViewWindow = '';
       if (sitesRange !== rangeKey(range)) await loadSites();
+      else loading = false;
       return;
     }
     const next = sites.find((item) => item.id === siteId);
@@ -536,6 +540,8 @@
   }
   let latestViewWindow = '';
   let viewRequests = 0;
+  /** The request that began the current window. */
+  let viewWindowStart = 0;
   /** The newest request whose results reached the screen, for `latestViewWindow`. */
   let appliedViewRequest = 0;
   async function refreshViewQuietly(resetStream = false) {
@@ -551,12 +557,17 @@
     const period = customPeriod(span.from, span.to);
     const requestedWindow = `${loaded.id} ${loaded.view} ${loaded.range} ${period}`;
     const request = ++viewRequests;
-    if (latestViewWindow !== requestedWindow) appliedViewRequest = 0;
+    // Leaving a window and coming back starts it afresh: requests from the earlier visit stay
+    // obsolete even though their key matches again.
+    if (latestViewWindow !== requestedWindow) {
+      viewWindowStart = request;
+      appliedViewRequest = 0;
+    }
     latestViewWindow = requestedWindow;
     /** Claims the screen for this response unless it is superseded or older than what is shown. */
     const current = () => {
       if (latestViewWindow !== requestedWindow || site?.id !== loaded.id || view !== loaded.view || rangeKey(range) !== loaded.range) return false;
-      if (request < appliedViewRequest) return false;
+      if (request < viewWindowStart || request < appliedViewRequest) return false;
       appliedViewRequest = request;
       return true;
     };
@@ -1347,12 +1358,7 @@
           <h1>{site ? (nav.find((item) => item.id === view)?.label ?? 'Overview') : 'All sites'}</h1>
         </div>
         <div class="top-actions">
-          <DateRangePicker
-            period={range.period}
-            {today}
-            onchange={(period) => changeRange({ ...range, period })}
-          />
-          {#if isSingleDay(range.period)}
+          {#snippet compareControl()}
             <label class="date-picker compare-picker"
               ><span class="sr-only">Compare with</span><select
                 value={range.compare}
@@ -1360,7 +1366,14 @@
                 >{#each compareOptions(range.period) as option}<option value={option.value}>{option.label}</option>{/each}</select
               ></label
             >
-          {/if}
+          {/snippet}
+          <DateRangePicker
+            period={range.period}
+            {today}
+            onchange={(period) => changeRange({ ...range, period })}
+            narrowExtra={isSingleDay(range.period) ? compareControl : undefined}
+          />
+          {#if isSingleDay(range.period)}{@render compareControl()}{/if}
           <button class="icon-button" aria-label="Notifications"><Bell size={18} /></button>
           <a class="avatar" href="/account" aria-label="Account security">{initials || 'ME'}</a>
         </div>

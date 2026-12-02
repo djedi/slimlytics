@@ -181,4 +181,13 @@ describe('date range picker', () => {
     await fireEvent.change(screen.getByLabelText('End date'), { target: { value: '2026-11-30' } });
     expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled();
   });
+
+  it('clears an unreadable field once the fields are rewritten', async () => {
+    setup(7);
+    await fireEvent.change(screen.getByLabelText('End date'), { target: { value: '10000-01-01' } });
+    await fireEvent.click(day(/November 10, 2026/));
+    expect(screen.getByLabelText('End date')).toHaveValue('');
+    await fireEvent.click(day(/November 12, 2026/));
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled();
+  });
 });

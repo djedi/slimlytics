@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { tick, untrack } from 'svelte';
+  import { tick, untrack, type Snippet } from 'svelte';
   import { MediaQuery } from 'svelte/reactivity';
   import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight } from '@lucide/svelte';
   import {
@@ -21,12 +21,15 @@
   let {
     period,
     today,
-    onchange
+    onchange,
+    narrowExtra
   }: {
     period: Period;
     /** Today's date (YYYY-MM-DD) on the calendar the range is read in. */
     today: string;
     onchange: (period: Period) => void;
+    /** Controls the header has no room for on phones (e.g. the comparison), shown in the sheet there. */
+    narrowExtra?: Snippet;
   } = $props();
 
   const id = $props.id();
@@ -49,12 +52,22 @@
   /** The one day in the calendar that takes keyboard focus (a roving tabindex). */
   let cursor = $state(initialCursor);
 
+  /**
+   * Writes the stored dates into both fields. A field's bound value is not rewritten when the
+   * state behind it is unchanged, so text typed into it (a swapped date, an unreadable year)
+   * would otherwise stay on screen.
+   */
+  function syncFields() {
+    if (startInput) startInput.value = start ?? '';
+    if (endInput) endInput.value = end ?? '';
+    unreadable = { start: false, end: false };
+  }
   function reset() {
     const dates = periodDates(period, today);
     start = dates.from;
     end = dates.to;
     hover = null;
-    unreadable = { start: false, end: false };
+    syncFields();
     // A range in the future (only reachable by editing a link) opens on today's month.
     cursor = dates.to > today ? today : dates.to;
     month = monthOf(cursor);
@@ -149,12 +162,12 @@
   }
   function pick(date: string) {
     cursor = date;
-    unreadable = { start: false, end: false };
     if (picking) end = date;
     else {
       start = date;
       end = null;
     }
+    syncFields();
   }
   function apply() {
     if (!chosen || problem) return;
@@ -181,12 +194,9 @@
     if (!isDate(value)) return;
     if (which === 'start') start = value;
     else end = value;
-    // Keep the stored ends in order, so each field always edits the date it shows. A swap can
-    // leave a field's bound value unchanged while the element shows what was typed, so both
-    // are written back.
+    // Keep the stored ends in order, so each field always edits the date it shows.
     if (start && end && end < start) [start, end] = [end, start];
-    if (startInput) startInput.value = start ?? '';
-    if (endInput) endInput.value = end ?? '';
+    syncFields();
     // A date outside the calendar stays in its field with a message, but the calendar stays put.
     if (value < EARLIEST_DATE || value > today) return;
     cursor = value;
@@ -355,6 +365,8 @@
         </table>
       {/each}
     </div>
+
+    {#if narrowExtra}<div class="narrow-extra">{@render narrowExtra()}</div>{/if}
 
     <footer>
       <p aria-live="polite">
@@ -722,7 +734,20 @@
       align-self: stretch;
     }
   }
+  .narrow-extra {
+    display: none;
+  }
   @media (max-width: 440px) {
+    .narrow-extra {
+      display: block;
+      align-self: stretch;
+    }
+    .narrow-extra :global(.date-picker) {
+      width: 100%;
+    }
+    .narrow-extra :global(select) {
+      flex: 1;
+    }
     .trigger span {
       max-width: 112px;
       overflow: hidden;
