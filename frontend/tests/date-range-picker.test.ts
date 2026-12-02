@@ -190,4 +190,14 @@ describe('date range picker', () => {
     await fireEvent.click(day(/November 12, 2026/));
     expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled();
   });
+
+  it('keeps the month buttons within reach of a picked start', async () => {
+    setup('today');
+    await fireEvent.click(day(/December 1, 2026/));
+    const previous = screen.getByRole('button', { name: 'Previous month' });
+    for (let i = 0; i < 20 && !(previous as HTMLButtonElement).disabled; i++) await fireEvent.click(previous);
+    // The earliest end within 367 days is December 1, 2025.
+    expect(screen.getAllByRole('grid').map((grid) => grid.getAttribute('aria-label'))).toEqual(['December 2025', 'January 2026']);
+    expect(day(/December 1, 2025/)).toHaveAttribute('tabindex', '0');
+  });
 });

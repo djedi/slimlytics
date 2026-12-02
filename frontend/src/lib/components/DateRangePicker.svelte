@@ -142,6 +142,13 @@
   }
 
   const disabled = (date: string) => date > today || date < EARLIEST_DATE || (picking && !!start && Math.abs(daysBetween(start, date)) >= MAX_RANGE_DAYS);
+  /** The dates that can be picked now: the month buttons never leave them behind. */
+  const reach = $derived.by(() => {
+    if (!picking || !start) return { from: EARLIEST_DATE, to: today };
+    const from = addDays(start, 1 - MAX_RANGE_DAYS);
+    const to = addDays(start, MAX_RANGE_DAYS - 1);
+    return { from: from > EARLIEST_DATE ? from : EARLIEST_DATE, to: to < today ? to : today };
+  });
   /** The day holding the calendar's one tab stop: the cursor, or the first open day on screen. */
   const tabStop = $derived.by(() => {
     const shown = months.flatMap((first) => weeks(first).flat()).filter((date): date is string => date !== null);
@@ -314,13 +321,13 @@
           type="button"
           class="nav"
           aria-label="Previous month"
-          disabled={months[0] <= EARLIEST_DATE}
+          disabled={months[0] <= monthOf(reach.from)}
           onclick={() => moveMonths(-1)}><ChevronLeft size={16} /></button>
         <button
           type="button"
           class="nav"
           aria-label="Next month"
-          disabled={month >= monthOf(today)}
+          disabled={month >= monthOf(reach.to)}
           onclick={() => moveMonths(1)}><ChevronRight size={16} /></button
         >
       </div>
