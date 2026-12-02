@@ -1,0 +1,102 @@
+import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import DateRangePicker from '../src/lib/components/DateRangePicker.svelte';
+import type { Period } from '../src/lib/app-routes';
+
+const today = '2026-12-01';
+function setup(period: Period = 28) {
+  const onchange = vi.fn();
+  render(DateRangePicker, { period, today, onchange });
+  return onchange;
+}
+const day = (label: RegExp) => screen.getByRole('button', { name: label });
+
+describe('date range picker', () => {
+  afterEach(cleanup);
+
+  it('names the current range on its button', () => {
+    setup(7);
+    expect(screen.getByRole('button', { name: /Date range: Last 7 days/ })).toBeInTheDocument();
+  });
+
+  it('applies a shortcut straight away', async () => {
+    const onchange = setup();
+    await fireEvent.click(screen.getByRole('button', { name: 'Last 3 days' }));
+    expect(onchange).toHaveBeenCalledWith(3);
+  });
+
+  it('marks the active shortcut', () => {
+    setup('yesterday');
+    expect(screen.getByRole('button', { name: 'Yesterday' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'Today' })).toHaveAttribute('aria-pressed', 'false');
+  });
+
+  it('picks any range on the calendar and applies it', async () => {
+    const onchange = setup();
+    await fireEvent.click(day(/November 10, 2026/));
+    await fireEvent.click(day(/November 4, 2026/));
+    expect(screen.getByText('7 days')).toBeInTheDocument();
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    // Picked backwards, applied in order.
+    expect(onchange).toHaveBeenCalledWith('2026-11-04..2026-11-10');
+  });
+
+  it('applies a single picked day', async () => {
+    const onchange = setup();
+    await fireEvent.click(day(/November 10, 2026/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(onchange).toHaveBeenCalledWith('2026-11-10..2026-11-10');
+  });
+
+  it('does not offer days after today', () => {
+    setup();
+    expect(day(/December 2, 2026/)).toBeDisabled();
+    expect(day(/December 1, 2026/)).toBeEnabled();
+  });
+
+  it('accepts typed dates', async () => {
+    const onchange = setup();
+    await fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-06-01' } });
+    await fireEvent.change(screen.getByLabelText('End date'), { target: { value: '2026-06-30' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(onchange).toHaveBeenCalledWith('2026-06-01..2026-06-30');
+  });
+
+  it('moves the calendar between months', async () => {
+    setup();
+    const grids = () => screen.getAllByRole('grid').map((grid) => grid.getAttribute('aria-label'));
+    expect(grids()).toEqual(['November 2026', 'December 2026']);
+    await fireEvent.click(screen.getByRole('button', { name: 'Previous month' }));
+    expect(grids()).toEqual(['October 2026', 'November 2026']);
+    expect(screen.getByRole('button', { name: 'Next month' })).toBeEnabled();
+  });
+
+  it('moves focus through days with the arrow keys', async () => {
+    setup('yesterday');
+    const start = day(/November 30, 2026/);
+    expect(start).toHaveAttribute('tabindex', '0');
+    start.focus();
+    await fireEvent.keyDown(start, { key: 'ArrowLeft' });
+    expect(day(/November 29, 2026/)).toHaveFocus();
+    await fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp' });
+    expect(day(/November 22, 2026/)).toHaveFocus();
+    // Never onto a day after today.
+    await fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    await fireEvent.keyDown(document.activeElement!, { key: 'ArrowDown' });
+    expect(day(/December 1, 2026/)).toHaveFocus();
+  });
+
+  it('steps to the previous and next period', async () => {
+    const onchange = setup(7);
+    await fireEvent.click(screen.getByRole('button', { name: 'Previous period' }));
+    expect(onchange).toHaveBeenCalledWith('2026-11-18..2026-11-24');
+    expect(screen.getByRole('button', { name: 'Next period' })).toBeDisabled();
+  });
+
+  it('highlights the selected range on the calendar', () => {
+    setup(3);
+    const november = screen.getByRole('grid', { name: 'November 2026' });
+    const selected = within(november).getAllByRole('gridcell').filter((cell) => cell.getAttribute('aria-selected') === 'true');
+    expect(selected.map((cell) => cell.textContent?.trim())).toEqual(['29', '30']);
+  });
+});

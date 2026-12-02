@@ -8,7 +8,6 @@
     ArrowRight,
     BarChart3,
     Bell,
-    CalendarDays,
     ChevronDown,
     CircleDot,
     Compass,
@@ -45,6 +44,7 @@
   import {
     ApiClient,
     browserSession,
+    localDate,
     demoReport,
     type AntiAdblockSettings,
     type SiteIconSettings,
@@ -80,7 +80,6 @@
     isSingleDay,
     parseRange,
     parseView,
-    periodOptions,
     periodText,
     rangeKey,
     type DateRange,
@@ -92,6 +91,7 @@
   import AntiAdblockSettingsPanel from '$lib/components/AntiAdblockSettings.svelte';
   import ReportTable from '$lib/components/ReportTable.svelte';
   import TrafficChart from '$lib/components/TrafficChart.svelte';
+  import DateRangePicker from '$lib/components/DateRangePicker.svelte';
   import InsightsView from '$lib/components/insights/InsightsView.svelte';
   import SearchConsoleView from '$lib/components/SearchConsoleView.svelte';
   import BingWebmasterView from '$lib/components/BingWebmasterView.svelte';
@@ -1305,27 +1305,22 @@
           <h1>{site ? (nav.find((item) => item.id === view)?.label ?? 'Overview') : 'All sites'}</h1>
         </div>
         <div class="top-actions">
-          <label class="date-picker"
-            ><CalendarDays size={16} /><span class="sr-only">Date range</span
-            ><select
-              value={String(range.period)}
-              onchange={(event) =>
-                changeRange({
-                  ...range,
-                  period: periodOptions.find((option) => String(option.value) === event.currentTarget.value)?.value ?? range.period
-                })}
-              >{#each periodOptions as option}<option value={String(option.value)}>{option.label}</option>{/each}</select
-            ></label
-          >{#if isSingleDay(range.period)}<label class="date-picker compare-picker"
-              ><span class="sr-only">Compare with</span
-              ><select
+          <DateRangePicker
+            period={range.period}
+            today={localDate(new Date(), site?.timezone)}
+            onchange={(period) => changeRange({ ...range, period })}
+          />
+          {#if isSingleDay(range.period)}
+            <label class="date-picker compare-picker"
+              ><span class="sr-only">Compare with</span><select
                 value={range.compare}
                 onchange={(event) => changeRange({ ...range, compare: event.currentTarget.value as DateRange['compare'] })}
                 >{#each compareOptions(range.period) as option}<option value={option.value}>{option.label}</option>{/each}</select
               ></label
-            >{/if}
-          ><button class="icon-button" aria-label="Notifications"><Bell size={18} /></button
-          ><a class="avatar" href="/account" aria-label="Account security">{initials || 'ME'}</a>
+            >
+          {/if}
+          <button class="icon-button" aria-label="Notifications"><Bell size={18} /></button>
+          <a class="avatar" href="/account" aria-label="Account security">{initials || 'ME'}</a>
         </div>
       </header>
       {#if error}
