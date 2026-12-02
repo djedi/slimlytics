@@ -1360,7 +1360,8 @@
         <div class="top-actions">
           {#snippet compareControl()}
             <label class="date-picker compare-picker"
-              ><span class="sr-only">Compare with</span><select
+              ><select
+                aria-label="Compare with"
                 value={range.compare}
                 onchange={(event) => changeRange({ ...range, compare: event.currentTarget.value as DateRange['compare'] })}
                 >{#each compareOptions(range.period) as option}<option value={option.value}>{option.label}</option>{/each}</select
