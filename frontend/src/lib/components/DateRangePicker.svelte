@@ -32,6 +32,8 @@
   const id = $props.id();
   let panel = $state<HTMLElement>();
   let calendar = $state<HTMLElement>();
+  let startInput = $state<HTMLInputElement>();
+  let endInput = $state<HTMLInputElement>();
 
   const monthOf = (date: string) => `${date.slice(0, 8)}01`;
   const initial = untrack(() => periodDates(period, today));
@@ -40,17 +42,19 @@
   let end = $state<string | null>(initial.to);
   let hover = $state<string | null>(null);
   /** The first of the right-hand month; the month before it shows on the left. */
-  let month = $state(monthOf(initial.to));
+  const initialCursor = untrack(() => (initial.to > today ? today : initial.to));
+  let month = $state(monthOf(initialCursor));
   /** The one day in the calendar that takes keyboard focus (a roving tabindex). */
-  let cursor = $state(initial.to);
+  let cursor = $state(initialCursor);
 
   function reset() {
     const dates = periodDates(period, today);
     start = dates.from;
     end = dates.to;
     hover = null;
-    cursor = dates.to;
-    month = monthOf(dates.to);
+    // A range in the future (only reachable by editing a link) opens on today's month.
+    cursor = dates.to > today ? today : dates.to;
+    month = monthOf(cursor);
   }
   // A new period replaces the draft; a new day (at midnight) only moves the calendar's limits,
   // so a range being picked survives it.
@@ -123,10 +127,8 @@
   const disabled = (date: string) => date > today || date < EARLIEST_DATE || (picking && !!start && Math.abs(daysBetween(start, date)) >= MAX_RANGE_DAYS);
   /** The day holding the calendar's one tab stop: the cursor, or the first open day on screen. */
   const tabStop = $derived.by(() => {
-    const last = addDays(addMonths(month, 1), -1);
-    if (cursor >= months[0] && cursor <= last && !disabled(cursor)) return cursor;
-    for (let date = months[0]; date <= last; date = addDays(date, 1)) if (!disabled(date)) return date;
-    return null;
+    const shown = months.flatMap((first) => weeks(first).flat()).filter((date): date is string => date !== null);
+    return shown.includes(cursor) && !disabled(cursor) ? cursor : (shown.find((date) => !disabled(date)) ?? null);
   });
   const within = (date: string, range: { from: string; to: string } | null) => !!range && date >= range.from && date <= range.to;
 
@@ -171,8 +173,14 @@
     if (!isDate(value)) return;
     if (which === 'start') start = value;
     else end = value;
-    // Keep the stored ends in order, so each field always edits the date it shows.
+    // Keep the stored ends in order, so each field always edits the date it shows. A swap can
+    // leave a field's bound value unchanged while the element shows what was typed, so both
+    // are written back.
     if (start && end && end < start) [start, end] = [end, start];
+    if (startInput) startInput.value = start ?? '';
+    if (endInput) endInput.value = end ?? '';
+    // A date outside the calendar stays in its field with a message, but the calendar stays put.
+    if (value < EARLIEST_DATE || value > today) return;
     cursor = value;
     showMonth(value);
   }
@@ -260,6 +268,7 @@
     <div class="typed">
       <label
         ><span>Start date</span><input
+          bind:this={startInput}
           type="date"
           max={today}
           min={EARLIEST_DATE}
@@ -270,6 +279,7 @@
       <span class="dash" aria-hidden="true">→</span>
       <label
         ><span>End date</span><input
+          bind:this={endInput}
           type="date"
           max={today}
           min={EARLIEST_DATE}

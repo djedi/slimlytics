@@ -44,6 +44,7 @@
   import {
     ApiClient,
     browserSession,
+    dates,
     localDate,
     demoReport,
     type AntiAdblockSettings,
@@ -528,25 +529,27 @@
       loading = false;
     }
   }
-  let viewGeneration = 0;
+  let latestViewWindow = '';
   async function refreshViewQuietly(resetStream = false) {
     if (!site) return;
-    // Whether a response still belongs on screen: nothing newer has been requested since (a
-    // rolling range like "today" names new dates after midnight under the same key) and the
-    // site, panel, and range are unchanged.
-    const loaded = { id: site.id, view, range: rangeKey(range), generation: ++viewGeneration };
+    // Whether a response still belongs on screen: the site, panel, range, and the dates it
+    // resolves to are those of the newest request. Overlapping polls for the same dates all
+    // stay valid, but after midnight a rolling range like "today" names new dates under the
+    // same key, so a slow response for the old day is dropped.
+    const loaded = { id: site.id, view, range: rangeKey(range) };
+    const requestedWindow = `${loaded.id} ${loaded.view} ${loaded.range} ${Object.values(dates(range.period, site.timezone)).join('..')}`;
+    latestViewWindow = requestedWindow;
     const current = () =>
-      loaded.generation === viewGeneration && site?.id === loaded.id && view === loaded.view && rangeKey(range) === loaded.range;
+      latestViewWindow === requestedWindow && site?.id === loaded.id && view === loaded.view && rangeKey(range) === loaded.range;
     if (view === 'overview') {
       const id = site.id;
-      const requested = rangeKey(range);
       const [nextOverview, pages, referrers] = await Promise.all([
         api.overview(id, range),
         api.report(id, 'pages', range.period),
         api.report(id, 'referrers', range.period)
       ]);
-      // A newer selection (another site, range, or comparison) owns the page now.
-      if (site?.id !== id || view !== 'overview' || rangeKey(range) !== requested) return;
+      // A newer selection (another site, range, comparison, or day) owns the page now.
+      if (!current()) return;
       overview = nextOverview;
       topPages = (demo ? demoReport('pages') : pages).slice(0, 5);
       topReferrers = (demo ? demoReport('referrers') : referrers).slice(0, 5);
@@ -559,21 +562,23 @@
     } else if (view === 'insights') {
       // Load sections independently so one failing query cannot blank the whole page.
       const id = site.id;
+      const period = range.period;
       const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult] =
         await Promise.allSettled([
-          api.journeys(id, range.period),
-          api.attribution(id, range.period),
-          api.anomalies(id, range.period),
+          api.journeys(id, period),
+          api.attribution(id, period),
+          api.anomalies(id, period),
           api.funnels(id).then(async (list) => ({
             list,
-            reports: await Promise.all(list.map((funnel) => api.funnelReport(id, funnel.id, range.period)))
+            reports: await Promise.all(list.map((funnel) => api.funnelReport(id, funnel.id, period)))
           })),
           Promise.all(
             ['landing-pages', 'exit-pages', 'sources', 'content', 'ai-referrers', 'ai-crawlers'].map(
-              (type) => api.report(id, type, range.period)
+              (type) => api.report(id, type, period)
             )
           )
         ]);
+      if (!current()) return;
       const failed = new Set<InsightSection>();
       if (journeysResult.status === 'fulfilled') journeys = journeysResult.value;
       else {

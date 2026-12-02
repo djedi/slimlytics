@@ -150,4 +150,26 @@ describe('date range picker', () => {
     await fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '1969-12-01' } });
     expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled();
   });
+
+  it('syncs both fields when a typed end flips a single day', async () => {
+    const onchange = setup('today');
+    await fireEvent.change(screen.getByLabelText('End date'), { target: { value: '2026-11-20' } });
+    expect(screen.getByLabelText('Start date')).toHaveValue('2026-11-20');
+    expect(screen.getByLabelText('End date')).toHaveValue('2026-12-01');
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(onchange).toHaveBeenCalledWith('2026-11-20..2026-12-01');
+  });
+
+  it('opens on today for a range in the future', () => {
+    setup('9999-12-01..9999-12-31');
+    expect(screen.getAllByRole('grid').map((grid) => grid.getAttribute('aria-label'))).toEqual(['November 2026', 'December 2026']);
+    expect(day(/December 1, 2026/)).toHaveAttribute('tabindex', '0');
+  });
+
+  it('does not move the calendar to a typed date it cannot show', async () => {
+    setup();
+    await fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '0099-01-15' } });
+    expect(screen.getAllByRole('grid').map((grid) => grid.getAttribute('aria-label'))).toEqual(['November 2026', 'December 2026']);
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled();
+  });
 });
