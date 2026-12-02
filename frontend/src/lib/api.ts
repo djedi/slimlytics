@@ -1,4 +1,4 @@
-import { DEFAULT_RANGE, periodDays, type DateRange, type Period } from './app-routes';
+import { DEFAULT_RANGE, periodDates, periodDays, type DateRange, type Period } from './app-routes';
 
 export interface TrendPoint { date: string; visitors: number; pageViews: number }
 /** One local hour of a single-day range, beside the same hour of the day it is compared with. */
@@ -235,10 +235,7 @@ export function localDate(now: Date, timeZone?: string) {
 }
 /** The inclusive dates a period covers in the site's zone, which is how the API reads dates. */
 export function dates(period: Period, timeZone?: string, now = new Date()) {
-  const today = localDate(now, timeZone);
-  const daysBefore = (date: string, count: number) => new Date(Date.parse(`${date}T00:00:00Z`) - count * 864e5).toISOString().slice(0, 10);
-  const to = period === 'yesterday' ? daysBefore(today, 1) : today;
-  return { from: daysBefore(to, periodDays(period) - 1), to };
+  return periodDates(period, localDate(now, timeZone));
 }
 function dateQuery(period: Period, timeZone?: string) { const range = dates(period, timeZone); return `from=${range.from}&to=${range.to}`; }
 function normalizeSite(site: WireSite): Site { return { ...site, writeKey: site.writeKey ?? site.write_key ?? '', serverWriteKey: site.serverWriteKey ?? site.server_write_key ?? '', antiAdblockServer: site.antiAdblockServer ?? site.anti_adblock_server ?? 'caddy', antiAdblockJsPath: site.antiAdblockJsPath ?? site.anti_adblock_js_path ?? '/slimlytics.js', antiAdblockBeaconPath: site.antiAdblockBeaconPath ?? site.anti_adblock_beacon_path ?? '/slimlytics-event' }; }

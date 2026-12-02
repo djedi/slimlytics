@@ -8,7 +8,6 @@
     ArrowRight,
     BarChart3,
     Bell,
-    CalendarDays,
     ChevronDown,
     CircleDot,
     Compass,
@@ -45,6 +44,8 @@
   import {
     ApiClient,
     browserSession,
+    dates,
+    localDate,
     demoReport,
     type AntiAdblockSettings,
     type SiteIconSettings,
@@ -75,12 +76,12 @@
   import {
     DEFAULT_RANGE,
     appHref,
+    customPeriod,
     compareOptions,
     compareText,
     isSingleDay,
     parseRange,
     parseView,
-    periodOptions,
     periodText,
     rangeKey,
     type DateRange,
@@ -92,6 +93,7 @@
   import AntiAdblockSettingsPanel from '$lib/components/AntiAdblockSettings.svelte';
   import ReportTable from '$lib/components/ReportTable.svelte';
   import TrafficChart from '$lib/components/TrafficChart.svelte';
+  import DateRangePicker from '$lib/components/DateRangePicker.svelte';
   import InsightsView from '$lib/components/insights/InsightsView.svelte';
   import SearchConsoleView from '$lib/components/SearchConsoleView.svelte';
   import BingWebmasterView from '$lib/components/BingWebmasterView.svelte';
@@ -267,6 +269,9 @@
   let siteError = $state('');
   let isAdmin = $state(false);
   let initials = $state('');
+  // Ticks with the refresh below, so the picker's "today" moves on at midnight.
+  let clock = $state(new Date());
+  const today = $derived(localDate(clock, site?.timezone));
 
   onMount(() => {
     theme = (localStorage.getItem('slimlytics_theme') ?? 'system') as Theme;
@@ -288,6 +293,7 @@
         .catch(() => {});
     // Keep stats fresh while the dashboard stays open (e.g. phone browsing + desktop dashboard).
     const refresh = () => {
+      clock = new Date();
       if (document.visibilityState !== 'visible' || loading || summariesPending) return;
       if (!site) {
         if (!quietRefreshing) {
@@ -347,7 +353,11 @@
       source?.close();
       site = null;
       view = 'rollup';
+      // A site load still in flight no longer owns the spinner or the error banner.
+      viewLoads++;
+      latestViewWindow = '';
       if (sitesRange !== rangeKey(range)) await loadSites();
+      else loading = false;
       return;
     }
     const next = sites.find((item) => item.id === siteId);
@@ -511,31 +521,65 @@
     sites = applySummaries(loaded, overviews);
     sitesRange = rangeKey(requested);
   }
+  let viewLoads = 0;
   async function loadView() {
     if (!site) return;
+    // Only the newest load may end the spinner or report an error; an older one finishing
+    // first would show the previous range's data or error under the new range.
+    const load = ++viewLoads;
     loading = true;
     error = '';
     source?.close();
     try {
       await refreshViewQuietly(true);
     } catch (reason) {
-      error = reason instanceof Error ? reason.message : 'Could not load analytics.';
+      if (load === viewLoads) error = reason instanceof Error ? reason.message : 'Could not load analytics.';
     } finally {
-      loading = false;
+      if (load === viewLoads) loading = false;
     }
   }
+  let latestViewWindow = '';
+  let viewRequests = 0;
+  /** The request that began the current window. */
+  let viewWindowStart = 0;
+  /** The newest request whose results reached the screen, for `latestViewWindow`. */
+  let appliedViewRequest = 0;
   async function refreshViewQuietly(resetStream = false) {
     if (!site) return;
+    // Whether a response still belongs on screen: the site, panel, range, and the dates it
+    // resolves to are those of the newest request. Overlapping polls for the same dates all
+    // stay valid, but after midnight a rolling range like "today" names new dates under the
+    // same key, so a slow response for the old day is dropped.
+    const loaded = { id: site.id, view, range: rangeKey(range) };
+    // Every request in this refresh asks for the same fixed dates, even if one starts after
+    // midnight; the API reads only from/to (and compare), so this changes nothing else.
+    const span = dates(range.period, site.timezone);
+    const period = customPeriod(span.from, span.to);
+    const requestedWindow = `${loaded.id} ${loaded.view} ${loaded.range} ${period}`;
+    const request = ++viewRequests;
+    // Leaving a window and coming back starts it afresh: requests from the earlier visit stay
+    // obsolete even though their key matches again.
+    if (latestViewWindow !== requestedWindow) {
+      viewWindowStart = request;
+      appliedViewRequest = 0;
+    }
+    latestViewWindow = requestedWindow;
+    /** Claims the screen for this response unless it is superseded or older than what is shown. */
+    const current = () => {
+      if (latestViewWindow !== requestedWindow || site?.id !== loaded.id || view !== loaded.view || rangeKey(range) !== loaded.range) return false;
+      if (request < viewWindowStart || request < appliedViewRequest) return false;
+      appliedViewRequest = request;
+      return true;
+    };
     if (view === 'overview') {
       const id = site.id;
-      const requested = rangeKey(range);
       const [nextOverview, pages, referrers] = await Promise.all([
-        api.overview(id, range),
-        api.report(id, 'pages', range.period),
-        api.report(id, 'referrers', range.period)
+        api.overview(id, { ...range, period }),
+        api.report(id, 'pages', period),
+        api.report(id, 'referrers', period)
       ]);
-      // A newer selection (another site, range, or comparison) owns the page now.
-      if (site?.id !== id || view !== 'overview' || rangeKey(range) !== requested) return;
+      // A newer selection (another site, range, comparison, or day) owns the page now.
+      if (!current()) return;
       overview = nextOverview;
       topPages = (demo ? demoReport('pages') : pages).slice(0, 5);
       topReferrers = (demo ? demoReport('referrers') : referrers).slice(0, 5);
@@ -550,19 +594,20 @@
       const id = site.id;
       const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult] =
         await Promise.allSettled([
-          api.journeys(id, range.period),
-          api.attribution(id, range.period),
-          api.anomalies(id, range.period),
+          api.journeys(id, period),
+          api.attribution(id, period),
+          api.anomalies(id, period),
           api.funnels(id).then(async (list) => ({
             list,
-            reports: await Promise.all(list.map((funnel) => api.funnelReport(id, funnel.id, range.period)))
+            reports: await Promise.all(list.map((funnel) => api.funnelReport(id, funnel.id, period)))
           })),
           Promise.all(
             ['landing-pages', 'exit-pages', 'sources', 'content', 'ai-referrers', 'ai-crawlers'].map(
-              (type) => api.report(id, type, range.period)
+              (type) => api.report(id, type, period)
             )
           )
         ]);
+      if (!current()) return;
       const failed = new Set<InsightSection>();
       if (journeysResult.status === 'fulfilled') journeys = journeysResult.value;
       else {
@@ -607,15 +652,23 @@
         'campaigns'
       ].includes(view)
     )
-      report = await api.report(site.id, view, range.period);
-    else if (view === 'visitors') visitors = await api.visitors(site.id, range.period);
+    {
+      const rows = await api.report(site.id, view, period);
+      if (current()) report = rows;
+    } else if (view === 'visitors') {
+      const rows = await api.visitors(site.id, period);
+      if (current()) visitors = rows;
+    }
     else if (view === 'spy') {
       events = await api.events(site.id);
       if (resetStream) liveWindow = [];
       addToWindow(events);
       visitors = await api.visitors(site.id);
       if (resetStream || !source || source.readyState === EventSource.CLOSED) connectSpy();
-    } else if (view === 'goals') goals = await api.goals(site.id, range.period);
+    } else if (view === 'goals') {
+      const rows = await api.goals(site.id, period);
+      if (current()) goals = rows;
+    }
     else if (view === 'search') {
       const id = site.id;
       const period = range.period;
@@ -1305,27 +1358,25 @@
           <h1>{site ? (nav.find((item) => item.id === view)?.label ?? 'Overview') : 'All sites'}</h1>
         </div>
         <div class="top-actions">
-          <label class="date-picker"
-            ><CalendarDays size={16} /><span class="sr-only">Date range</span
-            ><select
-              value={String(range.period)}
-              onchange={(event) =>
-                changeRange({
-                  ...range,
-                  period: periodOptions.find((option) => String(option.value) === event.currentTarget.value)?.value ?? range.period
-                })}
-              >{#each periodOptions as option}<option value={String(option.value)}>{option.label}</option>{/each}</select
-            ></label
-          >{#if isSingleDay(range.period)}<label class="date-picker compare-picker"
-              ><span class="sr-only">Compare with</span
+          {#snippet compareControl()}
+            <label class="date-picker compare-picker"
               ><select
+                aria-label="Compare with"
                 value={range.compare}
                 onchange={(event) => changeRange({ ...range, compare: event.currentTarget.value as DateRange['compare'] })}
                 >{#each compareOptions(range.period) as option}<option value={option.value}>{option.label}</option>{/each}</select
               ></label
-            >{/if}
-          ><button class="icon-button" aria-label="Notifications"><Bell size={18} /></button
-          ><a class="avatar" href="/account" aria-label="Account security">{initials || 'ME'}</a>
+            >
+          {/snippet}
+          <DateRangePicker
+            period={range.period}
+            {today}
+            onchange={(period) => changeRange({ ...range, period })}
+            narrowExtra={isSingleDay(range.period) ? compareControl : undefined}
+          />
+          {#if isSingleDay(range.period)}{@render compareControl()}{/if}
+          <button class="icon-button" aria-label="Notifications"><Bell size={18} /></button>
+          <a class="avatar" href="/account" aria-label="Account security">{initials || 'ME'}</a>
         </div>
       </header>
       {#if error}
@@ -1354,7 +1405,7 @@
             <div>
               <span class="label"><Users size={15} aria-hidden="true" /> Visitors</span>
               <strong>{summariesPending ? '—' : compactNumber(totals.visitors)}</strong>
-              {#if !summariesPending}<ChangeBadge change={totals.change} label={compareText(range)} />{/if}
+              {#if !summariesPending}<ChangeBadge change={totals.change} label={compareText(range, today)} />{/if}
             </div>
             <div>
               <span class="label"><FileText size={15} aria-hidden="true" /> Page views</span>
@@ -1442,9 +1493,9 @@
           <article class="metric-card featured">
             <div><small>Visitors</small><Users size={17} aria-hidden="true" /></div>
             <strong>{overview.visitors.toLocaleString()}</strong>
-            <ChangeBadge change={overview.change} label={compareText(range)} />
+            <ChangeBadge change={overview.change} label={compareText(range, today)} />
             {#if overview.previousVisitors !== undefined}
-              <span class="metric-note">{overview.previousVisitors.toLocaleString()} {compareText(range)}</span>
+              <span class="metric-note">{overview.previousVisitors.toLocaleString()} {compareText(range, today)}</span>
             {/if}
           </article>
           <article class="metric-card">
@@ -1488,10 +1539,10 @@
             </div>
             <div class="legend" aria-hidden="true">
               <span><i class="visitors"></i>Visitors</span><span><i class="views"></i>Page views</span
-              >{#if overview.hourly}<span><i class="previous"></i>Visitors {compareText(range).replace(' at this time', '').replace('vs. ', '')}</span>{/if}
+              >{#if overview.hourly}<span><i class="previous"></i>Visitors {compareText(range, today).replace(' at this time', '').replace('vs. ', '')}</span>{/if}
             </div>
           </div>
-          <TrafficChart trend={overview.trend} hourly={overview.hourly} compareLabel={compareText(range).replace(' at this time', '')} />
+          <TrafficChart trend={overview.trend} hourly={overview.hourly} compareLabel={compareText(range, today).replace(' at this time', '')} />
         </section>
         <div class="two-col">
           <ReportTable
