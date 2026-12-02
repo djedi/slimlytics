@@ -41,6 +41,8 @@
   let start = $state<string | null>(initial.from);
   let end = $state<string | null>(initial.to);
   let hover = $state<string | null>(null);
+  /** Fields holding text that is not a date. */
+  let unreadable = $state({ start: false, end: false });
   /** The first of the right-hand month; the month before it shows on the left. */
   const initialCursor = untrack(() => (initial.to > today ? today : initial.to));
   let month = $state(monthOf(initialCursor));
@@ -52,6 +54,7 @@
     start = dates.from;
     end = dates.to;
     hover = null;
+    unreadable = { start: false, end: false };
     // A range in the future (only reachable by editing a link) opens on today's month.
     cursor = dates.to > today ? today : dates.to;
     month = monthOf(cursor);
@@ -85,7 +88,8 @@
   const startMissing = $derived(start === null && end !== null);
   const chosenDays = $derived(chosen ? daysBetween(chosen.from, chosen.to) + 1 : 0);
   const problem = $derived(
-    !chosen || startMissing ? 'Pick a start date'
+    unreadable.start || unreadable.end ? 'Enter a valid date'
+    : !chosen || startMissing ? 'Pick a start date'
     : chosen.to > today ? 'Pick dates up to today'
     : chosen.from < EARLIEST_DATE ? `Pick dates from ${formatDateRange(EARLIEST_DATE, EARLIEST_DATE)} on`
     : chosenDays > MAX_RANGE_DAYS ? `Ranges can span up to ${MAX_RANGE_DAYS} days`
@@ -145,6 +149,7 @@
   }
   function pick(date: string) {
     cursor = date;
+    unreadable = { start: false, end: false };
     if (picking) end = date;
     else {
       start = date;
@@ -164,6 +169,9 @@
     if (cursor < months[0] || cursor >= addMonths(month, 1)) cursor = month > today ? today : month;
   }
   function typed(which: 'start' | 'end', value: string) {
+    // A value the field holds but that is not a date (e.g. a five-digit year) blocks Apply
+    // until corrected, rather than leaving the previous date in the draft.
+    unreadable = { ...unreadable, [which]: !!value && !isDate(value) };
     if (!value) {
       // A cleared field clears its end of the range, so Apply never uses a date no longer shown.
       if (which === 'start') start = null;

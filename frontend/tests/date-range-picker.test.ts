@@ -172,4 +172,13 @@ describe('date range picker', () => {
     expect(screen.getAllByRole('grid').map((grid) => grid.getAttribute('aria-label'))).toEqual(['November 2026', 'December 2026']);
     expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled();
   });
+
+  it('blocks Apply while a field holds something that is not a date', async () => {
+    setup(7);
+    await fireEvent.change(screen.getByLabelText('End date'), { target: { value: '10000-01-01' } });
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled();
+    expect(screen.getByText('Enter a valid date')).toBeInTheDocument();
+    await fireEvent.change(screen.getByLabelText('End date'), { target: { value: '2026-11-30' } });
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeEnabled();
+  });
 });

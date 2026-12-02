@@ -76,6 +76,7 @@
   import {
     DEFAULT_RANGE,
     appHref,
+    customPeriod,
     compareOptions,
     compareText,
     isSingleDay,
@@ -516,20 +517,27 @@
     sites = applySummaries(loaded, overviews);
     sitesRange = rangeKey(requested);
   }
+  let viewLoads = 0;
   async function loadView() {
     if (!site) return;
+    // Only the newest load may end the spinner or report an error; an older one finishing
+    // first would show the previous range's data or error under the new range.
+    const load = ++viewLoads;
     loading = true;
     error = '';
     source?.close();
     try {
       await refreshViewQuietly(true);
     } catch (reason) {
-      error = reason instanceof Error ? reason.message : 'Could not load analytics.';
+      if (load === viewLoads) error = reason instanceof Error ? reason.message : 'Could not load analytics.';
     } finally {
-      loading = false;
+      if (load === viewLoads) loading = false;
     }
   }
   let latestViewWindow = '';
+  let viewRequests = 0;
+  /** The newest request whose results reached the screen, for `latestViewWindow`. */
+  let appliedViewRequest = 0;
   async function refreshViewQuietly(resetStream = false) {
     if (!site) return;
     // Whether a response still belongs on screen: the site, panel, range, and the dates it
@@ -537,16 +545,27 @@
     // stay valid, but after midnight a rolling range like "today" names new dates under the
     // same key, so a slow response for the old day is dropped.
     const loaded = { id: site.id, view, range: rangeKey(range) };
-    const requestedWindow = `${loaded.id} ${loaded.view} ${loaded.range} ${Object.values(dates(range.period, site.timezone)).join('..')}`;
+    // Every request in this refresh asks for the same fixed dates, even if one starts after
+    // midnight; the API reads only from/to (and compare), so this changes nothing else.
+    const span = dates(range.period, site.timezone);
+    const period = customPeriod(span.from, span.to);
+    const requestedWindow = `${loaded.id} ${loaded.view} ${loaded.range} ${period}`;
+    const request = ++viewRequests;
+    if (latestViewWindow !== requestedWindow) appliedViewRequest = 0;
     latestViewWindow = requestedWindow;
-    const current = () =>
-      latestViewWindow === requestedWindow && site?.id === loaded.id && view === loaded.view && rangeKey(range) === loaded.range;
+    /** Claims the screen for this response unless it is superseded or older than what is shown. */
+    const current = () => {
+      if (latestViewWindow !== requestedWindow || site?.id !== loaded.id || view !== loaded.view || rangeKey(range) !== loaded.range) return false;
+      if (request < appliedViewRequest) return false;
+      appliedViewRequest = request;
+      return true;
+    };
     if (view === 'overview') {
       const id = site.id;
       const [nextOverview, pages, referrers] = await Promise.all([
-        api.overview(id, range),
-        api.report(id, 'pages', range.period),
-        api.report(id, 'referrers', range.period)
+        api.overview(id, { ...range, period }),
+        api.report(id, 'pages', period),
+        api.report(id, 'referrers', period)
       ]);
       // A newer selection (another site, range, comparison, or day) owns the page now.
       if (!current()) return;
@@ -562,7 +581,6 @@
     } else if (view === 'insights') {
       // Load sections independently so one failing query cannot blank the whole page.
       const id = site.id;
-      const period = range.period;
       const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult] =
         await Promise.allSettled([
           api.journeys(id, period),
@@ -624,10 +642,10 @@
       ].includes(view)
     )
     {
-      const rows = await api.report(site.id, view, range.period);
+      const rows = await api.report(site.id, view, period);
       if (current()) report = rows;
     } else if (view === 'visitors') {
-      const rows = await api.visitors(site.id, range.period);
+      const rows = await api.visitors(site.id, period);
       if (current()) visitors = rows;
     }
     else if (view === 'spy') {
@@ -637,7 +655,7 @@
       visitors = await api.visitors(site.id);
       if (resetStream || !source || source.readyState === EventSource.CLOSED) connectSpy();
     } else if (view === 'goals') {
-      const rows = await api.goals(site.id, range.period);
+      const rows = await api.goals(site.id, period);
       if (current()) goals = rows;
     }
     else if (view === 'search') {
