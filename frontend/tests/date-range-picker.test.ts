@@ -99,4 +99,28 @@ describe('date range picker', () => {
     const selected = within(november).getAllByRole('gridcell').filter((cell) => cell.getAttribute('aria-selected') === 'true');
     expect(selected.map((cell) => cell.textContent?.trim())).toEqual(['29', '30']);
   });
+
+  it('does not apply a date cleared from its field', async () => {
+    const onchange = setup(7);
+    await fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '' } });
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled();
+    await fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '2026-11-20' } });
+    await fireEvent.change(screen.getByLabelText('End date'), { target: { value: '' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    // With the end cleared, the start date alone is applied.
+    expect(onchange).toHaveBeenCalledWith('2026-11-20..2026-11-20');
+  });
+
+  it('keeps keyboard focus off days the range cannot reach', async () => {
+    setup('today');
+    await fireEvent.click(day(/December 1, 2026/));
+    const start = day(/December 1, 2026/);
+    start.focus();
+    // A year back is the 367-day limit; a week further is out of reach.
+    await fireEvent.keyDown(start, { key: 'PageUp', shiftKey: true });
+    expect(day(/December 1, 2025/)).toHaveFocus();
+    await fireEvent.keyDown(document.activeElement!, { key: 'ArrowUp' });
+    expect(day(/December 1, 2025/)).toHaveFocus();
+    expect(day(/December 1, 2025/)).toHaveAttribute('tabindex', '0');
+  });
 });

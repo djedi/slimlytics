@@ -73,9 +73,11 @@
     return start <= other ? { from: start, to: other } : { from: other, to: start };
   });
   const chosen = $derived(start ? (end && end < start ? { from: end, to: start } : { from: start, to: end ?? start }) : null);
+  /** A typed end with no start yet. */
+  const startMissing = $derived(start === null && end !== null);
   const chosenDays = $derived(chosen ? daysBetween(chosen.from, chosen.to) + 1 : 0);
   const problem = $derived(
-    !chosen ? 'Pick a start date'
+    !chosen || startMissing ? 'Pick a start date'
     : chosen.to > today ? 'Pick dates up to today'
     : chosenDays > MAX_RANGE_DAYS ? `Ranges can span up to ${MAX_RANGE_DAYS} days`
     : null
@@ -113,7 +115,16 @@
     return Array.from({ length: days.length / 7 }, (_, row) => days.slice(row * 7, row * 7 + 7));
   }
 
-  const disabled = (date: string) => date > today || (picking && !!start && Math.abs(daysBetween(start, date)) >= MAX_RANGE_DAYS);
+  /** Calendar dates before this are not offered; the Date maths below misreads years before 100. */
+  const EARLIEST = '1970-01-01';
+  const disabled = (date: string) => date > today || date < EARLIEST || (picking && !!start && Math.abs(daysBetween(start, date)) >= MAX_RANGE_DAYS);
+  /** The day holding the calendar's one tab stop: the cursor, or the first open day on screen. */
+  const tabStop = $derived.by(() => {
+    const last = addDays(addMonths(month, 1), -1);
+    if (cursor >= months[0] && cursor <= last && !disabled(cursor)) return cursor;
+    for (let date = months[0]; date <= last; date = addDays(date, 1)) if (!disabled(date)) return date;
+    return null;
+  });
   const within = (date: string, range: { from: string; to: string } | null) => !!range && date >= range.from && date <= range.to;
 
   function close() {
@@ -148,10 +159,15 @@
     if (cursor < months[0] || cursor >= addMonths(month, 1)) cursor = month > today ? today : month;
   }
   function typed(which: 'start' | 'end', value: string) {
+    if (!value) {
+      // A cleared field clears its end of the range, so Apply never uses a date no longer shown.
+      if (which === 'start') start = null;
+      else end = null;
+      return;
+    }
     if (!isDate(value)) return;
     if (which === 'start') start = value;
     else end = value;
-    start ??= value;
     cursor = value;
     showMonth(value);
   }
@@ -179,9 +195,13 @@
     };
     const move = moves[event.key];
     if (!move || !(event.target as HTMLElement).dataset?.date) return;
+    // Arrow keys belong to the calendar while focus is on a day.
     event.preventDefault();
-    const target = move();
-    cursor = target > today ? today : target;
+    const moved = move();
+    const target = moved > today ? today : moved;
+    // Days outside the allowed range keep focus where it is.
+    if (disabled(target)) return;
+    cursor = target;
     showMonth(cursor);
     await tick();
     calendar?.querySelector<HTMLButtonElement>(`[data-date="${cursor}"]`)?.focus();
@@ -192,7 +212,7 @@
     reset();
     await tick();
     (panel?.querySelector<HTMLElement>('.shortcuts [aria-pressed="true"]') ??
-      calendar?.querySelector<HTMLElement>('[tabindex="0"]'))?.focus();
+      calendar?.querySelector<HTMLElement>('[data-date][tabindex="0"]'))?.focus();
   }
 </script>
 
@@ -237,7 +257,8 @@
         ><span>Start date</span><input
           type="date"
           max={today}
-          value={chosen?.from ?? ''}
+          min={EARLIEST}
+          value={start === null ? '' : chosen?.from}
           onchange={(event) => typed('start', event.currentTarget.value)}
         /></label
       >
@@ -246,7 +267,8 @@
         ><span>End date</span><input
           type="date"
           max={today}
-          value={end === null ? '' : chosen?.to}
+          min={EARLIEST}
+          value={end === null ? '' : start === null ? end : chosen?.to}
           onchange={(event) => typed('end', event.currentTarget.value)}
         /></label
       >
@@ -255,7 +277,12 @@
     <!-- svelte-ignore a11y_no_static_element_interactions -->
     <div class="months" bind:this={calendar} onkeydown={onGridKey} onmouseleave={() => (hover = null)}>
       <div class="months-nav">
-        <button type="button" class="nav" aria-label="Previous month" onclick={() => moveMonths(-1)}><ChevronLeft size={16} /></button>
+        <button
+          type="button"
+          class="nav"
+          aria-label="Previous month"
+          disabled={months[0] <= EARLIEST}
+          onclick={() => moveMonths(-1)}><ChevronLeft size={16} /></button>
         <button
           type="button"
           class="nav"
@@ -286,7 +313,7 @@
                       ><button
                         type="button"
                         data-date={date}
-                        tabindex={date === cursor ? 0 : -1}
+                        tabindex={date === tabStop ? 0 : -1}
                         disabled={disabled(date)}
                         class:today={date === today}
                         aria-label="{dayName.format(utc(date))}{date === today ? ', today' : ''}"

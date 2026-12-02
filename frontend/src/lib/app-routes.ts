@@ -76,7 +76,8 @@ const endOfMonth = (date: string) => addDays(addMonths(date, 1), -1);
 const startOfMonth = (date: string) => `${date.slice(0, 8)}01`;
 /** Whether `value` is a real calendar date written as YYYY-MM-DD. */
 export function isDate(value: string | null | undefined): value is string {
-  return !!value && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(dateMs(value)) && new Date(dateMs(value)).toISOString().startsWith(value);
+  // Years before 1000 are refused: Date.UTC reads years 0-99 as 1900-1999.
+  return !!value && /^[1-9]\d{3}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(dateMs(value)) && new Date(dateMs(value)).toISOString().startsWith(value);
 }
 /** The viewer's own calendar date. */
 function viewerToday() {
@@ -174,7 +175,8 @@ export function shiftPeriod(period: Period, direction: -1 | 1, today: string): P
   if (unit === 'day') {
     const span = daysBetween(from, to) + 1;
     next = { from: addDays(from, direction * span), to: addDays(to, direction * span) };
-    if (next.to > today) next = { from: addDays(today, 1 - span), to: today };
+    // A step past today stops at today rather than overlapping the range it came from.
+    if (next.to > today) next = { from: next.from, to: today };
   } else {
     const nextFrom = addMonths(from, direction * (unit === 'year' ? 12 : 1));
     const nextTo = unit === 'year' ? `${nextFrom.slice(0, 4)}-12-31` : endOfMonth(nextFrom);

@@ -267,6 +267,9 @@
   let siteError = $state('');
   let isAdmin = $state(false);
   let initials = $state('');
+  // Ticks with the refresh below, so the picker's "today" moves on at midnight.
+  let clock = $state(new Date());
+  const today = $derived(localDate(clock, site?.timezone));
 
   onMount(() => {
     theme = (localStorage.getItem('slimlytics_theme') ?? 'system') as Theme;
@@ -288,6 +291,7 @@
         .catch(() => {});
     // Keep stats fresh while the dashboard stays open (e.g. phone browsing + desktop dashboard).
     const refresh = () => {
+      clock = new Date();
       if (document.visibilityState !== 'visible' || loading || summariesPending) return;
       if (!site) {
         if (!quietRefreshing) {
@@ -526,6 +530,9 @@
   }
   async function refreshViewQuietly(resetStream = false) {
     if (!site) return;
+    // Whether a response still belongs to the site, panel, and range on screen.
+    const loaded = { id: site.id, view, range: rangeKey(range) };
+    const current = () => site?.id === loaded.id && view === loaded.view && rangeKey(range) === loaded.range;
     if (view === 'overview') {
       const id = site.id;
       const requested = rangeKey(range);
@@ -607,15 +614,23 @@
         'campaigns'
       ].includes(view)
     )
-      report = await api.report(site.id, view, range.period);
-    else if (view === 'visitors') visitors = await api.visitors(site.id, range.period);
+    {
+      const rows = await api.report(site.id, view, range.period);
+      if (current()) report = rows;
+    } else if (view === 'visitors') {
+      const rows = await api.visitors(site.id, range.period);
+      if (current()) visitors = rows;
+    }
     else if (view === 'spy') {
       events = await api.events(site.id);
       if (resetStream) liveWindow = [];
       addToWindow(events);
       visitors = await api.visitors(site.id);
       if (resetStream || !source || source.readyState === EventSource.CLOSED) connectSpy();
-    } else if (view === 'goals') goals = await api.goals(site.id, range.period);
+    } else if (view === 'goals') {
+      const rows = await api.goals(site.id, range.period);
+      if (current()) goals = rows;
+    }
     else if (view === 'search') {
       const id = site.id;
       const period = range.period;
@@ -1307,7 +1322,7 @@
         <div class="top-actions">
           <DateRangePicker
             period={range.period}
-            today={localDate(new Date(), site?.timezone)}
+            {today}
             onchange={(period) => changeRange({ ...range, period })}
           />
           {#if isSingleDay(range.period)}
