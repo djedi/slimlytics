@@ -528,11 +528,15 @@
       loading = false;
     }
   }
+  let viewGeneration = 0;
   async function refreshViewQuietly(resetStream = false) {
     if (!site) return;
-    // Whether a response still belongs to the site, panel, and range on screen.
-    const loaded = { id: site.id, view, range: rangeKey(range) };
-    const current = () => site?.id === loaded.id && view === loaded.view && rangeKey(range) === loaded.range;
+    // Whether a response still belongs on screen: nothing newer has been requested since (a
+    // rolling range like "today" names new dates after midnight under the same key) and the
+    // site, panel, and range are unchanged.
+    const loaded = { id: site.id, view, range: rangeKey(range), generation: ++viewGeneration };
+    const current = () =>
+      loaded.generation === viewGeneration && site?.id === loaded.id && view === loaded.view && rangeKey(range) === loaded.range;
     if (view === 'overview') {
       const id = site.id;
       const requested = rangeKey(range);

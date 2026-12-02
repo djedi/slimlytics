@@ -75,6 +75,7 @@ describe('dashboard routes', () => {
     expect(parse('from=2026-1-3&to=2026-01-09')).toEqual(DEFAULT_RANGE);
     expect(parse('from=2026-11-03')).toEqual(DEFAULT_RANGE);
     expect(parse('from=0099-05-01&to=0099-05-03')).toEqual(DEFAULT_RANGE);
+    expect(parse('from=1969-12-31&to=1970-01-02')).toEqual(DEFAULT_RANGE);
     expect(parse('from=2025-01-01&to=2026-01-03')).toEqual(DEFAULT_RANGE);
     expect(parse('from=2025-01-01&to=2026-01-02').period).toBe('2025-01-01..2026-01-02');
   });
@@ -129,6 +130,8 @@ describe('dashboard routes', () => {
     expect(shiftPeriod('this-year', -1, today)).toBe('2025-01-01..2025-12-31');
     // A step that would pass today stops there instead of overlapping the range it left.
     expect(shiftPeriod('2026-11-20..2026-11-26', 1, today)).toBe(5);
+    // Nor before the earliest date links accept.
+    expect(shiftPeriod('1970-01-01..1970-01-01', -1, today)).toBeNull();
     // Nothing lies after today.
     expect(shiftPeriod('today', 1, today)).toBeNull();
     expect(shiftPeriod(28, 1, today)).toBeNull();

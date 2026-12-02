@@ -3,6 +3,7 @@
   import { MediaQuery } from 'svelte/reactivity';
   import { CalendarDays, ChevronDown, ChevronLeft, ChevronRight } from '@lucide/svelte';
   import {
+    EARLIEST_DATE,
     MAX_RANGE_DAYS,
     addDays,
     addMonths,
@@ -51,9 +52,12 @@
     cursor = dates.to;
     month = monthOf(dates.to);
   }
+  // A new period replaces the draft; a new day (at midnight) only moves the calendar's limits,
+  // so a range being picked survives it.
+  let shown = untrack(() => period);
   $effect(() => {
-    void period;
-    void today;
+    if (period === shown) return;
+    shown = period;
     untrack(reset);
   });
 
@@ -79,6 +83,7 @@
   const problem = $derived(
     !chosen || startMissing ? 'Pick a start date'
     : chosen.to > today ? 'Pick dates up to today'
+    : chosen.from < EARLIEST_DATE ? `Pick dates from ${formatDateRange(EARLIEST_DATE, EARLIEST_DATE)} on`
     : chosenDays > MAX_RANGE_DAYS ? `Ranges can span up to ${MAX_RANGE_DAYS} days`
     : null
   );
@@ -115,9 +120,7 @@
     return Array.from({ length: days.length / 7 }, (_, row) => days.slice(row * 7, row * 7 + 7));
   }
 
-  /** Calendar dates before this are not offered; the Date maths below misreads years before 100. */
-  const EARLIEST = '1970-01-01';
-  const disabled = (date: string) => date > today || date < EARLIEST || (picking && !!start && Math.abs(daysBetween(start, date)) >= MAX_RANGE_DAYS);
+  const disabled = (date: string) => date > today || date < EARLIEST_DATE || (picking && !!start && Math.abs(daysBetween(start, date)) >= MAX_RANGE_DAYS);
   /** The day holding the calendar's one tab stop: the cursor, or the first open day on screen. */
   const tabStop = $derived.by(() => {
     const last = addDays(addMonths(month, 1), -1);
@@ -168,6 +171,8 @@
     if (!isDate(value)) return;
     if (which === 'start') start = value;
     else end = value;
+    // Keep the stored ends in order, so each field always edits the date it shows.
+    if (start && end && end < start) [start, end] = [end, start];
     cursor = value;
     showMonth(value);
   }
@@ -257,8 +262,8 @@
         ><span>Start date</span><input
           type="date"
           max={today}
-          min={EARLIEST}
-          value={start === null ? '' : chosen?.from}
+          min={EARLIEST_DATE}
+          value={start ?? ''}
           onchange={(event) => typed('start', event.currentTarget.value)}
         /></label
       >
@@ -267,8 +272,8 @@
         ><span>End date</span><input
           type="date"
           max={today}
-          min={EARLIEST}
-          value={end === null ? '' : start === null ? end : chosen?.to}
+          min={EARLIEST_DATE}
+          value={end ?? ''}
           onchange={(event) => typed('end', event.currentTarget.value)}
         /></label
       >
@@ -281,7 +286,7 @@
           type="button"
           class="nav"
           aria-label="Previous month"
-          disabled={months[0] <= EARLIEST}
+          disabled={months[0] <= EARLIEST_DATE}
           onclick={() => moveMonths(-1)}><ChevronLeft size={16} /></button>
         <button
           type="button"

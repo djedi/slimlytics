@@ -123,4 +123,31 @@ describe('date range picker', () => {
     expect(day(/December 1, 2025/)).toHaveFocus();
     expect(day(/December 1, 2025/)).toHaveAttribute('tabindex', '0');
   });
+
+  it('keeps each typed field editing the date it shows', async () => {
+    const onchange = setup(7);
+    // Typing an end before the start swaps them on screen and in the draft.
+    await fireEvent.change(screen.getByLabelText('End date'), { target: { value: '2026-11-20' } });
+    expect(screen.getByLabelText('Start date')).toHaveValue('2026-11-20');
+    expect(screen.getByLabelText('End date')).toHaveValue('2026-11-25');
+    await fireEvent.change(screen.getByLabelText('End date'), { target: { value: '' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(onchange).toHaveBeenCalledWith('2026-11-20..2026-11-20');
+  });
+
+  it('keeps a range being picked when the day changes', async () => {
+    const onchange = vi.fn();
+    const { rerender } = render(DateRangePicker, { period: 28, today, onchange });
+    await fireEvent.click(day(/November 10, 2026/));
+    await fireEvent.click(day(/November 12, 2026/));
+    await rerender({ period: 28, today: '2026-12-02', onchange });
+    await fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
+    expect(onchange).toHaveBeenCalledWith('2026-11-10..2026-11-12');
+  });
+
+  it('refuses typed dates before the earliest allowed', async () => {
+    setup();
+    await fireEvent.change(screen.getByLabelText('Start date'), { target: { value: '1969-12-01' } });
+    expect(screen.getByRole('button', { name: 'Apply' })).toBeDisabled();
+  });
 });

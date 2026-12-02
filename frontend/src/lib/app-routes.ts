@@ -41,6 +41,8 @@ export type Period = NamedPeriod | number | CustomPeriod;
 export type Compare = 'previous' | 'week';
 export interface DateRange { period: Period; compare: Compare }
 
+/** The earliest date any range may cover: links, typed dates, the calendar, and stepping agree. */
+export const EARLIEST_DATE = '1970-01-01';
 /** The API accepts at most 367 days (to - from <= 366). */
 export const MAX_RANGE_DAYS = 367;
 export const DEFAULT_RANGE: DateRange = { period: 28, compare: 'previous' };
@@ -76,8 +78,7 @@ const endOfMonth = (date: string) => addDays(addMonths(date, 1), -1);
 const startOfMonth = (date: string) => `${date.slice(0, 8)}01`;
 /** Whether `value` is a real calendar date written as YYYY-MM-DD. */
 export function isDate(value: string | null | undefined): value is string {
-  // Years before 1000 are refused: Date.UTC reads years 0-99 as 1900-1999.
-  return !!value && /^[1-9]\d{3}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(dateMs(value)) && new Date(dateMs(value)).toISOString().startsWith(value);
+  return !!value && /^\d{4}-\d{2}-\d{2}$/.test(value) && !Number.isNaN(dateMs(value)) && new Date(dateMs(value)).toISOString().startsWith(value);
 }
 /** The viewer's own calendar date. */
 function viewerToday() {
@@ -182,7 +183,7 @@ export function shiftPeriod(period: Period, direction: -1 | 1, today: string): P
     const nextTo = unit === 'year' ? `${nextFrom.slice(0, 4)}-12-31` : endOfMonth(nextFrom);
     next = { from: nextFrom, to: nextTo < today ? nextTo : today };
   }
-  if (next.from > today || (direction === 1 && to >= today)) return null;
+  if (next.from > today || next.from < EARLIEST_DATE || (direction === 1 && to >= today)) return null;
   return settle(next.from, next.to, today, unit);
 }
 
@@ -221,7 +222,7 @@ function parsePeriod(params: URLSearchParams): Period | null {
   if (isDate(from) && isDate(to)) {
     const period = customPeriod(from, to);
     const dates = customDates(period);
-    return daysBetween(dates.from, dates.to) < MAX_RANGE_DAYS ? period : null;
+    return dates.from >= EARLIEST_DATE && daysBetween(dates.from, dates.to) < MAX_RANGE_DAYS ? period : null;
   }
   if (from !== null || to !== null) return null;
   const days = params.get('days');
