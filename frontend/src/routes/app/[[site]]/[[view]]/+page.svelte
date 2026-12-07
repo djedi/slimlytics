@@ -57,6 +57,7 @@
     type Goal,
     type Journey,
     type LiveEvent,
+    type ExcludedTraffic,
     type Overview,
     type ReportRow,
     type ReportSubscription,
@@ -94,6 +95,14 @@
   import ReportTable from '$lib/components/ReportTable.svelte';
   import TrafficChart from '$lib/components/TrafficChart.svelte';
   import DateRangePicker from '$lib/components/DateRangePicker.svelte';
+  import TrafficViewSwitch from '$lib/components/TrafficViewSwitch.svelte';
+  import {
+    BOT_REASON_LABELS,
+    TRAFFIC_VIEW_NOTICE,
+    loadTrafficView,
+    saveTrafficView,
+    type TrafficView
+  } from '$lib/traffic-view';
   import InsightsView from '$lib/components/insights/InsightsView.svelte';
   import SearchConsoleView from '$lib/components/SearchConsoleView.svelte';
   import BingWebmasterView from '$lib/components/BingWebmasterView.svelte';
@@ -260,6 +269,10 @@
   let selectedVisitor = $state<Visitor | null>(null);
   let source: EventSource | null = null;
   let theme = $state<Theme>('system');
+  // Which traffic the overview, all-sites cards, and dimension reports count, for every site.
+  let traffic = $state<TrafficView>('human');
+  // Events bot detection left out of the open site's range, by reason.
+  let excluded = $state<ExcludedTraffic | null>(null);
   let newGoal = $state(false);
   let goalName = $state('');
   let goalTarget = $state('');
@@ -275,6 +288,7 @@
 
   onMount(() => {
     theme = (localStorage.getItem('slimlytics_theme') ?? 'system') as Theme;
+    traffic = loadTrafficView();
     api.useSession(browserSession);
     if (!api.accessToken && !demo) {
       void goto('/login');
@@ -356,7 +370,7 @@
       // A site load still in flight no longer owns the spinner or the error banner.
       viewLoads++;
       latestViewWindow = '';
-      if (sitesRange !== rangeKey(range)) await loadSites();
+      if (sitesRange !== dataKey(range)) await loadSites();
       else loading = false;
       return;
     }
@@ -371,6 +385,22 @@
     view = nextView;
     await loadView();
   }
+  /** Data loaded for a range is only reusable under the same traffic view. */
+  function dataKey(value: DateRange) {
+    return `${rangeKey(value)}|${traffic}`;
+  }
+  const DIMENSION_VIEWS = ['pages', 'referrers', 'countries', 'regions', 'cities', 'devices', 'browsers', 'operating-systems', 'campaigns'];
+  /** Views whose numbers follow the traffic switch; goals, insights, visitors and the rest count people only. */
+  const followsTraffic = $derived(!site || view === 'overview' || DIMENSION_VIEWS.includes(view));
+  function changeTraffic(next: TrafficView) {
+    traffic = next;
+    saveTrafficView(next);
+    // Every site's cards and the open view were counted under the old view.
+    sitesRange = null;
+    if (site) void loadView();
+    else void loadSites();
+  }
+
   function changeRange(next: DateRange) {
     // A comparison the new period does not offer falls back to the previous period.
     const compare = compareOptions(next.period).some((option) => option.value === next.compare) ? next.compare : 'previous';
@@ -461,17 +491,18 @@
       if (page.url.searchParams.get('billing') === 'success') void confirmCheckout();
     });
     const requested = range;
+    const requestedKey = dataKey(requested);
     const request = ++sitesRequest;
     // Start the stats now, but show the site list (and resolve deep links) as soon as it arrives.
     const listed = api.sites();
-    const summaries = api.siteSummaries(requested, listed);
+    const summaries = api.siteSummaries(requested, listed, traffic);
     summaries.catch(() => {});
     try {
       const loaded = await listed;
       if (request !== sitesRequest) return;
       sites = loaded.map((item) => ({ ...item, overview: undefined }));
       // The stats for this range are on their way; returning to All sites must not reload them.
-      sitesRange = rangeKey(requested);
+      sitesRange = requestedKey;
       summariesPending = true;
     } catch (reason) {
       if (request === sitesRequest) {
@@ -512,14 +543,15 @@
   }
   async function refreshSitesQuietly() {
     const requested = range;
+    const requestedKey = dataKey(requested);
     const request = ++sitesRequest;
     const edits = sitesEdits;
     const listed = api.sites();
-    const [loaded, overviews] = await Promise.all([listed, api.siteSummaries(requested, listed)]);
+    const [loaded, overviews] = await Promise.all([listed, api.siteSummaries(requested, listed, traffic)]);
     // A site added or edited meanwhile is newer than this snapshot; the next tick picks it up.
     if (request !== sitesRequest || edits !== sitesEdits) return;
     sites = applySummaries(loaded, overviews);
-    sitesRange = rangeKey(requested);
+    sitesRange = requestedKey;
   }
   let viewLoads = 0;
   async function loadView() {
@@ -550,7 +582,8 @@
     // resolves to are those of the newest request. Overlapping polls for the same dates all
     // stay valid, but after midnight a rolling range like "today" names new dates under the
     // same key, so a slow response for the old day is dropped.
-    const loaded = { id: site.id, view, range: rangeKey(range) };
+    const loaded = { id: site.id, view, range: dataKey(range) };
+    const shown = traffic;
     // Every request in this refresh asks for the same fixed dates, even if one starts after
     // midnight; the API reads only from/to (and compare), so this changes nothing else.
     const span = dates(range.period, site.timezone);
@@ -566,21 +599,24 @@
     latestViewWindow = requestedWindow;
     /** Claims the screen for this response unless it is superseded or older than what is shown. */
     const current = () => {
-      if (latestViewWindow !== requestedWindow || site?.id !== loaded.id || view !== loaded.view || rangeKey(range) !== loaded.range) return false;
+      if (latestViewWindow !== requestedWindow || site?.id !== loaded.id || view !== loaded.view || dataKey(range) !== loaded.range) return false;
       if (request < viewWindowStart || request < appliedViewRequest) return false;
       appliedViewRequest = request;
       return true;
     };
     if (view === 'overview') {
       const id = site.id;
-      const [nextOverview, pages, referrers] = await Promise.all([
-        api.overview(id, { ...range, period }),
-        api.report(id, 'pages', period),
-        api.report(id, 'referrers', period)
+      const [nextOverview, pages, referrers, nextExcluded] = await Promise.all([
+        api.overview(id, { ...range, period }, shown),
+        api.report(id, 'pages', period, shown),
+        api.report(id, 'referrers', period, shown),
+        // Only a caption: a failure must not blank the overview.
+        api.excludedTraffic(id, period).catch(() => null)
       ]);
       // A newer selection (another site, range, comparison, or day) owns the page now.
       if (!current()) return;
       overview = nextOverview;
+      excluded = nextExcluded;
       topPages = (demo ? demoReport('pages') : pages).slice(0, 5);
       topReferrers = (demo ? demoReport('referrers') : referrers).slice(0, 5);
       // Keep sidebar "online now" in sync.
@@ -588,7 +624,7 @@
         item.id === site?.id ? { ...item, overview: nextOverview } : item
       );
       // That entry now holds this range; the workspace cache no longer has one consistent range.
-      if (rangeKey(range) !== sitesRange) sitesRange = null;
+      if (dataKey(range) !== sitesRange) sitesRange = null;
     } else if (view === 'insights') {
       // Load sections independently so one failing query cannot blank the whole page.
       const id = site.id;
@@ -653,7 +689,7 @@
       ].includes(view)
     )
     {
-      const rows = await api.report(site.id, view, period);
+      const rows = await api.report(site.id, view, period, shown);
       if (current()) report = rows;
     } else if (view === 'visitors') {
       const rows = await api.visitors(site.id, period);
@@ -1375,6 +1411,7 @@
             narrowExtra={isSingleDay(range.period) ? compareControl : undefined}
           />
           {#if isSingleDay(range.period)}{@render compareControl()}{/if}
+          {#if followsTraffic}<TrafficViewSwitch value={traffic} onchange={changeTraffic} />{/if}
           <button class="icon-button" aria-label="Notifications"><Bell size={18} /></button>
           <a class="avatar" href="/account" aria-label="Account security">{initials || 'ME'}</a>
         </div>
@@ -1382,6 +1419,11 @@
       {#if error}
         <div class="alert page-alert" role="alert">
           <span>{error}</span><button onclick={() => void (site ? loadView() : loadSites())}>Retry</button>
+        </div>
+      {/if}
+      {#if traffic !== 'human' && followsTraffic}
+        <div class="alert page-alert traffic-alert" role="status">
+          <span><strong>Not just people.</strong> {TRAFFIC_VIEW_NOTICE[traffic]}</span><button onclick={() => changeTraffic('human')}>Show people only</button>
         </div>
       {/if}
       {#if loading}
@@ -1489,6 +1531,14 @@
           >
         {/if}
       {:else if view === 'overview' && overview}
+        {#if excluded && excluded.total > 0}
+          <p class="excluded-note muted">
+            {traffic === 'human' ? 'Not counted' : 'Included here'}: {excluded.total.toLocaleString()} automated
+            {excluded.total === 1 ? 'event' : 'events'} flagged by bot detection ({excluded.byReason
+              .map((row) => `${row.events.toLocaleString()} ${BOT_REASON_LABELS[row.reason] ?? row.reason}`)
+              .join(', ')}).
+          </p>
+        {/if}
         <section class="metric-grid overview-metrics" aria-label="Key metrics">
           <article class="metric-card featured">
             <div><small>Visitors</small><Users size={17} aria-hidden="true" /></div>

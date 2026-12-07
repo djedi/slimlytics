@@ -160,3 +160,4 @@
 .sidebar-foot .sidebar-link{text-decoration:none;color:#99a6b7;min-height:38px;border-radius:7px;padding:0 11px;display:flex;align-items:center;gap:11px}.sidebar-foot .sidebar-link:hover,.sidebar-foot .sidebar-link:focus-visible{background:#182331;color:#fff}
 
 .mascot-logo { display: block; width: 38px; height: 38px; flex: none; object-fit: contain; }
+.traffic-alert{border-color:color-mix(in srgb,#d58b16 45%,var(--line));background:color-mix(in srgb,#d58b16 12%,var(--surface));color:var(--text)}.excluded-note{margin:-4px 0 14px;font-size:11px}

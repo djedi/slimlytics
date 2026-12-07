@@ -194,6 +194,19 @@ pub fn client_metadata(user_agent: &str) -> ClientMetadata {
     }
 }
 
+/// Reason a browser-collected event that passed [`traffic_class`] as human is still automated,
+/// as stored in `events.bot_reason`. Browser collection only: server ingestion forwards
+/// access-log user agents such as a mobile app's HTTP client, which are legitimately
+/// unrecognised.
+pub fn browser_bot_reason(client: &ClientMetadata, webdriver: bool) -> Option<&'static str> {
+    if webdriver {
+        return Some("webdriver");
+    }
+    // A page running the tracker is a browser, so a user agent naming neither a browser nor an
+    // operating system (including an empty one) is a scripted client.
+    (client.browser == "Other" && client.os == "Other").then_some("unparseable-ua")
+}
+
 pub fn origin_allowed(origin: Option<&str>, allowed: &[String]) -> bool {
     origin.is_some_and(|value| allowed.iter().any(|allowed| allowed == value))
 }

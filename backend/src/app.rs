@@ -33,7 +33,7 @@ use crate::{
     models::*,
     porkbun::{is_dns_label, key_hint, relative_name, zone_candidates, PorkbunConfig},
     privacy::sanitize_url,
-    reporting::{compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds},
+    reporting::{compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, TrafficView},
     search_console::{
         authorization_url, decrypt_token, domain_property, encrypt_token, forbidden_message,
         missing_scopes, oauth_state, preferred_property, site_resource_url, state_hash,
@@ -45,8 +45,8 @@ use crate::{
     },
     site_icon::{fetch_favicon, normalize_color},
     traffic::{
-        automation_for, client_metadata, collection_origin_allowed, origin_allowed, traffic_class,
-        RateLimiter,
+        automation_for, browser_bot_reason, client_metadata, collection_origin_allowed,
+        origin_allowed, traffic_class, RateLimiter,
     },
     webhooks::{signing_secret, validate_webhook_url},
 };
@@ -424,6 +424,10 @@ pub fn app(state: AppState) -> Router {
         .route("/api/sites/summary", get(site_summaries))
         .route("/api/sites/{site_id}/overview", get(overview))
         .route("/api/sites/{site_id}/reports/{dimension}", get(report))
+        .route(
+            "/api/sites/{site_id}/excluded-traffic",
+            get(excluded_traffic),
+        )
         .route(
             "/api/sites/{site_id}/insights/journeys",
             get(common_journeys),
@@ -1573,9 +1577,19 @@ async fn collect(
         .as_deref()
         .and_then(|v| Url::parse(v).ok())
         .and_then(|v| v.host_str().map(str::to_owned));
-    let class = traffic_class(ua, ip, &state.internal_ips);
+    let mut class = traffic_class(ua, ip, &state.internal_ips);
     let automation = automation_for(ua, ip);
     let client = client_metadata(ua);
+    // Heuristics only refine human traffic; known crawlers keep bot_reason NULL, and internal
+    // addresses stay internal.
+    let bot_reason = if class == "human" {
+        browser_bot_reason(&client, input.webdriver)
+    } else {
+        None
+    };
+    if bot_reason.is_some() {
+        class = "bot";
+    }
     if !input.properties.is_object() {
         record_collection_rejection(&state.pool, site, "invalid_properties").await;
         return Err(ApiError::BadRequest("properties must be an object".into()));
@@ -1641,10 +1655,10 @@ async fn collect(
             title,country_code,region,city,continent_code,device_type,browser,browser_version,os,
             os_version,utm_source,utm_medium,utm_campaign,utm_term,utm_content,revenue_amount,
             revenue_currency,content_id,content_type,content_author,automation_name,
-            automation_category,properties,traffic_class,privacy_mode,tracker_version
+            automation_category,properties,traffic_class,privacy_mode,tracker_version,bot_reason
          ) VALUES(
             $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
-            $22,$23,$24,$25::numeric,$26,$27,$28,$29,$30,$31,$32,$33::traffic_class,$34,$35
+            $22,$23,$24,$25::numeric,$26,$27,$28,$29,$30,$31,$32,$33::traffic_class,$34,$35,$36
          ) RETURNING id",
     )
     .bind(site)
@@ -1682,18 +1696,22 @@ async fn collect(
     .bind(class)
     .bind(privacy_mode)
     .bind(tracker_version.as_deref())
+    .bind(bot_reason)
     .fetch_one(&mut *tx)
     .await?;
-    complete_goals(
-        &mut tx,
-        site,
-        event_id,
-        &ids.visitor_id,
-        at,
-        &input.name,
-        parsed.path(),
-    )
-    .await?;
+    // Same rule as server ingestion: only human events complete goals.
+    if class == "human" {
+        complete_goals(
+            &mut tx,
+            site,
+            event_id,
+            &ids.visitor_id,
+            at,
+            &input.name,
+            parsed.path(),
+        )
+        .await?;
+    }
     let payload = json!({
         "id": event_id,
         "type": input.name,
@@ -2025,8 +2043,15 @@ async fn counts(
     site: Uuid,
     a: DateTime<Utc>,
     b: DateTime<Utc>,
+    view: TrafficView,
 ) -> Result<(i64, i64, i64, i64), ApiError> {
-    Ok(sqlx::query_as("SELECT count(*) FILTER(WHERE event_name='pageview'),count(DISTINCT visitor_id),count(DISTINCT session_id),count(*) FILTER(WHERE event_name<>'pageview') FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human'").bind(site).bind(a).bind(b).fetch_one(pool).await?)
+    let sql = view.apply("SELECT count(*) FILTER(WHERE event_name='pageview'),count(DISTINCT visitor_id),count(DISTINCT session_id),count(*) FILTER(WHERE event_name<>'pageview') FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human'");
+    Ok(sqlx::query_as(&sql)
+        .bind(site)
+        .bind(a)
+        .bind(b)
+        .fetch_one(pool)
+        .await?)
 }
 fn metric(current: i64, previous: i64) -> Metric {
     Metric {
@@ -2049,17 +2074,18 @@ async fn overview(
     let ((a, b, _), timezone) = bounds(&s.pool, site, q.from, q.to).await?;
     let (pa, pb, _) = compare_bounds(q.from, q.to, &timezone, q.compare, Utc::now())
         .map_err(|message| ApiError::BadRequest(message.into()))?;
-    let c = counts(&s.pool, site, a, b).await?;
-    let old = counts(&s.pool, site, pa, pb).await?;
-    let current_online: i64 = sqlx::query_scalar(
+    let view = q.traffic;
+    let c = counts(&s.pool, site, a, b, view).await?;
+    let old = counts(&s.pool, site, pa, pb, view).await?;
+    let current_online: i64 = sqlx::query_scalar(&view.apply(
         "SELECT count(DISTINCT visitor_id) FROM events \
          WHERE site_id=$1 AND traffic_class='human' \
          AND occurred_at > now() - interval '5 minutes'",
-    )
+    ))
     .bind(site)
     .fetch_one(&s.pool)
     .await?;
-    let (bounce_rate, avg_duration_seconds): (f64, f64) = sqlx::query_as(
+    let (bounce_rate, avg_duration_seconds): (f64, f64) = sqlx::query_as(&view.apply(
         "SELECT \
          COALESCE(100.0 * count(*) FILTER (WHERE page_views=1) / NULLIF(count(*),0),0)::float8, \
          COALESCE(avg(duration_seconds),0)::float8 \
@@ -2071,14 +2097,16 @@ async fn overview(
            WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' \
            GROUP BY session_id \
          ) sessions WHERE page_views > 0",
-    )
+    ))
     .bind(site)
     .bind(a)
     .bind(b)
     .fetch_one(&s.pool)
     .await?;
-    let trend: Vec<TrendPoint> = sqlx::query_as(
-        "SELECT day::date date, \
+    // Daily rollups hold human counts only; other views group raw events by local day.
+    let trend_sql = if view == TrafficView::Human {
+        std::borrow::Cow::Borrowed(
+            "SELECT day::date date, \
          COALESCE(r.visitors,live.visitors,0)::bigint visitors, \
          COALESCE(r.page_views,live.page_views,0)::bigint page_views \
          FROM generate_series($2::date,$3::date,interval '1 day') day \
@@ -2091,18 +2119,35 @@ async fn overview(
              AND (occurred_at AT TIME ZONE $4)::date=day::date \
          ) live ON true \
          ORDER BY day",
-    )
-    .bind(site)
-    .bind(q.from)
-    .bind(q.to)
-    .bind(&timezone)
-    .bind(a)
-    .bind(b)
-    .fetch_all(&s.pool)
-    .await?;
+        )
+    } else {
+        std::borrow::Cow::Owned(format!(
+            "SELECT day::date date, COALESCE(t.visitors,0)::bigint visitors, \
+             COALESCE(t.page_views,0)::bigint page_views \
+             FROM generate_series($2::date,$3::date,interval '1 day') day \
+             LEFT JOIN ( \
+               SELECT (occurred_at AT TIME ZONE $4)::date local_day, \
+                 count(DISTINCT visitor_id) visitors, \
+                 count(*) FILTER(WHERE event_name='pageview') page_views \
+               FROM events WHERE site_id=$1 AND occurred_at >= $5 AND occurred_at < $6 \
+                 AND {} GROUP BY 1 \
+             ) t ON t.local_day=day::date \
+             ORDER BY day",
+            view.predicate()
+        ))
+    };
+    let trend: Vec<TrendPoint> = sqlx::query_as(&trend_sql)
+        .bind(site)
+        .bind(q.from)
+        .bind(q.to)
+        .bind(&timezone)
+        .bind(a)
+        .bind(b)
+        .fetch_all(&s.pool)
+        .await?;
     let hourly = if q.from == q.to {
         let shift = compare_shift(q.from, q.to, q.compare);
-        Some(hourly_trend(&s.pool, site, &timezone, shift, (a, b)).await?)
+        Some(hourly_trend(&s.pool, site, &timezone, shift, (a, b), view).await?)
     } else {
         None
     };
@@ -2126,6 +2171,7 @@ async fn hourly_trend(
     timezone: &str,
     shift: chrono::Days,
     (a, b): (DateTime<Utc>, DateTime<Utc>),
+    view: TrafficView,
 ) -> Result<Vec<HourPoint>, ApiError> {
     let slots = hour_slots(timezone, a, b, shift)
         .map_err(|message| ApiError::BadRequest(message.into()))?;
@@ -2134,7 +2180,7 @@ async fn hourly_trend(
     let ends: Vec<_> = slots.iter().map(|slot| slot.end).collect();
     let prior_starts: Vec<_> = slots.iter().map(|slot| slot.prior_start).collect();
     let prior_ends: Vec<_> = slots.iter().map(|slot| slot.prior_end).collect();
-    let mut points: Vec<HourPoint> = sqlx::query_as(
+    let mut points: Vec<HourPoint> = sqlx::query_as(&view.apply(
         "SELECT s.hour, \
            (SELECT count(DISTINCT visitor_id) FROM events WHERE site_id=$1 AND traffic_class='human' \
              AND occurred_at >= s.a AND occurred_at < s.b) AS visitors, \
@@ -2147,7 +2193,7 @@ async fn hourly_trend(
          FROM unnest($2::int[],$3::timestamptz[],$4::timestamptz[],$5::timestamptz[],$6::timestamptz[]) \
            WITH ORDINALITY s(hour,a,b,pa,pb,n) \
          ORDER BY s.n",
-    )
+    ))
     .bind(site)
     .bind(&hours)
     .bind(&starts)
@@ -2174,7 +2220,7 @@ const PREVIOUS_VISITORS_PRUNE_AT: usize = 4096;
 
 type SummaryRow = (Uuid, i64, i64, i64);
 /// A site and its previous period's start and end.
-type PreviousPeriodKey = (Uuid, DateTime<Utc>, DateTime<Utc>);
+type PreviousPeriodKey = (Uuid, DateTime<Utc>, DateTime<Utc>, TrafficView);
 type SessionRow = (Uuid, f64, f64);
 type SummaryTrendRow = (Uuid, chrono::NaiveDate, i64, i64);
 
@@ -2196,6 +2242,7 @@ async fn site_summaries(
     .await?;
     let now = Instant::now();
     let wall_now = Utc::now();
+    let view = q.traffic;
     let (mut ids, mut starts, mut ends, mut zones) = (vec![], vec![], vec![], vec![]);
     // Each site's comparison window: where its scan starts, where it ends, and the cache key.
     let (mut prior_starts, mut prior_ends, mut prior_keys) = (vec![], vec![], vec![]);
@@ -2211,7 +2258,11 @@ async fn site_summaries(
         };
         // Only a period that has fully ended is cached; a future range's "previous" can be live.
         let cacheable = pb <= wall_now;
-        let prior_start = match s.previous_visitors.get(&(id, pa, pb)).filter(|_| cacheable) {
+        let prior_start = match s
+            .previous_visitors
+            .get(&(id, pa, pb, view))
+            .filter(|_| cacheable)
+        {
             Some(entry) if now.duration_since(entry.0) < PREVIOUS_VISITORS_TTL => {
                 cached.insert(id, entry.1);
                 // An empty previous window, so the query skips rescanning that period.
@@ -2232,7 +2283,7 @@ async fn site_summaries(
     }
     // Per-site DISTINCT subqueries hash-aggregate each site separately, several times faster
     // than count(DISTINCT ...) FILTER over every site's rows at once.
-    let visitors = sqlx::query_as::<_, SummaryRow>(
+    let visitors_sql = view.apply(
         "SELECT r.site_id, \
            (SELECT count(*) FROM (SELECT DISTINCT visitor_id FROM events \
              WHERE site_id=r.site_id AND traffic_class='human' \
@@ -2244,14 +2295,15 @@ async fn site_summaries(
              AND event_name='pageview' AND occurred_at >= r.a AND occurred_at < r.b) \
          FROM unnest($1::uuid[],$2::timestamptz[],$3::timestamptz[],$4::timestamptz[],$5::timestamptz[]) \
            r(site_id,a,b,pa,pb)",
-    )
-    .bind(&ids)
-    .bind(&starts)
-    .bind(&ends)
-    .bind(&prior_starts)
-    .bind(&prior_ends)
-    .fetch_all(&s.pool);
-    let sessions = sqlx::query_as::<_, SessionRow>(
+    );
+    let visitors = sqlx::query_as::<_, SummaryRow>(&visitors_sql)
+        .bind(&ids)
+        .bind(&starts)
+        .bind(&ends)
+        .bind(&prior_starts)
+        .bind(&prior_ends)
+        .fetch_all(&s.pool);
+    let sessions_sql = view.apply(
         "SELECT r.site_id, \
            COALESCE(100.0 * count(*) FILTER (WHERE page_views=1) / NULLIF(count(page_views),0),0)::float8, \
            COALESCE(avg(duration_seconds),0)::float8 \
@@ -2264,16 +2316,18 @@ async fn site_summaries(
            GROUP BY session_id \
          ) sessions ON page_views > 0 \
          GROUP BY r.site_id",
-    )
-    .bind(&ids)
-    .bind(&starts)
-    .bind(&ends)
-    .fetch_all(&s.pool);
+    );
+    let sessions = sqlx::query_as::<_, SessionRow>(&sessions_sql)
+        .bind(&ids)
+        .bind(&starts)
+        .bind(&ends)
+        .fetch_all(&s.pool);
     // Completed days come from daily_site_rollups; only days without a rollup row (today,
     // or days the hourly refresh has not reached) read raw events. The rollup check sits
     // inside the lateral so PostgreSQL skips the raw scan instead of discarding its result.
-    let trend = sqlx::query_as::<_, SummaryTrendRow>(
-        "SELECT r.site_id, day::date, \
+    let trend_sql = if view == TrafficView::Human {
+        std::borrow::Cow::Borrowed(
+            "SELECT r.site_id, day::date, \
            COALESCE(ru.visitors,live.visitors,0)::bigint, \
            COALESCE(ru.page_views,live.page_views,0)::bigint \
          FROM unnest($1::uuid[],$2::timestamptz[],$3::timestamptz[],$4::text[]) r(site_id,a,b,tz) \
@@ -2287,21 +2341,41 @@ async fn site_summaries(
              AND (occurred_at AT TIME ZONE r.tz)::date=day::date \
          ) live ON true \
          ORDER BY r.site_id, day",
-    )
-    .bind(&ids)
-    .bind(&starts)
-    .bind(&ends)
-    .bind(&zones)
-    .bind(q.from)
-    .bind(q.to)
-    .fetch_all(&s.pool);
-    let online = sqlx::query_as::<_, (Uuid, i64)>(
+        )
+    } else {
+        // Rollups hold human counts only: group each site's raw events by its local day.
+        std::borrow::Cow::Owned(format!(
+            "SELECT r.site_id, day::date, COALESCE(t.visitors,0)::bigint, \
+               COALESCE(t.page_views,0)::bigint \
+             FROM unnest($1::uuid[],$2::timestamptz[],$3::timestamptz[],$4::text[]) r(site_id,a,b,tz) \
+             CROSS JOIN generate_series($5::date,$6::date,interval '1 day') day \
+             LEFT JOIN LATERAL ( \
+               SELECT count(DISTINCT visitor_id) visitors, \
+                 count(*) FILTER(WHERE event_name='pageview') page_views \
+               FROM events WHERE site_id=r.site_id AND {} \
+                 AND occurred_at >= GREATEST(r.a, (day::date::timestamp AT TIME ZONE r.tz)) \
+                 AND occurred_at < LEAST(r.b, ((day::date + 1)::timestamp AT TIME ZONE r.tz)) \
+             ) t ON true \
+             ORDER BY r.site_id, day",
+            view.predicate()
+        ))
+    };
+    let trend = sqlx::query_as::<_, SummaryTrendRow>(&trend_sql)
+        .bind(&ids)
+        .bind(&starts)
+        .bind(&ends)
+        .bind(&zones)
+        .bind(q.from)
+        .bind(q.to)
+        .fetch_all(&s.pool);
+    let online_sql = view.apply(
         "SELECT site_id, count(DISTINCT visitor_id) FROM events \
          WHERE site_id=ANY($1) AND traffic_class='human' \
          AND occurred_at > now() - interval '5 minutes' GROUP BY site_id",
-    )
-    .bind(&ids)
-    .fetch_all(&s.pool);
+    );
+    let online = sqlx::query_as::<_, (Uuid, i64)>(&online_sql)
+        .bind(&ids)
+        .fetch_all(&s.pool);
     let (visitors, sessions, trend, online) = tokio::try_join!(visitors, sessions, trend, online)?;
 
     let mut visitors: std::collections::HashMap<_, _> = visitors
@@ -2336,7 +2410,7 @@ async fn site_summaries(
                 Some(&previous) => previous,
                 None if pb <= wall_now => {
                     s.previous_visitors
-                        .insert((id, pa, pb), (now, scanned_previous));
+                        .insert((id, pa, pb, view), (now, scanned_previous));
                     scanned_previous
                 }
                 None => scanned_previous,
@@ -2382,7 +2456,7 @@ async fn report(
              FROM ranked WHERE rank=1 GROUP BY path ORDER BY views DESC LIMIT $4"
         );
         return Ok(Json(
-            sqlx::query_as(&sql)
+            sqlx::query_as(&q.traffic.apply(&sql))
                 .bind(site)
                 .bind(a)
                 .bind(b)
@@ -2436,7 +2510,7 @@ async fn report(
     };
     let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' {extra_filter} GROUP BY 1 ORDER BY views DESC LIMIT $4");
     Ok(Json(
-        sqlx::query_as(&sql)
+        sqlx::query_as(&q.traffic.apply(&sql))
             .bind(site)
             .bind(a)
             .bind(b)
@@ -2444,6 +2518,36 @@ async fn report(
             .fetch_all(&s.pool)
             .await?,
     ))
+}
+
+/// Events in a range that bot heuristics removed from visitor reports, by reason. Served by
+/// the small `bot_reason IS NOT NULL` partial index, so it is cheap beside the overview.
+async fn excluded_traffic(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, false).await?;
+    let ((a, b, _), _) = bounds(&s.pool, site, q.from, q.to).await?;
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT bot_reason,count(*)::bigint FROM events
+         WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND bot_reason IS NOT NULL
+         GROUP BY 1 ORDER BY 2 DESC,1",
+    )
+    .bind(site)
+    .bind(a)
+    .bind(b)
+    .fetch_all(&s.pool)
+    .await?;
+    let total: i64 = rows.iter().map(|(_, events)| events).sum();
+    Ok(Json(json!({
+        "total": total,
+        "byReason": rows
+            .into_iter()
+            .map(|(reason, events)| json!({"reason": reason, "events": events}))
+            .collect::<Vec<_>>(),
+    })))
 }
 
 async fn common_journeys(
@@ -5205,8 +5309,8 @@ async fn mcp_analytics_summary(
     let (site, from, to) = mcp_site_and_range(arguments)?;
     require_site(&state.pool, user, site, false).await?;
     let ((start, end, prior), timezone) = bounds(&state.pool, site, from, to).await?;
-    let current = counts(&state.pool, site, start, end).await?;
-    let previous = counts(&state.pool, site, prior, start).await?;
+    let current = counts(&state.pool, site, start, end, TrafficView::Human).await?;
+    let previous = counts(&state.pool, site, prior, start, TrafficView::Human).await?;
     let engagement: (f64, f64) = sqlx::query_as(
         "SELECT
            COALESCE(100.0*count(*) FILTER(WHERE page_views=1)/NULLIF(count(*),0),0)::float8,
@@ -5497,7 +5601,7 @@ async fn mcp(
                 "name":"slimlytics","title":"Slimlytics Analytics","version":"1.0.0",
                 "description":"Deterministic privacy-minded web and marketing analytics."
               },
-              "instructions":"For website installation call setup_site with name, domain and optional serverType (caddy, nginx, apache). Install returned first-party proxy routes and snippet in the website, then verify both URLs and a page view. Preserve consent, DNT and GPC. Repeated setup reuses the domain. To track signups, purchases or other conversions call create_goal with an event name, send that event from the website as the returned instrumentation shows, then read conversions_report. Use explicit site IDs and inclusive date ranges for analytics; report dataThrough and evidence."
+              "instructions":"For website installation call setup_site with name, domain and optional serverType (caddy, nginx, apache). Install returned first-party proxy routes and snippet in the website, then verify both URLs and that a page view arrived (dataThrough advances; a visit from an automated browser such as Playwright is recorded as bot traffic and is left out of visitor counts, so check from a normal browser). Preserve consent, DNT and GPC. Repeated setup reuses the domain. To track signups, purchases or other conversions call create_goal with an event name, send that event from the website as the returned instrumentation shows, then read conversions_report. Use explicit site IDs and inclusive date ranges for analytics; report dataThrough and evidence."
             }),
         )).into_response());
     }

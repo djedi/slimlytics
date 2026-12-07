@@ -1,4 +1,5 @@
 import { DEFAULT_RANGE, periodDates, periodDays, type DateRange, type Period } from './app-routes';
+import { trafficQuery, type TrafficView } from './traffic-view';
 
 export interface TrendPoint { date: string; visitors: number; pageViews: number }
 /** One local hour of a single-day range, beside the same hour of the day it is compared with. */
@@ -276,6 +277,8 @@ const demoSearchConsole = (dimension: SearchConsoleDimension, days: number): Sea
     : searchConsoleLabels[dimension].map((label, i) => demoSearchRow(label, i));
 export const demoReport = (type: string): ReportRow[] => (reportLabels[type] ?? []).map((label, i) => ({ label, value: 1420 - i * 219, secondary: `${Math.max(5, 38 - i * 6)}%`, change: i % 2 ? -2.1 : 8.4 }));
 
+export interface ExcludedTraffic { total: number; byReason: { reason: string; events: number }[] }
+
 export class ApiClient {
   private token = '';
   private base: string;
@@ -491,8 +494,9 @@ export class ApiClient {
   rotateServerKey(id: string) { return this.request<{ serverWriteKey: string }>(`/sites/${id}/rotate-server-key`, { method: 'POST' }); }
   collectionHealth(id: string) { return this.request<CollectionHealth>(`/sites/${id}/collection-health`, {}, () => ({ acceptedTotal: 0, rejectedTotal: 0 })); }
   deleteSite(id: string) { return this.request<void>(`/sites/${id}`, { method: 'DELETE' }, () => undefined); }
-  async overview(id: string, range: DateRange = DEFAULT_RANGE): Promise<Overview> {
-    const wire = await this.request<WireOverview>(`/sites/${id}/overview?${dateQuery(range.period, this.zone(id))}&compare=${range.compare}`, {}, () => ({
+  /** `traffic` widens the counts beyond people; only the overview, summaries, and dimension reports accept it. */
+  async overview(id: string, range: DateRange = DEFAULT_RANGE, traffic: TrafficView = 'human'): Promise<Overview> {
+    const wire = await this.request<WireOverview>(`/sites/${id}/overview?${dateQuery(range.period, this.zone(id))}&compare=${range.compare}${trafficQuery(traffic)}`, {}, () => ({
       views: { current: baseOverview.pageViews, previous: 0 },
       visitors: { current: baseOverview.visitors, previous: 0 },
       sessions: { current: baseOverview.sessions, previous: 0 },
@@ -515,12 +519,12 @@ export class ApiClient {
   }
   /** Overview cards for every site in one request, keyed by site ID; `sessions` is not included. */
   /** Pass the site list being loaded alongside, so ranges follow every current site's timezone. */
-  async siteSummaries(range: DateRange = DEFAULT_RANGE, sites: Site[] | Promise<Site[]> = this.sites()): Promise<Map<string, Overview>> {
+  async siteSummaries(range: DateRange = DEFAULT_RANGE, sites: Site[] | Promise<Site[]> = this.sites(), traffic: TrafficView = 'human'): Promise<Map<string, Overview>> {
     // The API reads one date range in every site's own zone, so sites whose calendars differ
     // (e.g. a UTC site after 6 PM in Denver) each need the range ending on their own today.
     const queries = new Map<string, Set<string>>();
-    for (const site of await sites) { const query = `${dateQuery(range.period, site.timezone)}&compare=${range.compare}`; queries.set(query, (queries.get(query) ?? new Set()).add(site.id)); }
-    if (queries.size === 0) queries.set(`${dateQuery(range.period)}&compare=${range.compare}`, new Set());
+    for (const site of await sites) { const query = `${dateQuery(range.period, site.timezone)}&compare=${range.compare}${trafficQuery(traffic)}`; queries.set(query, (queries.get(query) ?? new Set()).add(site.id)); }
+    if (queries.size === 0) queries.set(`${dateQuery(range.period)}&compare=${range.compare}${trafficQuery(traffic)}`, new Set());
     const all = queries.size === 1;
     const responses = await Promise.all([...queries].map(async ([query, ids]) => ({ ids, rows: await this.summaryRows(query) })));
     const rows = responses.flatMap(({ ids, rows }) => rows.filter((row) => all || ids.has(row.siteId)));
@@ -545,7 +549,9 @@ export class ApiClient {
       })
     );
   }
-  async report(id: string, type: string, period: Period = 28) { const rows = await this.request<WireReportRow[]>(`/sites/${id}/reports/${type}?${dateQuery(period, this.zone(id))}`, {}, () => []); return rows.map((row) => ({ label: row.value, value: row.views, visitors: row.visitors })); }
+  async report(id: string, type: string, period: Period = 28, traffic: TrafficView = 'human') { const rows = await this.request<WireReportRow[]>(`/sites/${id}/reports/${type}?${dateQuery(period, this.zone(id))}${trafficQuery(traffic)}`, {}, () => []); return rows.map((row) => ({ label: row.value, value: row.views, visitors: row.visitors })); }
+  /** Events bot heuristics left out of a range, by reason. */
+  excludedTraffic(id: string, period: Period = 28) { return this.request<ExcludedTraffic>(`/sites/${id}/excluded-traffic?${dateQuery(period, this.zone(id))}`, {}, () => ({ total: 0, byReason: [] })); }
   journeys(id: string, period: Period = 28) { return this.request<Journey[]>(`/sites/${id}/insights/journeys?${dateQuery(period, this.zone(id))}`, {}, () => []); }
   attribution(id: string, period: Period = 28) { return this.request<Attribution[]>(`/sites/${id}/insights/attribution?${dateQuery(period, this.zone(id))}`, {}, () => []); }
   anomalies(id: string, period: Period = 28) { return this.request<Anomaly[]>(`/sites/${id}/insights/anomalies?${dateQuery(period, this.zone(id))}`, {}, () => []); }

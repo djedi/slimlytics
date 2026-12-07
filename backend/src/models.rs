@@ -184,6 +184,10 @@ pub struct CollectInput {
     pub screen_width: Option<u32>,
     pub privacy_control: Option<String>,
     pub tracker_version: Option<String>,
+    /// `navigator.webdriver` when true. Not kept as a field: the event is recorded as automated
+    /// traffic with `bot_reason='webdriver'`. Optional so trackers older than 1.2.0 keep ingesting.
+    #[serde(default)]
+    pub webdriver: bool,
 }
 /// Largest serialized `properties` object an event may carry, from the browser or a server.
 pub const MAX_EVENT_PROPERTIES_BYTES: usize = 16 * 1024;
@@ -222,12 +226,18 @@ pub struct RangeQuery {
     pub to: NaiveDate,
     #[serde(default)]
     pub compare: crate::reporting::Compare,
+    /// Honoured by the overview and all-sites summary only; other range endpoints stay human.
+    #[serde(default)]
+    pub traffic: crate::reporting::TrafficView,
 }
 #[derive(Debug, Deserialize)]
 pub struct ReportQuery {
     pub from: NaiveDate,
     pub to: NaiveDate,
     pub limit: Option<i64>,
+    /// Honoured by dimension reports only; other report endpoints stay human.
+    #[serde(default)]
+    pub traffic: crate::reporting::TrafficView,
 }
 #[derive(Debug, Deserialize)]
 pub struct StreamQuery {

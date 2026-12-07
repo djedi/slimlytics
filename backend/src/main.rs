@@ -10,7 +10,8 @@ use slimlytics_backend::{
     briefs::process_due_reports,
     enrichment::GeoIp,
     maintenance::{
-        prune_auth_state, prune_expired_events, prune_oauth_state, refresh_daily_rollups,
+        classify_rapid_visitors, prune_auth_state, prune_expired_events, prune_oauth_state,
+        refresh_daily_rollups,
     },
     AppState,
 };
@@ -54,6 +55,15 @@ async fn main() -> Result<()> {
         .connect(&database_url)
         .await?;
     sqlx::migrate!("../migrations").run(&pool).await?;
+    // Re-evaluate all retained history before rebuilding rollups from it, so a threshold
+    // change (or the first deploy of the rule) corrects past numbers too.
+    // A failure must not stop the API from starting: classification only refines reports, and
+    // the periodic run retries the recent days.
+    match classify_rapid_visitors(&pool, 3660).await {
+        Ok(0) => {}
+        Ok(reclassified) => tracing::info!(reclassified, "rapid-browsing events reclassified"),
+        Err(error) => tracing::error!(%error, "startup rapid-browsing classification failed"),
+    }
     refresh_daily_rollups(&pool, 3660).await?;
     let maintenance_pool = pool.clone();
     tokio::spawn(async move {
@@ -98,6 +108,11 @@ async fn main() -> Result<()> {
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
+            // Two UTC days: collection accepts events up to 24 hours old. Rollups below
+            // cover these days, so reclassified events leave the daily totals right away.
+            if let Err(error) = classify_rapid_visitors(&rollup_pool, 2).await {
+                tracing::error!(%error, "rapid-browsing classification failed");
+            }
             if let Err(error) = refresh_daily_rollups(&rollup_pool, 8).await {
                 tracing::error!(%error, "daily analytics rollup refresh failed");
             }

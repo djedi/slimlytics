@@ -29,6 +29,41 @@ pub fn date_bounds(
     ))
 }
 
+/// Which traffic a dashboard report counts (`?traffic=`). Visitor reports are human-only by
+/// default; the other views let the owner see what bot detection removed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TrafficView {
+    /// People only: today's behaviour, served by the human partial index and daily rollups.
+    #[default]
+    Human,
+    /// People plus events that a heuristic (`bot_reason`) reclassified as automated.
+    Suspected,
+    /// Every event except operators' internal traffic, including named crawlers.
+    All,
+}
+
+impl TrafficView {
+    /// SQL predicate on an unaliased `events` row. Static text chosen by the enum, never
+    /// user input.
+    pub fn predicate(self) -> &'static str {
+        match self {
+            Self::Human => "traffic_class='human'",
+            Self::Suspected => "(traffic_class='human' OR bot_reason IS NOT NULL)",
+            Self::All => "traffic_class<>'internal'",
+        }
+    }
+
+    /// A human-only report query rewritten for this view. The human view returns the query
+    /// unchanged, so default requests run exactly the SQL they always have.
+    pub fn apply(self, sql: &str) -> std::borrow::Cow<'_, str> {
+        match self {
+            Self::Human => std::borrow::Cow::Borrowed(sql),
+            _ => std::borrow::Cow::Owned(sql.replace("traffic_class='human'", self.predicate())),
+        }
+    }
+}
+
 /// Which earlier period a range's metrics are compared against.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]

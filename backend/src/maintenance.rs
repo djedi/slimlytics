@@ -1,3 +1,4 @@
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 
 /// Rebuild completed local calendar days. The current day remains raw so dashboards include
@@ -46,6 +47,90 @@ pub async fn refresh_daily_rollups(pool: &PgPool, days: i64) -> Result<u64, sqlx
     .rows_affected();
     tx.commit().await?;
     Ok(inserted)
+}
+
+/// A visitor-day (visitor ids rotate at UTC midnight) is automated when it loads at least
+/// this many pages...
+pub const RAPID_MIN_PAGEVIEWS: i64 = 5;
+/// ...of which at least this many, and this share, are distinct paths (crawling, as opposed to a
+/// single-page app rewriting its own URL or a person replaying a page)...
+pub const RAPID_MIN_DISTINCT_PATHS: i64 = 5;
+pub const RAPID_MIN_DISTINCT_PATH_SHARE: f64 = 0.6;
+/// ...with a median gap between consecutive page views under this many seconds...
+pub const RAPID_MAX_MEDIAN_GAP_SECONDS: f64 = 2.0;
+// ...and it sent no custom events and arrived from no other site.
+
+/// Reclassify browser visitor-days that browse like a crawler as `bot` with reason `rapid`,
+/// covering the last `days` UTC days (today included), one day per statement. The rule needs
+/// several events, so it runs after collection rather than at ingest. Each run re-evaluates
+/// human and `rapid` events together, so it is idempotent, and a visitor-day that stops
+/// matching (for example, a custom event arrives later) returns to human. Goal completions
+/// are kept: every conversion report counts only completions whose event is human.
+/// Refresh daily rollups afterwards for the days covered.
+pub async fn classify_rapid_visitors(pool: &PgPool, days: i64) -> Result<u64, sqlx::Error> {
+    let days = days.clamp(1, 3660);
+    // Skip empty days before the oldest retained event (events_retention_idx).
+    let oldest: Option<DateTime<Utc>> = sqlx::query_scalar("SELECT min(occurred_at) FROM events")
+        .fetch_one(pool)
+        .await?;
+    let Some(oldest) = oldest else {
+        return Ok(0);
+    };
+    let today = Utc::now().date_naive();
+    let days = days
+        .min((today - oldest.date_naive()).num_days() + 1)
+        .max(1);
+    let mut changed = 0;
+    for offset in 0..days {
+        let day = today - chrono::Days::new(offset as u64);
+        let start = day.and_hms_opt(0, 0, 0).unwrap().and_utc();
+        let end = start + chrono::Duration::days(1);
+        changed += sqlx::query(
+            "WITH day_events AS (
+               SELECT e.site_id,e.visitor_id,e.occurred_at,e.event_name,e.path,
+                 lower(e.referrer_host) referrer_host,lower(s.domain) domain
+               FROM events e JOIN sites s ON s.id=e.site_id
+               WHERE e.occurred_at >= $1 AND e.occurred_at < $2
+                 AND e.ingestion_source='browser'
+                 AND (e.traffic_class='human' OR e.bot_reason='rapid')
+             ), gaps AS (
+               SELECT *, extract(epoch FROM occurred_at - lag(occurred_at)
+                 OVER (PARTITION BY site_id,visitor_id ORDER BY occurred_at)) gap
+               FROM day_events
+             ), verdict AS (
+               SELECT site_id,visitor_id,COALESCE(
+                 count(*) FILTER (WHERE event_name='pageview') >= $3
+                 AND count(*) FILTER (WHERE event_name<>'pageview') = 0
+                 AND count(DISTINCT path) >= $4
+                 AND count(DISTINCT path) >= $5 * count(*)
+                 AND percentile_cont(0.5) WITHIN GROUP (ORDER BY gap) < $6
+                 AND NOT bool_or(referrer_host IS NOT NULL
+                   AND referrer_host <> domain AND referrer_host <> 'www.' || domain
+                   AND 'www.' || referrer_host <> domain),
+               false) rapid
+               FROM gaps GROUP BY site_id,visitor_id
+             )
+             UPDATE events e SET
+               traffic_class=CASE WHEN v.rapid THEN 'bot' ELSE 'human' END::traffic_class,
+               bot_reason=CASE WHEN v.rapid THEN 'rapid' END
+             FROM verdict v
+             WHERE e.site_id=v.site_id AND e.visitor_id=v.visitor_id
+               AND e.occurred_at >= $1 AND e.occurred_at < $2
+               AND e.ingestion_source='browser'
+               AND ((v.rapid AND e.traffic_class='human')
+                 OR (NOT v.rapid AND e.bot_reason='rapid'))",
+        )
+        .bind(start)
+        .bind(end)
+        .bind(RAPID_MIN_PAGEVIEWS)
+        .bind(RAPID_MIN_DISTINCT_PATHS)
+        .bind(RAPID_MIN_DISTINCT_PATH_SHARE)
+        .bind(RAPID_MAX_MEDIAN_GAP_SECONDS)
+        .execute(pool)
+        .await?
+        .rows_affected();
+    }
+    Ok(changed)
 }
 
 /// Delete at most `batch_size` raw events that have exceeded their site's retention period.
