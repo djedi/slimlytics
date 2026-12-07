@@ -22,8 +22,11 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # Release artifacts by git tree hash under the runner user's home, shared by every runner
-  # on the host (each step expands it as "$HOME/$RELEASE_STORE").
-  RELEASE_STORE: .cache/slimlytics-releases
+  # on the host (each step expands it as "$HOME/$RELEASE_STORE"). Keep it on the internal disk:
+  # macOS denies launchd services, which is how the runners run, access to external volumes,
+  # so a path under a home directory symlinked to one (such as ~/.cache) fails with
+  # "Operation not permitted".
+  RELEASE_STORE: .local/share/slimlytics-ci/releases
   JWT_SECRET: ci-only-jwt-secret-at-least-thirty-two-bytes
   VISITOR_HASH_SECRET: ci-only-visitor-secret-at-least-thirty-two-bytes
 
