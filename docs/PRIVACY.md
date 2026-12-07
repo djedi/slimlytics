@@ -13,6 +13,7 @@ Slimlytics is cookieless by default and designed to answer site-analytics questi
 - Do Not Track stops collection by default
 - Global Privacy Control defaults to privacy-reduced collection: no title, custom properties, region, or city
 - Collection can be disabled until the host application grants consent
+- Automation detection uses no fingerprint: the tracker sends a single `navigator.webdriver` boolean, and only when it is true. The flag is not kept as a field or combined with other device characteristics; the event is recorded as automated traffic with the reason `webdriver`, excluded from visitor reports, and never used to identify or profile a visitor. A server-side job likewise records visitor-days that browse like crawlers as automated (reason `rapid`), using only the page-view timing, paths, and referrers already collected, and browser events whose user agent names no browser or operating system are recorded with the reason `unparseable-ua`
 - The optional "ignore my visits" flag lives only in the site owner's own browser `localStorage`, is written only when the owner opens a `#slimlytics-ignore` link, and is never sent anywhere
 
 ## Sensitive URL data

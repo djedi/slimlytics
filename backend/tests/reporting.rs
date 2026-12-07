@@ -1,6 +1,8 @@
 use chrono::Days;
 use chrono::{NaiveDate, TimeZone, Utc};
-use slimlytics_backend::reporting::{compare_bounds, date_bounds, hour_slots, Compare};
+use slimlytics_backend::reporting::{
+    compare_bounds, date_bounds, hour_slots, Compare, TrafficView,
+};
 
 #[test]
 fn site_date_bounds_follow_daylight_saving_time() {
@@ -142,4 +144,34 @@ fn hour_slots_follow_the_real_clock_on_daylight_saving_days() {
         chrono::Duration::hours(1)
     );
     assert_eq!(slots[1].prior_start, at(10, 7));
+}
+
+#[test]
+fn traffic_views_rewrite_only_the_human_predicate() {
+    let sql = "SELECT count(*) FROM events WHERE site_id=$1 AND traffic_class='human'";
+    // The default view runs the original query text, so its partial index still applies.
+    assert!(matches!(
+        TrafficView::Human.apply(sql),
+        std::borrow::Cow::Borrowed(same) if same == sql
+    ));
+    assert_eq!(TrafficView::default(), TrafficView::Human);
+    assert_eq!(
+        TrafficView::Suspected.apply(sql),
+        "SELECT count(*) FROM events WHERE site_id=$1 AND (traffic_class='human' OR bot_reason IS NOT NULL)"
+    );
+    assert_eq!(
+        TrafficView::All.apply(sql),
+        "SELECT count(*) FROM events WHERE site_id=$1 AND traffic_class<>'internal'"
+    );
+    for (raw, view) in [
+        ("human", TrafficView::Human),
+        ("suspected", TrafficView::Suspected),
+        ("all", TrafficView::All),
+    ] {
+        assert_eq!(
+            serde_json::from_value::<TrafficView>(raw.into()).unwrap(),
+            view
+        );
+    }
+    assert!(serde_json::from_value::<TrafficView>("bots".into()).is_err());
 }

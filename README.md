@@ -64,7 +64,7 @@ Everything below is for running your own instance or contributing. If you just w
 - Standard UTM attribution and basic goals
 - CSV export
 - Cookieless tracking by default
-- Bot filtering by crawler product name and by published Google, Meta, and Bing crawler networks
+- Bot filtering by crawler product name, by published Google, Meta, and Bing crawler networks, and by heuristics that record automated browsers (`navigator.webdriver`, unrecognisable user agents, crawl-speed browsing) as bots with a stored reason
 - "Ignore my visits" opt-out link per browser, with no cookies
 - Sensitive query-parameter redaction and no form capture
 - First-party tracker delivery to reduce accidental blocking

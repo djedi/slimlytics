@@ -10,6 +10,9 @@ use slimlytics_backend::{app, AppState};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 
+/// A real browser's user agent: browser collection classifies an unrecognisable one as a bot.
+const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
 async fn auth_site_goal_and_collection_flow() {
@@ -270,7 +273,7 @@ async fn auth_site_goal_and_collection_flow() {
         .insert(header::ORIGIN, "https://example.com".parse().unwrap());
     collect
         .headers_mut()
-        .insert(header::USER_AGENT, "Mozilla/5.0".parse().unwrap());
+        .insert(header::USER_AGENT, BROWSER_UA.parse().unwrap());
     collect.extensions_mut().insert(ConnectInfo(
         "203.0.113.10:443".parse::<std::net::SocketAddr>().unwrap(),
     ));
@@ -307,7 +310,7 @@ async fn auth_site_goal_and_collection_flow() {
         .insert(header::ORIGIN, "https://example.com".parse().unwrap());
     private_collect
         .headers_mut()
-        .insert(header::USER_AGENT, "Mozilla/5.0".parse().unwrap());
+        .insert(header::USER_AGENT, BROWSER_UA.parse().unwrap());
     private_collect.extensions_mut().insert(ConnectInfo(
         "203.0.113.11:443".parse::<std::net::SocketAddr>().unwrap(),
     ));
@@ -1072,7 +1075,7 @@ async fn agent_sets_up_goals_and_reads_conversions_over_mcp() {
             .insert(header::ORIGIN, format!("https://{domain}").parse().unwrap());
         request
             .headers_mut()
-            .insert(header::USER_AGENT, "Mozilla/5.0".parse().unwrap());
+            .insert(header::USER_AGENT, BROWSER_UA.parse().unwrap());
         request.extensions_mut().insert(ConnectInfo(
             format!("{ip}:443").parse::<std::net::SocketAddr>().unwrap(),
         ));

@@ -1,6 +1,6 @@
 use slimlytics_backend::traffic::{
-    automation_for, automation_metadata, client_metadata, collection_origin_allowed,
-    origin_allowed, traffic_class, RateLimiter,
+    automation_for, automation_metadata, browser_bot_reason, client_metadata,
+    collection_origin_allowed, origin_allowed, traffic_class, RateLimiter,
 };
 use std::{net::IpAddr, time::Duration};
 
@@ -182,4 +182,25 @@ fn http_client_user_agents_without_bot_markers_are_human() {
         assert_eq!(traffic_class(ua, ip, &[]), "human", "{ua}");
     }
     assert_eq!(traffic_class("SomeApp-Preview/1.0", ip, &[]), "bot");
+}
+
+#[test]
+fn flags_browser_events_from_webdriver_or_unrecognisable_user_agents() {
+    let chrome = client_metadata(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36",
+    );
+    assert_eq!(browser_bot_reason(&chrome, false), None);
+    assert_eq!(browser_bot_reason(&chrome, true), Some("webdriver"));
+    for scripted in ["", "ScrapeClient/1.0", "Mozilla/5.0"] {
+        assert_eq!(
+            browser_bot_reason(&client_metadata(scripted), false),
+            Some("unparseable-ua"),
+            "{scripted:?}"
+        );
+    }
+    // A recognised operating system with an unknown browser is not enough.
+    let unknown_browser =
+        client_metadata("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) NewBrowser/1.0");
+    assert_eq!(unknown_browser.browser, "Other");
+    assert_eq!(browser_bot_reason(&unknown_browser, false), None);
 }

@@ -101,7 +101,9 @@ For a predictable workflow, add this instruction to the website's `AGENTS.md`:
 When asked to add analytics, use the Slimlytics MCP server. Call setup_site
 with the production domain, site name, timezone, and available proxy serverType.
 Install the returned same-origin script and exact proxy routes. Preserve consent,
-DNT, and GPC. Check both verification URLs and confirm a page view in analytics.
+DNT, and GPC. Check both verification URLs and confirm a page view arrived
+(dataThrough advances). Visits from automated browsers are recorded as bots and
+left out of visitor counts, so confirm counts from a normal browser.
 Reuse the existing site on retries. Keep account tokens and server ingestion keys
 out of browser code. Report any deployment step that still needs operator access.
 ```

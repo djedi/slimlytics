@@ -36,7 +36,10 @@
         <h2>What we deliberately skip</h2>
         <p>
           No cross-site tracking, no device fingerprinting for identity, no form-field capture, and
-          no session replay. Those are non-goals — not delayed features we quietly enable later.
+          no session replay. Those are non-goals — not delayed features we quietly enable later. To
+          keep automated traffic out of your numbers, the tracker sends one yes/no signal, only when a
+          browser reports it is driven by automation. That visit is recorded as automated traffic,
+          left out of your visitor reports, and never used to identify or profile anyone.
         </p>
       </article>
       <article class="feature-card">

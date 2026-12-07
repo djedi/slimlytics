@@ -3607,7 +3607,9 @@
               "default": "previous"
             },
             "description": "Comparison period: `previous` is the same number of days just before the range; `week` is the same days one week earlier. While the range is in progress, the comparison is cut to the same elapsed time, in five-minute steps."
-          }
+          },
+          {"$ref": "#/components/parameters/TrafficView"},
+          {"$ref": "#/components/parameters/TrafficView"}
         ]
       }
     },
@@ -3749,7 +3751,56 @@
               "maximum": 500,
               "default": 100
             }
-          }
+          },
+          {"$ref": "#/components/parameters/TrafficView"}
+        ]
+      }
+    },
+    "/api/sites/{siteId}/excluded-traffic": {
+      "get": {
+        "tags": ["Reporting"],
+        "summary": "Count events bot heuristics excluded",
+        "description": "Events in the range that heuristics recorded as automated (`webdriver`, `unparseable-ua`, `rapid`) and left out of visitor reports, by reason. Named crawlers and internal traffic are not included.",
+        "operationId": "getExcludedTraffic",
+        "responses": {
+          "200": {
+            "description": "Excluded events by reason",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["total", "byReason"],
+                  "properties": {
+                    "total": {"type": "integer", "minimum": 0},
+                    "byReason": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["reason", "events"],
+                        "properties": {
+                          "reason": {"type": "string", "enum": ["rapid", "unparseable-ua", "webdriver"]},
+                          "events": {"type": "integer", "minimum": 0}
+                        }
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        },
+        "security": [{"bearerAuth": []}],
+        "parameters": [
+          {"$ref": "#/components/parameters/SiteId"},
+          {"$ref": "#/components/parameters/FromDate"},
+          {"$ref": "#/components/parameters/ToDate"}
         ]
       }
     },
@@ -6688,6 +6739,13 @@
         "required": true,
         "schema": {"type": "string", "format": "uuid"}
       },
+      "TrafficView": {
+        "name": "traffic",
+        "in": "query",
+        "required": false,
+        "schema": {"type": "string", "enum": ["human", "suspected", "all"], "default": "human"},
+        "description": "Which traffic to count. `human` (default) is people only. `suspected` adds events that bot heuristics reclassified (they carry a bot reason). `all` counts every event except internal traffic, including named crawlers. Non-default views read raw events instead of daily rollups. Unknown values are rejected with 400."
+      },
       "FromDate": {
         "name": "from",
         "in": "query",
@@ -7534,6 +7592,11 @@
               "null"
             ],
             "maxLength": 32
+          },
+          "webdriver": {
+            "type": "boolean",
+            "default": false,
+            "description": "True when the browser reports navigator.webdriver (automation such as WebDriver, Puppeteer, or Playwright). Sent by tracker 1.2.0 and later only when true. The event is recorded as automated traffic with bot reason webdriver and excluded from visitor reports; the flag is not kept as a field and is never used to identify or profile a visitor."
           }
         }
       },

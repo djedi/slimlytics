@@ -37,7 +37,7 @@ export interface TrackerOptions {
 
 const SENSITIVE = /^(token|access_token|auth|authorization|password|passwd|secret|api_?key|email|phone|session|code|signature)$/i;
 const DEFAULT_DOWNLOADS = ['pdf', 'zip', 'csv', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'dmg', 'exe', 'mp3', 'mp4'];
-export const TRACKER_VERSION = '1.1.0';
+export const TRACKER_VERSION = '1.2.0';
 export const IGNORE_STORAGE_KEY = 'slimlytics_ignore';
 const IGNORE_FRAGMENT = /^#slimlytics-ignore(?:=(on|off|true|false))?$/i;
 
@@ -159,6 +159,11 @@ async function defaultTransport(url: string, payload: TrackerPayload, stillValid
   return results.every(Boolean);
 }
 
+/** True only in a browser driven by automation (WebDriver, Puppeteer, Playwright). */
+function automated(): boolean {
+  return typeof navigator !== 'undefined' && navigator.webdriver === true;
+}
+
 export function toCollectInput(event: TrackerEvent) {
   const referrer = event.referrer?.trim() ? event.referrer : undefined;
   const privacyReduced = event.privacyControl === 'gpc';
@@ -171,7 +176,9 @@ export function toCollectInput(event: TrackerEvent) {
     properties: privacyReduced ? {} : event.properties ?? {},
     screenWidth: typeof screen === 'undefined' ? undefined : screen.width,
     privacyControl: event.privacyControl,
-    trackerVersion: TRACKER_VERSION
+    trackerVersion: TRACKER_VERSION,
+    // Sent only when true; the collector records the event as automated traffic, not the flag.
+    ...(automated() ? { webdriver: true as const } : {})
   };
 }
 

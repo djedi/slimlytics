@@ -74,7 +74,9 @@ A site has a display name, canonical URL, timezone, allowed origins, retention p
 - `POST /api/e/{writeKey}` — neutral anti-adblock alias with identical behavior
 - `GET /api/e/{writeKey}` — non-ingesting legacy-alias diagnostic
 
-The browser tracker sends page views and custom events. The collector accepts `sendBeacon` bodies, applies origin checks, normalizes and redacts URLs, classifies bots (by product name and by published Google, Meta, and Bing crawler networks whose ad-review and preview fetchers send stock browser user agents) and internal traffic, derives site-scoped anonymous identifiers, deduplicates event IDs, and persists accepted events.
+The browser tracker sends page views and custom events. The collector accepts `sendBeacon` bodies, applies origin checks, normalizes and redacts URLs, classifies bots (by product name and by published Google, Meta, and Bing crawler networks whose ad-review and preview fetchers send stock browser user agents) and internal traffic, and classifies as automated any browser event whose user agent names neither a browser nor an operating system or whose optional `webdriver` field is `true`, derives site-scoped anonymous identifiers, deduplicates event IDs, and persists accepted events.
+
+Tracker 1.2.0 and later send `webdriver: true` only when the browser reports `navigator.webdriver`; older trackers omit it and keep ingesting. The flag is not kept as a field: the event is recorded as automated traffic with the reason `webdriver`, excluded from visitor reports, and never used to identify or profile a visitor. A background job also reclassifies as automated any browser visitor-day (anonymous identifiers rotate daily) that loads at least five pages, at least five and 60% of them distinct, with a median gap under two seconds, no custom events, and no referrer from another site. Heuristically reclassified events keep `trafficClass` `bot` with a stored reason (`webdriver`, `unparseable-ua`, or `rapid`) and are excluded from human reports, conversions, and displayed plan usage; they never appear in the AI-crawler report.
 
 A write key authorizes ingestion only. It never grants dashboard or reporting access.
 
@@ -97,10 +99,13 @@ Returns the complete JavaScript tracker plus a site initializer targeting the ex
 - `GET /api/sites/{siteId}/reports/countries`
 - `GET /api/sites/{siteId}/reports/devices`
 - `GET /api/sites/{siteId}/reports/campaigns`
+- `GET /api/sites/{siteId}/excluded-traffic?from=2026-07-01&to=2026-07-28`
 - `GET /api/sites/{siteId}/visitors`
 - `GET /api/sites/{siteId}/events`
 
 Overview, reports, visitors, events, and export accept inclusive `from` and `to` dates. Reports also accept a bounded `limit`. The overview and site summaries include a comparison period for percentage changes: by default the same number of days just before the range, or with `compare=week` the same days one week earlier. While the range is still in progress (for example today), the comparison is cut to the same elapsed time. A single-day overview also returns `hourly`, each local hour beside the same hour of the comparison day.
+
+The overview, site summaries, and dimension reports accept `traffic=human|suspected|all`. `human` (the default) counts people only, exactly as when the parameter is omitted. `suspected` adds events that bot heuristics recorded as automated (`webdriver`, `unparseable-ua`, `rapid`); `all` counts every event except internal traffic, including named crawlers. Non-default views read raw events rather than daily rollups, so they are slower on long ranges. Any other value is rejected with `400`. Goals, conversions, insights, visitors, export, briefs, plan usage, and the MCP tools always count people only. `GET /api/sites/{siteId}/excluded-traffic?from=&to=` returns `{ "total": n, "byReason": [{ "reason": "rapid", "events": n }] }`: the events heuristics left out of the range.
 
 ## Goals
 
