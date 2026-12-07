@@ -3608,7 +3608,6 @@
             },
             "description": "Comparison period: `previous` is the same number of days just before the range; `week` is the same days one week earlier. While the range is in progress, the comparison is cut to the same elapsed time, in five-minute steps."
           },
-          {"$ref": "#/components/parameters/TrafficView"},
           {"$ref": "#/components/parameters/TrafficView"}
         ]
       }
