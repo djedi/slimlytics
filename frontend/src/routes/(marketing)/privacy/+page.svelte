@@ -113,7 +113,7 @@
       <h2>Measure without the guilt hangover</h2>
       <p>Create an account and see privacy-first analytics on your own terms.</p>
       <div class="mkt-hero-actions">
-        <a class="primary" href="/register">Create free account</a>
+        <a class="primary" href="/register">Start free in the cloud</a>
         <a class="secondary" href="/docs">Documentation</a>
       </div>
     </div>

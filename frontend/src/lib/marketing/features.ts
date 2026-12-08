@@ -8,7 +8,7 @@ export const productFeatures = [
     body: 'Watch live visitor activity over Server-Sent Events as people move through your site.'
   },
   {
-    title: 'Reports that matter',
+    title: 'Traffic sources and reports',
     body: 'Pages, referrers, countries, devices, and campaigns — ranked and ready to export.'
   },
   {
@@ -35,8 +35,10 @@ export const howItWorks = [
   },
   {
     step: '2',
-    title: 'Add a site & install the snippet',
-    body: 'Copy a tiny first-party script — or generate Caddy, Nginx, or Apache proxy config.'
+    title: 'Install the tracker',
+    body: 'Copy a tiny first-party script or generate proxy config for Caddy, Nginx, or Apache.',
+    href: '/docs#tracking-setup',
+    linkLabel: 'Read the tracking setup guide'
   },
   {
     step: '3',

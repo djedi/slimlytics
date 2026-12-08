@@ -16,7 +16,7 @@
       <a href="/terms">Terms</a>
       <a href="/about">About</a>
       <a href="/about#contact">Contact</a>
-      <a href="/register">Create account</a>
+      <a href="/register">Start free in the cloud</a>
       <a href="/login">Sign in</a>
     </nav>
     <nav aria-label="Footer documentation">
