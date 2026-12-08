@@ -107,7 +107,7 @@
       <h2>Ready when you are</h2>
       <p>Spin up a free account and install the tracker in a few minutes.</p>
       <div class="mkt-hero-actions">
-        <a class="primary" href="/register">Create free account</a>
+        <a class="primary" href="/register">Start free in the cloud</a>
         <a class="secondary" href="/docs">Self-host docs</a>
       </div>
     </div>

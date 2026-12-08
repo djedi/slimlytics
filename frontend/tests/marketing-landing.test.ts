@@ -21,12 +21,19 @@ describe('marketing landing page', () => {
   it('renders the hero pitch and primary signup CTA', () => {
     render(Page);
 
-    expect(screen.getByRole('heading', { level: 1, name: /know what works/i })).toBeInTheDocument();
-    expect(screen.getAllByRole('link', { name: /create free account/i })[0]).toHaveAttribute(
+    expect(screen.getByRole('heading', { level: 1, name: /private, real-time web analytics/i })).toBeInTheDocument();
+    expect(screen.getAllByRole('link', { name: /start free in the cloud/i })[0]).toHaveAttribute(
       'href',
       '/register'
     );
-    expect(screen.getByRole('link', { name: /view pricing/i })).toHaveAttribute('href', '/pricing');
+    expect(screen.getAllByRole('link', { name: /self-hosting guide/i })[0]).toHaveAttribute('href', '/docs#self-hosting');
+  });
+
+  it('labels the sample dashboard and activity', () => {
+    render(Page);
+    const preview = screen.getByRole('complementary', { name: 'Sample dashboard' });
+    expect(preview).toHaveTextContent('Example activity');
+    expect(preview).not.toHaveTextContent('online now');
   });
 
   it('surfaces product features and privacy highlights', () => {
@@ -60,12 +67,12 @@ describe('marketing landing page', () => {
     expect(video).toHaveAttribute('poster', '/video/slimlytics-promo-poster.jpg');
     expect(video.querySelector('source')).toHaveAttribute('src', '/video/slimlytics-promo.mp4');
     expect(video).toHaveAccessibleDescription(/open source, run it your way/i);
-    expect(screen.getByRole('button', { name: 'Play the 30-second tour' })).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /watch the 30-second tour/i })).toHaveAttribute('href', '#tour');
+    expect(document.querySelector('[data-tour-play]')).toHaveAttribute('hidden');
+    expect(screen.getByRole('link', { name: /see the 30-second tour/i })).toHaveAttribute('href', '#tour');
   });
 
-  it('links the self-hosting feature to the self-hosting docs', () => {
+  it('links the install step to the tracking setup guide', () => {
     render(Page);
-    expect(screen.getByRole('link', { name: /self-hosting guide/i })).toHaveAttribute('href', '/docs#self-hosting');
+    expect(screen.getByRole('link', { name: /read the tracking setup guide/i })).toHaveAttribute('href', '/docs#tracking-setup');
   });
 });

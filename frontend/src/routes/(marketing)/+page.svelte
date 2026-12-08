@@ -15,8 +15,7 @@
     Shield,
     ShieldCheck,
     TrendingUp,
-    Users,
-    Zap
+    Users
   } from '@lucide/svelte';
   import PricingCards from '$lib/components/marketing/PricingCards.svelte';
   import { howItWorks, privacyHighlights, productFeatures } from '$lib/marketing/features';
@@ -46,36 +45,29 @@
   <div class="mkt-hero-band">
     <section class="mkt-hero">
       <div class="mkt-hero-copy">
-        <a class="mkt-chip" href="/docs/mcp"><b>New</b> Set up analytics from Claude Code, Codex, or Hermes</a>
-        <h1>Know what works.<br /><em>Skip the noise.</em></h1>
+        <h1>Private, real-time web analytics</h1>
         <p class="mkt-lead">
-          Focused traffic intelligence, live visitor activity, and goals — without invasive profiles
-          or an overgrown interface. Self-host free, or start a hosted plan when you are ready.
+          See which pages people visit, where they came from, and which visits lead to goals like
+          signups. Follow activity as it happens, without tracking cookies.
         </p>
         <div class="mkt-hero-actions">
-          <a class="primary" href="/register">Create free account <ArrowRight class="mkt-arrow" size={17} aria-hidden="true" /></a>
-          <a class="secondary" href="/pricing">View pricing</a>
+          <a class="primary" href="/register">Start free in the cloud <ArrowRight class="mkt-arrow" size={17} aria-hidden="true" /></a>
+          <a class="secondary" href="/docs#self-hosting">Self-hosting guide</a>
           {#if demo}
             <a class="secondary" href="/login">Explore demo</a>
           {/if}
         </div>
-        <a class="mkt-tour-link" href="#tour"
-          ><span class="mkt-tour-icon" aria-hidden="true"><Play size={14} /></span>Watch the 30-second tour</a
-        >
-        <ul class="mkt-hero-pills" aria-label="Key benefits">
-          <li><CircleDot size={16} aria-hidden="true" /> Cookieless by default</li>
-          <li><Zap size={16} aria-hidden="true" /> Real-time Spy</li>
-          <li><Shield size={16} aria-hidden="true" /> Self-hostable</li>
-        </ul>
+        <p class="mkt-hero-note">No card required. Self-hosting is free.</p>
+        <a class="mkt-tour-link" href="#tour">See the 30-second tour <ArrowRight size={16} aria-hidden="true" /></a>
       </div>
 
-      <aside class="mkt-hero-preview mkt-mascot-preview" aria-label="Product preview">
+      <aside class="mkt-hero-preview mkt-mascot-preview" aria-label="Sample dashboard">
         <div class="mkt-hero-mascot" aria-hidden="true">
           <img src="/images/mascot/meerkat-wave.webp" width="160" height="240" alt="" fetchpriority="high" />
         </div>
         <div class="mkt-preview-card">
           <div class="mkt-preview-top">
-            <span class="mkt-live"><i aria-hidden="true"></i>14 online now</span>
+            <strong>Sample dashboard</strong>
             <span>Last 28 days</span>
           </div>
           <div class="mkt-preview-metrics">
@@ -104,7 +96,7 @@
               </ul>
             </div>
             <div>
-              <p class="mkt-preview-label">Live</p>
+              <p class="mkt-preview-label">Example activity</p>
               <ul class="mkt-preview-feed">
                 <li><Eye size={16} aria-hidden="true" /><span><strong>/pricing</strong><small>Berlin · pageview</small></span></li>
                 <li><FileText size={16} aria-hidden="true" /><span><strong>/docs</strong><small>Austin · pageview</small></span></li>
@@ -112,10 +104,7 @@
               </ul>
             </div>
           </div>
-        </div>
-        <div class="mkt-float" aria-hidden="true">
-          <ShieldCheck size={20} />
-          <span><strong>0 cookies set</strong><small>GPC &amp; DNT respected</small></span>
+          <p class="mkt-preview-privacy"><ShieldCheck size={16} aria-hidden="true" /> 0 tracking cookies</p>
         </div>
       </aside>
     </section>
@@ -125,55 +114,57 @@
     <ul>
       <li><strong>0</strong><span>tracking cookies</span></li>
       <li><strong>1 tag</strong><span>first-party script install</span></li>
-      <li><strong>MCP</strong><span>agent-native setup</span></li>
+      <li><a href="/docs/mcp"><strong>Coding agents</strong><span>can install and verify tracking</span></a></li>
       <li><strong>$0</strong><span>to run it yourself</span></li>
     </ul>
   </section>
 
   <section id="tour" class="mkt-section mkt-video-section" aria-labelledby="tour-title">
     <div class="mkt-section-head center">
-      <p class="eyebrow">See it in action</p>
       <h2 id="tour-title">Slimlytics in 30 seconds</h2>
       <p>Privacy-first analytics, a live visitor stream, and setup your AI agent can do for you.</p>
     </div>
     <div class="mkt-video-stage">
-    <figure class="mkt-video">
-      <video
-        controls
-        playsinline
-        preload="none"
-        width="1920"
-        height="1080"
-        poster="/video/slimlytics-promo-poster.jpg"
-        aria-describedby="tour-transcript"
-        data-tour-video
-      >
-        <source src="/video/slimlytics-promo.mp4" type="video/mp4" />
-        <a href="/video/slimlytics-promo.mp4">Download the 30-second tour (MP4)</a>
-      </video>
-      <button class="mkt-video-play" type="button" data-tour-play aria-label="Play the 30-second tour">
-        <Play size={34} aria-hidden="true" />
-      </button>
-      <img class="mkt-video-mascot" src="/images/mascot/meerkat-watch.webp" width="144" height="142" alt="" loading="lazy" />
-      <figcaption id="tour-transcript" class="sr-only">
-        A 30-second tour set to music. Slimlytics: know what works, skip the noise. All the insight, none
-        of the creepy: no cookies, no fingerprinting, no session replay, and Do Not Track and Global
-        Privacy Control are respected. Real-time Spy: watch visitors arrive live, with every page
-        view and goal streaming in as it happens. Every number that matters, nothing that doesn’t:
-        visitors, page views, bounce rate, and visit length over time. Just ask your AI agent to
-        install it: Claude Code, Codex, Hermes, or any MCP client adds tracking and verifies it.
-        Open source, run it your way: self-host with Docker Compose, or let Slimlytics Cloud run it.
-        Analytics you’ll actually love. Start free at slimlytics.com.
-      </figcaption>
-    </figure>
+      <figure class="mkt-video">
+        <video
+          controls
+          playsinline
+          preload="none"
+          width="1920"
+          height="1080"
+          poster="/video/slimlytics-promo-poster.jpg"
+          aria-describedby="tour-transcript"
+          data-tour-video
+        >
+          <source src="/video/slimlytics-promo.mp4" type="video/mp4" />
+          <a href="/video/slimlytics-promo.mp4">Download the 30-second tour (MP4)</a>
+        </video>
+        <button class="mkt-video-play" type="button" data-tour-play hidden aria-label="Play the 30-second tour">
+          <Play size={34} aria-hidden="true" />
+        </button>
+        <img class="mkt-video-mascot" src="/images/mascot/meerkat-watch.webp" width="144" height="142" alt="" loading="lazy" />
+        <figcaption id="tour-transcript" class="sr-only">
+          A 30-second tour set to music. Slimlytics: know what works, skip the noise. All the insight, none
+          of the creepy: no cookies, no fingerprinting, no session replay, and Do Not Track and Global
+          Privacy Control are respected. Real-time Spy: watch visitors arrive live, with every page
+          view and goal streaming in as it happens. Every number that matters, nothing that doesn’t:
+          visitors, page views, bounce rate, and visit length over time. Just ask your AI agent to
+          install it: Claude Code, Codex, Hermes, or any MCP client adds tracking and verifies it.
+          Open source, run it your way: self-host with Docker Compose, or let Slimlytics Cloud run it.
+          Analytics you’ll actually love. Start free at slimlytics.com.
+        </figcaption>
+      </figure>
+      <p class="mkt-tour-status" data-tour-status role="status">
+        <span></span>
+        <a href="/video/slimlytics-promo.mp4" download hidden>Download the tour</a>
+      </p>
     </div>
   </section>
 
   <section id="features" class="mkt-section">
     <div class="mkt-section-head">
-      <p class="eyebrow">Product</p>
-      <h2>Everything you need. Nothing you do not.</h2>
-      <p>Built for teams who want clear traffic intelligence without the surveillance stack.</p>
+      <h2>See what brings people to your site</h2>
+      <p>Explore traffic sources, live activity, and the actions visitors take.</p>
     </div>
     <div class="feature-grid">
       {#each productFeatures as feature, index}
@@ -200,7 +191,6 @@
   <section class="mkt-dark" aria-labelledby="agents-title">
     <div class="mkt-split">
       <div>
-        <p class="eyebrow">Agent-native</p>
         <h2 id="agents-title">Ask your coding agent to install analytics</h2>
         <p>
           Slimlytics ships a remote MCP server with browser OAuth. Connect Claude Code, Codex, or
@@ -235,7 +225,6 @@
 
   <section class="mkt-section mkt-section-alt">
     <div class="mkt-section-head center">
-      <p class="eyebrow">How it works</p>
       <h2>Live in three steps</h2>
     </div>
     <ol class="how-grid">
@@ -243,7 +232,12 @@
         <li>
           <span class="how-step" aria-hidden="true">{step.step}</span>
           <h3>{step.title}</h3>
-          <p>{step.body}</p>
+          <p>
+            {step.body}
+            {#if 'href' in step}
+              <a href={step.href}>{step.linkLabel}</a>
+            {/if}
+          </p>
         </li>
       {/each}
     </ol>
@@ -252,7 +246,6 @@
   <section class="mkt-section">
     <div class="privacy-strip">
       <div>
-        <p class="eyebrow">Privacy</p>
         <h2>Analytics that respect your visitors</h2>
         <p>
           Slimlytics answers site-analytics questions without building cross-site identity profiles.
@@ -269,8 +262,7 @@
 
   <section class="mkt-section mkt-section-alt" aria-labelledby="pricing-teaser-title">
     <div class="mkt-section-head center">
-      <p class="eyebrow">Pricing</p>
-      <h2 id="pricing-teaser-title">Every feature on every plan.</h2>
+      <h2 id="pricing-teaser-title">Every feature on every plan</h2>
       <p>Self-host the open-source product for free, or start free in the cloud. Paid plans from $7 a month.</p>
     </div>
     <PricingCards compact />
@@ -282,10 +274,10 @@
   <section class="mkt-section mkt-cta">
     <div class="mkt-cta-inner">
       <img class="mkt-team-mascot" src="/images/mascot/meerkat-team.webp" width="736" height="496" alt="" loading="lazy" decoding="async" />
-      <h2>Start measuring what actually matters</h2>
+      <h2>Start measuring your site</h2>
       <p>Create an account, add your site, and see private, useful analytics in minutes.</p>
       <div class="mkt-hero-actions">
-        <a class="primary" href="/register">Create free account</a>
+        <a class="primary" href="/register">Start free in the cloud</a>
         <a class="secondary" href="/docs">Read the docs</a>
       </div>
       <ul class="mkt-cta-stats" aria-label="Product highlights">

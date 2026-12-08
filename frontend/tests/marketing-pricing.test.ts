@@ -25,7 +25,7 @@ describe('marketing pricing page', () => {
       expect(screen.getAllByText(plan.price).length).toBeGreaterThan(0);
     }
 
-    const accountLinks = screen.getAllByRole('link', { name: /create account|get started free|start (pro|business)/i });
+    const accountLinks = screen.getAllByRole('link', { name: /start free in the cloud|start (pro|business)/i });
     expect(accountLinks.length).toBeGreaterThanOrEqual(3);
     expect(accountLinks.some((link) => link.getAttribute('href')?.startsWith('/register'))).toBe(
       true

@@ -97,7 +97,7 @@
       <h2>Try it on your own site</h2>
       <p>Start on the free hosted plan, or self-host the same open-source product.</p>
       <div class="mkt-hero-actions">
-        <a class="primary" href="/register">Create free account</a>
+        <a class="primary" href="/register">Start free in the cloud</a>
         <a class="secondary" href="https://github.com/djedi/slimlytics">View on GitHub</a>
       </div>
     </div>

@@ -16,11 +16,12 @@
         var theme = store && store.getItem('slimlytics_theme');
         if (theme === 'light' || theme === 'dark') { root.dataset.theme = theme; root.style.colorScheme = theme; }
         var signedIn = !!(store && store.getItem('slimlytics_token'));
-        function setMenu(open) {
+        function setMenu(open, restoreFocus) {
           d.querySelectorAll('[data-mkt-nav]').forEach(function (n) { n.classList.toggle('open', open); });
           d.querySelectorAll('[data-mkt-menu]').forEach(function (b) {
             b.setAttribute('aria-expanded', String(open));
             b.setAttribute('aria-label', open ? 'Close menu' : 'Open menu');
+            if (restoreFocus) b.focus();
           });
           d.querySelectorAll('[data-mkt-scrim]').forEach(function (s) { s.hidden = !open; });
         }
@@ -36,7 +37,12 @@
         });
         d.addEventListener('DOMContentLoaded', function () {
           // The overlay button starts the tour; show native controls once it is playing.
-          d.querySelectorAll('[data-tour-video]').forEach(function (video) { video.controls = false; });
+          d.querySelectorAll('[data-tour-video]').forEach(function (video) {
+            var button = video.parentElement.querySelector('[data-tour-play]');
+            if (!button) return;
+            video.controls = false;
+            button.hidden = false;
+          });
           var current = root.dataset.theme || 'system';
           d.querySelectorAll('input[name="mkt-theme"]').forEach(function (r) { r.checked = r.value === current; });
           d.querySelectorAll('[data-auth]').forEach(function (el) {
@@ -48,11 +54,29 @@
           if (!t) return;
           if (t.hasAttribute('data-tour-play')) {
             var video = t.parentElement.querySelector('video');
-            t.hidden = true;
-            if (video) { video.play().catch(function () {}); video.focus(); }
+            var feedback = t.closest('.mkt-video-stage').querySelector('[data-tour-status]');
+            var message = feedback.querySelector('span');
+            var download = feedback.querySelector('a');
+            if (t.getAttribute('aria-disabled') === 'true') return;
+            t.setAttribute('aria-disabled', 'true');
+            message.textContent = 'Loading the tour…';
+            download.hidden = true;
+            if (video.error) video.load();
+            video.play().then(function () {
+              video.controls = true;
+              if (d.activeElement === t) video.focus();
+              t.hidden = true;
+              message.textContent = '';
+            }, function () {
+              message.textContent = 'The tour couldn’t play. Try again or download the video.';
+              download.hidden = false;
+            }).finally(function () {
+              t.removeAttribute('aria-disabled');
+            });
             return;
           }
           if (t.hasAttribute('data-mkt-menu')) return setMenu(t.getAttribute('aria-expanded') !== 'true');
+          if (t.hasAttribute('data-mkt-scrim')) return setMenu(false, true);
           if (!t.hasAttribute('data-copy')) return setMenu(false);
           var figure = t.closest('figure'), code = figure && figure.querySelector('pre');
           var status = figure && figure.querySelector('[aria-live]'), label = t.querySelector('[data-copy-label]');
@@ -65,13 +89,11 @@
             if (status) status.textContent = 'Copy failed; select the text manually';
           });
         });
-        d.addEventListener('keydown', function (event) { if (event.key === 'Escape') setMenu(false); });
-        // Hide the tour's play overlay however playback starts (overlay or native controls).
-        d.addEventListener('play', function (event) {
-          var overlay = event.target.parentElement && event.target.parentElement.querySelector('[data-tour-play]');
-          if (overlay) overlay.hidden = true;
-          if (event.target.hasAttribute && event.target.hasAttribute('data-tour-video')) event.target.controls = true;
-        }, true);
+        d.addEventListener('keydown', function (event) {
+          if (event.key === 'Escape' && d.querySelector('[data-mkt-menu][aria-expanded="true"]')) {
+            setMenu(false, true);
+          }
+        });
       })();
     </script>
     %sveltekit.head%
