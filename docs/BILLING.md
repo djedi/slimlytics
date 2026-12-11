@@ -17,7 +17,8 @@ Every feature is on every plan.
 - **Sites** are enforced: creating a site past the limit returns `402 plan_limit`.
 - **Daily page views** are a soft limit. Collection never stops. The account page
   (`/account#plan`) shows usage against the plan; the All sites dashboard shows an alert
-  only at 80% and 100% of the limit, or when a subscription payment is past due.
+  only once today's page views reach 80% of the limit (a stronger one from the limit on), or
+  when a subscription payment is past due.
 
 ## Configuration
 

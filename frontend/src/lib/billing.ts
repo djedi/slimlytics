@@ -27,6 +27,6 @@ export function planAlert(status: BillingStatus): PlanAlert | null {
       text: `You’ve ${used > limit ? 'gone over' : 'reached'} today’s ${limit.toLocaleString()} page views on the ${plan.name} plan. Page views are still being collected.`
     };
   }
-  if (limit > 0 && used / limit >= 0.8) return { tone: 'warn', text: `You’ve used ${Math.round((used / limit) * 100)}% of today’s page views on the ${plan.name} plan.` };
+  if (limit > 0 && used / limit >= 0.8) return { tone: 'warn', text: `You’ve used ${Math.floor((used / limit) * 100)}% of today’s page views on the ${plan.name} plan.` };
   return null;
 }

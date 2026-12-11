@@ -30,6 +30,7 @@ describe('dashboard plan alert', () => {
       text: `You’ve reached today’s ${(3000).toLocaleString()} page views on the Free plan. Page views are still being collected.`
     });
     expect(planAlert(status({ usage: { sites: 1, pageViewsToday: 3001 } }))?.text).toMatch(/^You’ve gone over today’s /);
+    expect(planAlert(status({ usage: { sites: 1, pageViewsToday: 2999 } }))?.text).toBe('You’ve used 99% of today’s page views on the Free plan.');
     const none = { ...free, dailyPageViews: 0 };
     expect(planAlert(status({ plan: none, usage: { sites: 1, pageViewsToday: 0 } }))).toBeNull();
     expect(planAlert(status({ plan: none, usage: { sites: 1, pageViewsToday: 1 } }))?.tone).toBe('danger');
