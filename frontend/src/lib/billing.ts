@@ -23,7 +23,7 @@ export function planAlert(status: BillingStatus): PlanAlert | null {
   if (ratio >= 1) {
     return {
       tone: 'danger',
-      text: `You’re over today’s ${limit.toLocaleString()} page views on the ${plan.name} plan. Page views are still being collected.`
+      text: `You’ve ${ratio > 1 ? 'gone over' : 'reached'} today’s ${limit.toLocaleString()} page views on the ${plan.name} plan. Page views are still being collected.`
     };
   }
   if (ratio >= 0.8) return { tone: 'warn', text: `You’ve used ${Math.round(ratio * 100)}% of today’s page views on the ${plan.name} plan.` };

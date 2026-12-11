@@ -54,13 +54,13 @@
   });
 
   async function load() {
+    // Billing loads on its own, so a slow or failed security request never hides Manage billing,
+    // and a transient billing failure keeps the plan already shown.
+    void api.billing().then((plan) => (billing = plan), () => {});
     try {
       [account, passkeys, sessions] = await Promise.all([api.me(), api.passkeys(), api.accountSessions()]);
-      // Optional: the page still works without billing or the Porkbun integration key.
-      const [plan, dns] = await Promise.all([api.billing().catch(() => null), api.porkbunStatus().catch(() => null)]);
-      // A transient billing failure keeps the plan already shown.
-      if (plan) billing = plan;
-      porkbun = dns;
+      // Optional: the page still works if this deployment has no integration key.
+      porkbun = await api.porkbunStatus().catch(() => null);
     } catch (reason) {
       error = reason instanceof Error ? reason.message : 'Could not load your account.';
     }
@@ -164,11 +164,12 @@
     {#if error}<div class="alert" role="alert">{error}</div>{/if}
     {#if notice}<div class="console-notice" role="status">{notice}</div>{/if}
 
-    {#if billing.enabled && billing.plan}
-      <div id="plan" class="plan-slot">
+    <!-- Always present, so /account#plan finds its target before billing has loaded. -->
+    <div id="plan" class="plan-slot">
+      {#if billing.enabled && billing.plan}
         <PlanCard status={billing} busy={billingBusy} onCheckout={startCheckout} onPortal={openBillingPortal} />
-      </div>
-    {/if}
+      {/if}
+    </div>
 
     <section class="console-card" aria-labelledby="passkeys-title">
       <div class="console-card-head">
@@ -315,6 +316,9 @@
 
 <style>
   /* The console grid spaces its cards; the card's own dashboard margin would double that. */
+  .plan-slot:empty {
+    display: none;
+  }
   .plan-slot :global(.plan-card) {
     margin-bottom: 0;
   }

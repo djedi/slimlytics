@@ -969,7 +969,16 @@ async fn site_summaries_match_each_sites_overview() {
     assert_eq!(summaries[2]["trend"].as_array().unwrap().len(), 28);
 
     // A single day's cards carry the overview's hours (without the comparison day), in each
-    // site's own zone: Santiago's spring-forward day has 23 of them.
+    // site's own zone: Santiago's spring-forward day has 23 of them. A fixed past day holds one
+    // visit at 15:30 UTC, so the check does not depend on the time the test runs.
+    sqlx::query(
+        "INSERT INTO events(site_id,visitor_id,session_id,event_name,url,path,occurred_at,traffic_class) \
+         VALUES($1,'v9','s9','pageview','https://example.com/','/','2026-09-06T15:30:00Z','human')",
+    )
+    .bind(site_ids[0])
+    .execute(&pool)
+    .await
+    .unwrap();
     let hours = |points: &Value| -> Vec<Value> {
         points
             .as_array()
@@ -990,15 +999,16 @@ async fn site_summaries_match_each_sites_overview() {
                 "{id} {day}"
             );
         }
-        if day == "2026-09-06" {
-            assert_eq!(summaries[2]["hourly"].as_array().unwrap().len(), 23);
-        } else {
-            let busy = hours(&summaries[0]["hourly"]);
-            let counted: i64 = busy.iter().filter_map(|hour| hour[2].as_i64()).sum();
-            assert_eq!(counted, summaries[0]["trend"][0]["pageViews"]);
-            assert!(counted > 0);
-        }
     }
+    let past = get("/api/sites/summary?from=2026-09-06&to=2026-09-06".into()).await;
+    let busy = hours(&past[0]["hourly"]);
+    assert_eq!(busy.len(), 24);
+    assert_eq!(busy[15], json!([15, 1, 1]));
+    assert!(busy
+        .iter()
+        .enumerate()
+        .all(|(hour, point)| hour == 15 || point == &json!([hour, 0, 0])));
+    assert_eq!(past[2]["hourly"].as_array().unwrap().len(), 23);
     let reversed = router
         .clone()
         .oneshot(json_request(

@@ -29,7 +29,12 @@
   );
   const present = $derived(points.filter((point): point is { when: string; visitors: number } => point.visitors !== null));
   const lineWidth = $derived(points.length < 2 ? 300 : (Math.max(0, present.length - 1) / (points.length - 1)) * 300);
-  const paths = $derived(trendPaths(present.map((point) => point.visitors), lineWidth, 60));
+  // In the day's first hour a single point would be a zero-length line, so draw it across that hour.
+  const paths = $derived(
+    present.length === 1 && points.length > 1
+      ? trendPaths([present[0].visitors, present[0].visitors], 300 / (points.length - 1), 60)
+      : trendPaths(present.map((point) => point.visitors), lineWidth, 60)
+  );
   // No overview means the request failed: show that as unavailable, not as a quiet site.
   // While stats are still loading, the card shows a placeholder instead.
   const unavailable = $derived(!overview && !pending);

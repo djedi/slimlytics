@@ -54,6 +54,14 @@ describe('site card', () => {
     expect(line).toContain('C');
   });
 
+  it('draws the first hour of the day as a visible line', () => {
+    const hourly = Array.from({ length: 24 }, (_, hour) => (hour === 0 ? { hour, visitors: 2, pageViews: 3 } : { hour, visitors: null, pageViews: null }));
+    const overview = { ...zeroTraffic, visitors: 2, pageViews: 3, trend: [{ date: '2026-09-30', visitors: 2, pageViews: 3 }], hourly };
+    render(SiteCard, { site: { ...site, overview }, range: { period: 'today', compare: 'previous' } });
+    const line = screen.getByRole('img').querySelector('path.line')!.getAttribute('d')!;
+    expect(Number(line.trim().split(/[ ,L]+/).at(-2))).toBeCloseTo(300 / 23, 1);
+  });
+
   it('keeps the daily line for longer ranges', () => {
     const trend = [
       { date: '2026-09-29', visitors: 3, pageViews: 4 },

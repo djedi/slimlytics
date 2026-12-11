@@ -27,8 +27,9 @@ describe('dashboard plan alert', () => {
     });
     expect(planAlert(status({ usage: { sites: 1, pageViewsToday: 3000 } }))).toEqual({
       tone: 'danger',
-      text: 'You’re over today’s 3,000 page views on the Free plan. Page views are still being collected.'
+      text: 'You’ve reached today’s 3,000 page views on the Free plan. Page views are still being collected.'
     });
+    expect(planAlert(status({ usage: { sites: 1, pageViewsToday: 3001 } }))?.text).toMatch(/^You’ve gone over today’s 3,000/);
   });
 
   it('flags a payment that did not go through', () => {
