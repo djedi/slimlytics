@@ -27,9 +27,12 @@ describe('dashboard plan alert', () => {
     });
     expect(planAlert(status({ usage: { sites: 1, pageViewsToday: 3000 } }))).toEqual({
       tone: 'danger',
-      text: 'You’ve reached today’s 3,000 page views on the Free plan. Page views are still being collected.'
+      text: `You’ve reached today’s ${(3000).toLocaleString()} page views on the Free plan. Page views are still being collected.`
     });
-    expect(planAlert(status({ usage: { sites: 1, pageViewsToday: 3001 } }))?.text).toMatch(/^You’ve gone over today’s 3,000/);
+    expect(planAlert(status({ usage: { sites: 1, pageViewsToday: 3001 } }))?.text).toMatch(/^You’ve gone over today’s /);
+    const none = { ...free, dailyPageViews: 0 };
+    expect(planAlert(status({ plan: none, usage: { sites: 1, pageViewsToday: 0 } }))).toBeNull();
+    expect(planAlert(status({ plan: none, usage: { sites: 1, pageViewsToday: 1 } }))?.tone).toBe('danger');
   });
 
   it('flags a payment that did not go through', () => {

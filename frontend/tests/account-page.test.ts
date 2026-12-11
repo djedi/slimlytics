@@ -40,7 +40,7 @@ describe('account page', () => {
     render(Page);
     const card = await screen.findByRole('region', { name: 'Plan and usage' });
     expect(card).toHaveTextContent('Unlimited plan');
-    expect(card).toHaveTextContent('Unlimited page views · 1,234 today');
+    expect(card).toHaveTextContent(`Unlimited page views · ${(1234).toLocaleString()} today`);
     expect(card.closest('#plan')).not.toBeNull();
     await fireEvent.click(screen.getByRole('button', { name: /Manage billing/ }));
     await waitFor(() => expect(assign).toHaveBeenCalledWith('https://billing.stripe.test/portal'));

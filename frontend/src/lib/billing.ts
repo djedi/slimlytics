@@ -17,16 +17,16 @@ export function planAlert(status: BillingStatus): PlanAlert | null {
   if (status.subscriptionStatus === 'past_due') {
     return { tone: 'danger', text: 'Your last subscription payment didn’t go through. Update your billing details.' };
   }
+  // null is unlimited; a zero allowance is over as soon as one page view arrives.
   const limit = plan.dailyPageViews;
-  if (!limit) return null;
+  if (limit === null || limit === undefined) return null;
   const used = status.usage?.pageViewsToday ?? 0;
-  const ratio = used / limit;
-  if (ratio >= 1) {
+  if (used > limit || (limit > 0 && used === limit)) {
     return {
       tone: 'danger',
-      text: `You’ve ${ratio > 1 ? 'gone over' : 'reached'} today’s ${limit.toLocaleString()} page views on the ${plan.name} plan. Page views are still being collected.`
+      text: `You’ve ${used > limit ? 'gone over' : 'reached'} today’s ${limit.toLocaleString()} page views on the ${plan.name} plan. Page views are still being collected.`
     };
   }
-  if (ratio >= 0.8) return { tone: 'warn', text: `You’ve used ${Math.round(ratio * 100)}% of today’s page views on the ${plan.name} plan.` };
+  if (limit > 0 && used / limit >= 0.8) return { tone: 'warn', text: `You’ve used ${Math.round((used / limit) * 100)}% of today’s page views on the ${plan.name} plan.` };
   return null;
 }
