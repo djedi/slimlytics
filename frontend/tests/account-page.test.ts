@@ -7,9 +7,13 @@ vi.mock('$app/navigation', () => ({ goto: vi.fn(() => Promise.resolve()) }));
 
 const unlimited = { id: 'unlimited', name: 'Unlimited', sites: null, dailyPageViews: null, monthlyPriceCents: 0, annualPriceCents: 0, currency: 'usd' };
 let billing: unknown;
+let portalFails = false;
 const calls: string[] = [];
 const fetchMock = vi.fn(async (url: string) => {
   calls.push(url);
+  if (portalFails && url.endsWith('/billing/portal')) {
+    return new Response(JSON.stringify({ error: 'Stripe is unavailable' }), { status: 502, headers: { 'content-type': 'application/json' } });
+  }
   const path = url.replace(/^\/api/, '').split('?')[0];
   const json =
     path === '/auth/me' ? { id: 'u1', email: 'owner@example.com' }
@@ -33,6 +37,7 @@ describe('account page', () => {
     vi.unstubAllGlobals();
     vi.clearAllMocks();
     calls.length = 0;
+    portalFails = false;
   });
 
   it('shows the plan with usage, and manages billing from here', async () => {
@@ -46,6 +51,15 @@ describe('account page', () => {
     expect(card.closest('#plan')).not.toBeNull();
     await fireEvent.click(screen.getByRole('button', { name: /Manage billing/ }));
     await waitFor(() => expect(assign).toHaveBeenCalledWith('https://billing.stripe.test/portal'));
+  });
+
+  it('shows a failed billing action beside the plan', async () => {
+    billing = { enabled: true, plan: unlimited, planSource: 'stripe', hasBillingAccount: true, usage: { sites: 1, pageViewsToday: 0 }, plans: [unlimited] };
+    portalFails = true;
+    render(Page);
+    await fireEvent.click(await screen.findByRole('button', { name: /Manage billing/ }));
+    const alert = await screen.findByRole('alert');
+    expect(alert.closest('#plan')).not.toBeNull();
   });
 
   it('has no plan section where billing is off', async () => {

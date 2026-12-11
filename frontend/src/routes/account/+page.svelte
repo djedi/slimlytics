@@ -39,6 +39,8 @@
   // Hosted-plan billing; stays { enabled: false } on self-hosted installs.
   let billing = $state<BillingStatus>({ enabled: false });
   let billingBusy = $state(false);
+  // Shown with the plan, where the button that failed is.
+  let billingError = $state('');
 
   const mfa = $derived(account?.mfaVerified ?? false);
   // Adding a first passkey needs the password. Adding or removing one once any exist needs
@@ -100,11 +102,11 @@
   }
   async function leaveForStripe(url: () => Promise<string>, failure: string) {
     billingBusy = true;
-    error = '';
+    billingError = '';
     try {
       location.assign(await url());
     } catch (reason) {
-      error = reason instanceof Error ? reason.message : failure;
+      billingError = reason instanceof Error ? reason.message : failure;
       billingBusy = false;
     }
   }
@@ -177,6 +179,7 @@
 
     <!-- Always present, so /account#plan finds its target before billing has loaded. -->
     <div id="plan" class="plan-slot">
+      {#if billingError}<div class="alert billing-error" role="alert">{billingError}</div>{/if}
       {#if billing.enabled && billing.plan}
         <PlanCard status={billing} busy={billingBusy} onCheckout={startCheckout} onPortal={openBillingPortal} />
       {/if}
@@ -329,6 +332,9 @@
   /* The console grid spaces its cards; the card's own dashboard margin would double that. */
   .plan-slot:empty {
     display: none;
+  }
+  .billing-error {
+    margin-bottom: 12px;
   }
   .plan-slot :global(.plan-card) {
     margin-bottom: 0;

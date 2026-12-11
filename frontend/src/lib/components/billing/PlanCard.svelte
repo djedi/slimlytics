@@ -78,7 +78,7 @@
   {#if viewsRatio >= 1}
     <p class="limit-note" role="status">You’re over today’s limit. Page views are still being collected — upgrade to keep within your plan.</p>
   {:else if viewsRatio >= 0.8}
-    <p class="limit-note near" role="status">You’ve used {Math.round(viewsRatio * 100)}% of today’s page views.</p>
+    <p class="limit-note near" role="status">You’ve used {Math.floor(viewsRatio * 100)}% of today’s page views.</p>
   {/if}
 
   {#if upgrades.length}

@@ -48,9 +48,10 @@
   );
   const online = $derived(overview?.currentOnline ?? 0);
   const href = $derived(appHref(site.id, quiet ? 'settings' : 'overview', range));
+  // The count is the period's own total; a peak is added only when a drawn point has visitors.
   const chartLabel = $derived(
-    peak && peak.visitors > 0
-      ? `${site.name}: ${overview?.visitors ?? 0} visitors ${periodText(range.period)}, peaking at ${peak.visitors} ${peak.when}`
+    (overview?.visitors ?? 0) > 0
+      ? `${site.name}: ${overview?.visitors} visitors ${periodText(range.period)}${peak && peak.visitors > 0 ? `, peaking at ${peak.visitors} ${peak.when}` : ''}`
       : `${site.name}: no visitors ${periodText(range.period)}`
   );
 </script>

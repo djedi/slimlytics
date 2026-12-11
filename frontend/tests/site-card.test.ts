@@ -63,6 +63,13 @@ describe('site card', () => {
     expect(Number(line.trim().split(/[ ,L]+/).at(-2))).toBeCloseTo(300 / 23, 1);
   });
 
+  it('keeps the visitor total when no drawn hour has visitors yet', () => {
+    const hourly = Array.from({ length: 24 }, (_, hour) => (hour < 10 ? { hour, visitors: 0, pageViews: 0 } : { hour, visitors: null, pageViews: null }));
+    const overview = { ...zeroTraffic, visitors: 1, pageViews: 1, trend: [{ date: '2026-09-30', visitors: 1, pageViews: 1 }], hourly };
+    render(SiteCard, { site: { ...site, overview }, range: { period: 'today', compare: 'previous' } });
+    expect(screen.getByRole('img').getAttribute('aria-label')).toBe('Shop: 1 visitors today');
+  });
+
   it('keeps the daily line for longer ranges', () => {
     const trend = [
       { date: '2026-09-29', visitors: 3, pageViews: 4 },
