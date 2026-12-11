@@ -121,6 +121,18 @@ describe('ApiClient', () => {
     });
   });
 
+  it('keeps a single day summary\'s hourly points', async () => {
+    const hourly = [{ hour: 0, visitors: 2, pageViews: 3 }, { hour: 1, visitors: null, pageViews: null }];
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify([{
+      siteId: 's1', views: 3, visitors: { current: 2, previous: 0 }, currentOnline: 0, bounceRate: 0, avgDurationSeconds: 0,
+      trend: [{ date: '2026-07-30', visitors: 2, pageViews: 3 }], hourly
+    }]), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const api = new ApiClient('/api', fetcher, false);
+
+    const summaries = await api.siteSummaries({ period: 'today', compare: 'previous' }, [{ id: 's1', timezone: 'UTC' } as Site]);
+    expect(summaries.get('s1')?.hourly).toEqual(hourly);
+  });
+
   it('normalizes goal conversion evidence returned by the API', async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify([{
       id: 'g1',

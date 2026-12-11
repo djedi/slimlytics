@@ -371,6 +371,68 @@ async fn auth_site_goal_and_collection_flow() {
         .all(|point| point["visitors"].is_null()));
     assert!(hourly.iter().all(|point| point["previousVisitors"] == 0));
 
+    // The all-sites cards get the same hour-by-hour line for a single day, without the
+    // comparison day's hours; longer ranges keep their daily trend only.
+    let summary = |range: String| {
+        let router = router.clone();
+        let token = token.clone();
+        async move {
+            let response = router
+                .oneshot(json_request(
+                    "GET",
+                    &format!("/api/sites/summary?{range}"),
+                    Some(&token),
+                    json!({}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_json(response.into_body()).await;
+            body.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["siteId"] == site_id)
+                .cloned()
+                .unwrap()
+        }
+    };
+    // Hours sampled on both sides of the request, so a new hour starting mid-test is allowed.
+    let utc_hour = || chrono::Timelike::hour(&chrono::Utc::now()) as usize;
+    let started_before = utc_hour();
+    let today_summary = summary(format!("from={today}&to={today}")).await;
+    let started_after = utc_hour();
+    let summary_hours = today_summary["hourly"].as_array().unwrap();
+    assert_eq!(summary_hours.len(), 24);
+    // A request that finished after UTC midnight asked about a day that is now over.
+    let same_day = chrono::Utc::now().date_naive() == today;
+    assert!(
+        !same_day
+            || summary_hours[..=started_after]
+                .iter()
+                .any(|point| point["visitors"].as_i64().unwrap_or(0) >= 1)
+    );
+    assert!(
+        !same_day
+            || summary_hours[..=started_before]
+                .iter()
+                .all(|point| point["visitors"].is_i64() && point["pageViews"].is_i64())
+    );
+    assert!(
+        !same_day
+            || summary_hours[started_after + 1..]
+                .iter()
+                .all(|point| point["visitors"].is_null() && point["pageViews"].is_null())
+    );
+    assert!(summary_hours
+        .iter()
+        .enumerate()
+        .all(|(index, point)| point["hour"] == index as i64
+            && point.get("previousVisitors").is_none()));
+    let week_start = today - chrono::Days::new(6);
+    let week_summary = summary(format!("from={week_start}&to={today}")).await;
+    assert!(week_summary.get("hourly").is_none());
+    assert_eq!(week_summary["trend"].as_array().unwrap().len(), 7);
+
     for path in [
         format!("/api/sites/{site_id}/overview?from={today}&to={today}&compare=week"),
         format!("/api/sites/summary?from={today}&to={today}&compare=week"),
@@ -922,6 +984,53 @@ async fn site_summaries_match_each_sites_overview() {
         [site_ids[0].to_string(), site_ids[1].to_string(), santiago]
     );
     assert_eq!(summaries[2]["trend"].as_array().unwrap().len(), 28);
+
+    // A single day's cards carry the overview's hours (without the comparison day), in each
+    // site's own zone: Santiago's spring-forward day has 23 of them. A fixed past day holds one
+    // visit at 15:30 UTC, so the check does not depend on the time the test runs.
+    sqlx::query(
+        "INSERT INTO events(site_id,visitor_id,session_id,event_name,url,path,occurred_at,traffic_class) \
+         VALUES($1,'v9','s9','pageview','https://example.com/','/','2026-09-06T15:30:00Z','human')",
+    )
+    .bind(site_ids[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let hours = |points: &Value| -> Vec<Value> {
+        points
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| json!([point["hour"], point["visitors"], point["pageViews"]]))
+            .collect()
+    };
+    for day in [to.to_string(), "2026-09-06".into()] {
+        let single = format!("from={day}&to={day}");
+        let started = chrono::Timelike::hour(&chrono::Utc::now());
+        let summaries = get(format!("/api/sites/summary?{single}")).await;
+        for summary in summaries.as_array().unwrap() {
+            let id = summary["siteId"].as_str().unwrap();
+            let overview = get(format!("/api/sites/{id}/overview?{single}")).await;
+            // Today's later hours are null only until they start: skip a sample that crossed one.
+            if chrono::Timelike::hour(&chrono::Utc::now()) != started {
+                continue;
+            }
+            assert_eq!(
+                hours(&summary["hourly"]),
+                hours(&overview["hourly"]),
+                "{id} {day}"
+            );
+        }
+    }
+    let past = get("/api/sites/summary?from=2026-09-06&to=2026-09-06".into()).await;
+    let busy = hours(&past[0]["hourly"]);
+    assert_eq!(busy.len(), 24);
+    assert_eq!(busy[15], json!([15, 1, 1]));
+    assert!(busy
+        .iter()
+        .enumerate()
+        .all(|(hour, point)| hour == 15 || point == &json!([hour, 0, 0])));
+    assert_eq!(past[2]["hourly"].as_array().unwrap().len(), 23);
     let reversed = router
         .clone()
         .oneshot(json_request(

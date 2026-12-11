@@ -389,6 +389,20 @@ pub struct SiteSummary {
     pub bounce_rate: f64,
     pub avg_duration_seconds: f64,
     pub trend: Vec<TrendPoint>,
+    /// Hour-by-hour traffic for single-day ranges, so a card draws the day's shape rather
+    /// than a single point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hourly: Option<Vec<HourTotal>>,
+}
+
+/// One hour of a single-day range on an all-sites card, without the comparison day: see
+/// `HourPoint`. The counts are null for hours that have not started yet.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HourTotal {
+    pub hour: i32,
+    pub visitors: Option<i64>,
+    pub page_views: Option<i64>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]

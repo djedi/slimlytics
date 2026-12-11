@@ -2,9 +2,13 @@ import { DEFAULT_RANGE, periodDates, periodDays, type DateRange, type Period } f
 import { trafficQuery, type TrafficView } from './traffic-view';
 
 export interface TrendPoint { date: string; visitors: number; pageViews: number }
+/** One local hour of a single-day range; the counts are null for hours that have not started yet. */
+export interface HourTotal { hour: number; visitors: number | null; pageViews: number | null }
 /** One local hour of a single-day range, beside the same hour of the day it is compared with. */
-export interface HourPoint { hour: number; visitors: number | null; pageViews: number | null; previousVisitors: number; previousPageViews: number }
+export interface HourPoint extends HourTotal { previousVisitors: number; previousPageViews: number }
 export interface Overview { visitors: number; previousVisitors?: number; sessions: number; pageViews: number; bounceRate: number; avgDuration: number; change: number; currentOnline: number; trend: TrendPoint[]; hourly?: HourPoint[] }
+/** A site card's overview: all-sites summaries carry a single day's hours without the comparison day. */
+export type SiteOverview = Omit<Overview, 'hourly'> & { hourly?: HourTotal[] };
 export type AntiAdblockServer = 'caddy' | 'nginx' | 'apache';
 export interface AntiAdblockSettings { serverType: AntiAdblockServer; jsPath: string; beaconPath: string }
 export interface BillingPlan { id: string; name: string; sites: number | null; dailyPageViews: number | null; monthlyPriceCents: number; annualPriceCents: number; currency: string; intervals?: ('month' | 'year')[] }
@@ -20,7 +24,7 @@ export interface BillingStatus {
   plans?: BillingPlan[];
   checkoutAvailable?: boolean;
 }
-export interface Site { id: string; name: string; domain: string; writeKey: string; serverWriteKey: string; proxyKey?: string; timezone?: string; allowedOrigins?: string[]; retentionDays?: number; antiAdblockServer: AntiAdblockServer; antiAdblockJsPath: string; antiAdblockBeaconPath: string; iconMode?: SiteIconMode; iconBackground?: string | null; iconBackgroundEnd?: string | null; iconForeground?: string | null; iconUpdatedAt?: string | null; overview?: Overview }
+export interface Site { id: string; name: string; domain: string; writeKey: string; serverWriteKey: string; proxyKey?: string; timezone?: string; allowedOrigins?: string[]; retentionDays?: number; antiAdblockServer: AntiAdblockServer; antiAdblockJsPath: string; antiAdblockBeaconPath: string; iconMode?: SiteIconMode; iconBackground?: string | null; iconBackgroundEnd?: string | null; iconForeground?: string | null; iconUpdatedAt?: string | null; overview?: SiteOverview }
 export type SiteIconMode = 'initials' | 'favicon';
 /** Colors are #rrggbb; empty or null means automatic. */
 export interface SiteIconSettings { mode: SiteIconMode; background?: string | null; backgroundEnd?: string | null; foreground?: string | null }
@@ -223,6 +227,7 @@ interface WireSiteSummary {
   bounceRate: number;
   avgDurationSeconds: number;
   trend: TrendPoint[];
+  hourly?: HourTotal[];
 }
 interface WireReportRow { value: string; views: number; visitors: number }
 interface WireGoal { id: string; name: string; eventName?: string; event_name?: string; pathPattern?: string; path_pattern?: string; conversions?: number; conversionRate?: number; conversion_rate?: number }
@@ -519,7 +524,7 @@ export class ApiClient {
   }
   /** Overview cards for every site in one request, keyed by site ID; `sessions` is not included. */
   /** Pass the site list being loaded alongside, so ranges follow every current site's timezone. */
-  async siteSummaries(range: DateRange = DEFAULT_RANGE, sites: Site[] | Promise<Site[]> = this.sites(), traffic: TrafficView = 'human'): Promise<Map<string, Overview>> {
+  async siteSummaries(range: DateRange = DEFAULT_RANGE, sites: Site[] | Promise<Site[]> = this.sites(), traffic: TrafficView = 'human'): Promise<Map<string, SiteOverview>> {
     // The API reads one date range in every site's own zone, so sites whose calendars differ
     // (e.g. a UTC site after 6 PM in Denver) each need the range ending on their own today.
     const queries = new Map<string, Set<string>>();
@@ -537,7 +542,8 @@ export class ApiClient {
       avgDuration: row.avgDurationSeconds,
       change: row.visitors.change_percent ?? 0,
       currentOnline: row.currentOnline,
-      trend: row.trend
+      trend: row.trend,
+      hourly: row.hourly
     }]));
   }
   private summaryRows(query: string) {

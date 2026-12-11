@@ -10,7 +10,7 @@
   </a>
   <nav aria-label="Account">
     <a href="/app">Dashboard</a>
-    <a href="/account" aria-current={current === 'account' ? 'page' : undefined}>Account security</a>
+    <a href="/account" aria-current={current === 'account' ? 'page' : undefined}>Account</a>
     {#if isAdmin}
       <a href="/admin" aria-current={current === 'admin' ? 'page' : undefined}>Admin</a>
     {/if}

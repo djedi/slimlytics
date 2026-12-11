@@ -7712,6 +7712,13 @@
             "items": {
               "$ref": "#/components/schemas/TrendPoint"
             }
+          },
+          "hourly": {
+            "type": "array",
+            "description": "Present only for single-day ranges: consecutive hour-long slots through the local day in the site's timezone (the count can differ from 24 on daylight saving days, and the last slot can be shorter than an hour), without the comparison day",
+            "items": {
+              "$ref": "#/components/schemas/HourTotal"
+            }
           }
         }
       },
@@ -7796,6 +7803,29 @@
           "previousPageViews": {
             "type": "integer",
             "minimum": 0
+          }
+        }
+      },
+      "HourTotal": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["hour", "visitors", "pageViews"],
+        "properties": {
+          "hour": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 23,
+            "description": "Local clock hour the slot starts at, in the site's timezone; repeats on the day clocks fall back"
+          },
+          "visitors": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "description": "Null for hours that have not started yet"
+          },
+          "pageViews": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "description": "Null for hours that have not started yet"
           }
         }
       },

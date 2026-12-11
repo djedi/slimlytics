@@ -59,6 +59,7 @@
     type LiveEvent,
     type ExcludedTraffic,
     type Overview,
+    type SiteOverview,
     type ReportRow,
     type ReportSubscription,
     type BingDimension,
@@ -90,7 +91,7 @@
   } from '$lib/app-routes';
   import ChangeBadge from '$lib/components/rollup/ChangeBadge.svelte';
   import SiteCard from '$lib/components/rollup/SiteCard.svelte';
-  import PlanCard from '$lib/components/billing/PlanCard.svelte';
+  import { planAlert } from '$lib/billing';
   import AntiAdblockSettingsPanel from '$lib/components/AntiAdblockSettings.svelte';
   import ReportTable from '$lib/components/ReportTable.svelte';
   import TrafficChart from '$lib/components/TrafficChart.svelte';
@@ -416,7 +417,6 @@
   let billingStatus = $state<BillingStatus>({ enabled: false });
   // True once the server has answered; until then a failed load is retried on refresh.
   let billingKnown = false;
-  let billingBusy = $state(false);
   let billingNotice = $state('');
   async function loadBilling() {
     try {
@@ -438,25 +438,8 @@
       /* keep the last known status */
     }
   }
-  async function startCheckout(plan: string, interval: 'month' | 'year') {
-    billingBusy = true;
-    try {
-      const { url } = await api.billingCheckout(plan, interval);
-      location.assign(url);
-    } catch (reason) {
-      error = reason instanceof Error ? reason.message : 'Could not start checkout.';
-      billingBusy = false;
-    }
-  }
-  async function openBillingPortal() {
-    billingBusy = true;
-    try {
-      location.assign((await api.billingPortal()).url);
-    } catch (reason) {
-      error = reason instanceof Error ? reason.message : 'Could not open billing.';
-      billingBusy = false;
-    }
-  }
+  // The plan and its upgrades live on the account page; the dashboard only flags what needs doing.
+  const planNotice = $derived(planAlert(billingStatus));
   // Returning from Stripe Checkout: the webhook updates the plan asynchronously, so re-check
   // briefly until it lands.
   async function confirmCheckout() {
@@ -538,7 +521,7 @@
   let quietRefreshing = false;
   // The site list is showing but its stats are still loading.
   let summariesPending = $state(false);
-  function applySummaries(loaded: Site[], overviews: Map<string, Overview>): Site[] {
+  function applySummaries(loaded: Site[], overviews: Map<string, SiteOverview>): Site[] {
     return loaded.map((item) => ({ ...item, overview: overviews.get(item.id) ?? item.overview }));
   }
   async function refreshSitesQuietly() {
@@ -1371,7 +1354,7 @@
           >{sites.reduce((sum, current) => sum + (current.overview?.currentOnline ?? 0), 0)} online
           now
         </div>
-        <a class="sidebar-link" href="/account"><KeyRound size={16} aria-hidden="true" />Account security</a>
+        <a class="sidebar-link" href="/account"><KeyRound size={16} aria-hidden="true" />Account</a>
         {#if isAdmin}
           <a class="sidebar-link" href="/admin"><ShieldCheck size={16} aria-hidden="true" />Admin</a>
         {/if}
@@ -1413,7 +1396,7 @@
           {#if isSingleDay(range.period)}{@render compareControl()}{/if}
           {#if followsTraffic}<TrafficViewSwitch value={traffic} onchange={changeTraffic} />{/if}
           <button class="icon-button" aria-label="Notifications"><Bell size={18} /></button>
-          <a class="avatar" href="/account" aria-label="Account security">{initials || 'ME'}</a>
+          <a class="avatar" href="/account" aria-label="Account">{initials || 'ME'}</a>
         </div>
       </header>
       {#if error}
@@ -1437,10 +1420,11 @@
           </div>
           <button class="primary" onclick={() => (newSite = true)}><Plus size={16} /> Add site</button>
         </section>
-        <!-- Account-level billing shows even with no sites, so subscribers can always manage it. -->
         {#if billingNotice}<p class="success-message billing-notice" role="status">{billingNotice}</p>{/if}
-        {#if billingStatus.enabled && billingStatus.plan}
-          <PlanCard status={billingStatus} busy={billingBusy} onCheckout={startCheckout} onPortal={openBillingPortal} />
+        {#if planNotice}
+          <div class="alert page-alert plan-alert" class:warn={planNotice.tone === 'warn'} role="status">
+            <span>{planNotice.text}</span><a href="/account#plan">View plan</a>
+          </div>
         {/if}
         {#if sites.length}
           <section class="portfolio-summary" class:pending={summariesPending} aria-label="Workspace totals" aria-busy={summariesPending}>

@@ -552,7 +552,8 @@ async fn portal_session(
     stripe: &StripeConfig,
     customer: &str,
 ) -> Result<String, ApiError> {
-    let return_url = format!("{}/app", state.public_url.trim_end_matches('/'));
+    // Manage billing lives on the account page, so the portal returns there.
+    let return_url = format!("{}/account", state.public_url.trim_end_matches('/'));
     let session = stripe_post(
         state,
         stripe,

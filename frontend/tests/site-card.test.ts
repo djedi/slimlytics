@@ -37,4 +37,47 @@ describe('site card', () => {
     expect(document.body).not.toHaveTextContent('No visits');
     expect(screen.getByRole('link')).toHaveAttribute('aria-busy', 'true');
   });
+
+  it('draws a single day hour by hour, stopping at the current hour', () => {
+    const hourly = Array.from({ length: 24 }, (_, hour) =>
+      hour < 12 ? { hour, visitors: hour === 9 ? 6 : 1, pageViews: 2 } : { hour, visitors: null, pageViews: null }
+    );
+    const overview = { ...zeroTraffic, visitors: 17, pageViews: 24, trend: [{ date: '2026-09-30', visitors: 17, pageViews: 24 }], hourly };
+    render(SiteCard, { site: { ...site, overview }, range: { period: 'today', compare: 'previous' } });
+    const chart = screen.getByRole('img');
+    const nineAm = new Date(2000, 0, 1, 9).toLocaleTimeString(undefined, { hour: 'numeric' });
+    expect(chart.getAttribute('aria-label')).toBe(`Shop: 17 visitors today, peaking at 6 at ${nineAm}`);
+    // Twelve of 24 hours have happened, so the line ends at 11 AM: 11/23 of the width.
+    const line = chart.querySelector('path.line')!.getAttribute('d')!;
+    const lastX = Number(line.trim().split(/[ ,]/).at(-2));
+    expect(lastX).toBeCloseTo((11 / 23) * 300, 1);
+    // The daily trend's single point would have been a flat line across the whole card.
+    expect(line).toContain('C');
+  });
+
+  it('draws the first hour of the day as a visible line', () => {
+    const hourly = Array.from({ length: 24 }, (_, hour) => (hour === 0 ? { hour, visitors: 2, pageViews: 3 } : { hour, visitors: null, pageViews: null }));
+    const overview = { ...zeroTraffic, visitors: 2, pageViews: 3, trend: [{ date: '2026-09-30', visitors: 2, pageViews: 3 }], hourly };
+    render(SiteCard, { site: { ...site, overview }, range: { period: 'today', compare: 'previous' } });
+    const line = screen.getByRole('img').querySelector('path.line')!.getAttribute('d')!;
+    expect(Number(line.trim().split(/[ ,L]+/).at(-2))).toBeCloseTo(300 / 23, 1);
+  });
+
+  it('keeps the visitor total when no drawn hour has visitors yet', () => {
+    const hourly = Array.from({ length: 24 }, (_, hour) => (hour < 10 ? { hour, visitors: 0, pageViews: 0 } : { hour, visitors: null, pageViews: null }));
+    const overview = { ...zeroTraffic, visitors: 1, pageViews: 1, trend: [{ date: '2026-09-30', visitors: 1, pageViews: 1 }], hourly };
+    render(SiteCard, { site: { ...site, overview }, range: { period: 'today', compare: 'previous' } });
+    expect(screen.getByRole('img').getAttribute('aria-label')).toBe('Shop: 1 visitors today');
+  });
+
+  it('keeps the daily line for longer ranges', () => {
+    const trend = [
+      { date: '2026-09-29', visitors: 3, pageViews: 4 },
+      { date: '2026-09-30', visitors: 5, pageViews: 6 }
+    ];
+    render(SiteCard, { site: { ...site, overview: { ...zeroTraffic, visitors: 8, trend } }, range: { period: 7, compare: 'previous' } });
+    // The calendar day itself, in any locale or timezone (not the day before, west of UTC).
+    const sep30 = new Date(2026, 8, 30).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    expect(screen.getByRole('img').getAttribute('aria-label')).toBe(`Shop: 8 visitors in the last 7 days, peaking at 5 on ${sep30}`);
+  });
 });

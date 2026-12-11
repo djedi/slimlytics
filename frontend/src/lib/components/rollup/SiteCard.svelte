@@ -16,23 +16,42 @@
   const overview = $derived(site.overview);
   const trend = $derived(overview?.trend ?? []);
   const values = $derived(trend.map((point) => point.visitors));
-  const paths = $derived(trendPaths(values, 300, 60));
+  // A single day is drawn hour by hour (its one daily point would be a flat line). The x-axis
+  // spans the whole day and the line stops at the latest hour that has started.
+  const hourly = $derived(overview?.hourly);
+  const hourText = (hour: number) => new Date(2000, 0, 1, hour).toLocaleTimeString(undefined, { hour: 'numeric' });
+  // Trend dates are calendar days: read them as local midnight, not UTC, so they keep their day.
+  const dayText = (date: string) => new Date(`${date}T00:00:00`).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+  const points = $derived<Array<{ when: string; visitors: number | null }>>(
+    hourly
+      ? hourly.map((point) => ({ when: `at ${hourText(point.hour)}`, visitors: point.visitors }))
+      : trend.map((point) => ({ when: `on ${dayText(point.date)}`, visitors: point.visitors }))
+  );
+  const present = $derived(points.filter((point): point is { when: string; visitors: number } => point.visitors !== null));
+  const lineWidth = $derived(points.length < 2 ? 300 : (Math.max(0, present.length - 1) / (points.length - 1)) * 300);
+  // In the day's first hour a single point would be a zero-length line, so draw it across that hour.
+  const paths = $derived(
+    present.length === 1 && points.length > 1
+      ? trendPaths([present[0].visitors, present[0].visitors], 300 / (points.length - 1), 60)
+      : trendPaths(present.map((point) => point.visitors), lineWidth, 60)
+  );
   // No overview means the request failed: show that as unavailable, not as a quiet site.
   // While stats are still loading, the card shows a placeholder instead.
   const unavailable = $derived(!overview && !pending);
   const quiet = $derived(!!overview && overview.visitors === 0 && values.every((value) => value === 0));
   const muted = $derived(quiet || unavailable || pending);
   const peak = $derived(
-    trend.reduce<{ date: string; visitors: number } | null>(
+    present.reduce<{ when: string; visitors: number } | null>(
       (best, point) => (!best || point.visitors > best.visitors ? point : best),
       null
     )
   );
   const online = $derived(overview?.currentOnline ?? 0);
   const href = $derived(appHref(site.id, quiet ? 'settings' : 'overview', range));
+  // The count is the period's own total; a peak is added only when a drawn point has visitors.
   const chartLabel = $derived(
-    peak && peak.visitors > 0
-      ? `${site.name}: ${overview?.visitors ?? 0} visitors ${periodText(range.period)}, peaking at ${peak.visitors} on ${new Date(peak.date).toLocaleDateString(undefined, { month: 'short', day: 'numeric' })}`
+    (overview?.visitors ?? 0) > 0
+      ? `${site.name}: ${overview?.visitors} visitors ${periodText(range.period)}${peak && peak.visitors > 0 ? `, peaking at ${peak.visitors} ${peak.when}` : ''}`
       : `${site.name}: no visitors ${periodText(range.period)}`
   );
 </script>

@@ -4,7 +4,7 @@
 #   scripts/admin-grant.sh you@example.com            # make an admin
 #   scripts/admin-grant.sh you@example.com --revoke   # remove admin access
 #
-# Admins must also add a passkey (Account security) before the admin portal opens: every
+# Admins must also add a passkey (Account page) before the admin portal opens: every
 # admin request needs a session that verified a passkey within the last 12 hours.
 # Runs against the Compose database (set COMPOSE_FILE or run from the deployment directory
 # for production).
@@ -34,7 +34,7 @@ BEGIN;
   UPDATE users SET is_admin = true, updated_at = now() WHERE id = :'user_id';
   INSERT INTO admin_audit_log(actor_email, action, target_user_id, target_email)
   VALUES ('scripts/admin-grant.sh', 'admin.grant', :'user_id', :'user_email');
-  \echo 'Admin access granted. Add a passkey under Account security to open /admin.'
+  \echo 'Admin access granted. Add a passkey under Account to open /admin.'
 \endif
 COMMIT;
 SELECT email, is_admin, (SELECT count(*) FROM user_passkeys p WHERE p.user_id = users.id) AS passkeys
