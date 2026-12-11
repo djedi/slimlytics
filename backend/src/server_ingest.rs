@@ -1,5 +1,5 @@
 use crate::models::MAX_EVENT_PROPERTIES_BYTES;
-use crate::traffic::{automation_for, traffic_class, AutomationMetadata};
+use crate::traffic::{classify_traffic, AutomationMetadata};
 use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
@@ -160,9 +160,9 @@ pub fn server_event_classification(
     event: &ValidatedServerEvent,
     internal: &[IpAddr],
 ) -> (&'static str, Option<AutomationMetadata>) {
-    let class = traffic_class(&event.user_agent, event.client_ip, internal);
+    let (class, automation) = classify_traffic(&event.user_agent, event.client_ip, internal);
     if event.confirmed {
         return (if class == "bot" { "human" } else { class }, None);
     }
-    (class, automation_for(&event.user_agent, event.client_ip))
+    (class, automation)
 }

@@ -307,26 +307,59 @@
         })
         .catch(() => {});
     // Keep stats fresh while the dashboard stays open (e.g. phone browsing + desktop dashboard).
-    const refresh = () => {
+    // Analytical/historical views and billing refresh on a slower cadence; live Spy skips polling
+    // while its EventSource is connected, and focus+visibilitychange bursts are coalesced.
+    const refresh = (fromVisibility = false) => {
       clock = new Date();
       if (document.visibilityState !== 'visible' || loading || summariesPending) return;
+      const nowMs = Date.now();
+      if (fromVisibility && nowMs - lastRefreshAt < 4_000) return;
       if (!site) {
         if (!quietRefreshing) {
+          lastRefreshAt = nowMs;
           quietRefreshing = true;
           void refreshSitesQuietly()
             .catch(() => {})
             .finally(() => (quietRefreshing = false));
         }
-        void refreshBillingQuietly();
+        if (nowMs - lastBillingRefreshAt >= 300_000) {
+          lastBillingRefreshAt = nowMs;
+          void refreshBillingQuietly();
+        }
+        return;
       }
-      else if (view !== 'settings' && view !== 'search' && view !== 'bing') void refreshViewQuietly().catch(() => {});
+      if (view === 'settings' || view === 'search' || view === 'bing') return;
+      if (view === 'spy' && streamState === 'live') {
+        // Live SSE keeps events fresh; only refresh the visitor country summary every 60s.
+        if (!fromVisibility && nowMs - lastRefreshAt < 60_000) return;
+        if (quietViewRefreshing) return;
+        const activeSiteId = site.id;
+        lastRefreshAt = nowMs;
+        quietViewRefreshing = true;
+        void api
+          .visitors(activeSiteId)
+          .then((rows) => {
+            if (site?.id === activeSiteId && view === 'spy') visitors = rows;
+          })
+          .catch(() => {})
+          .finally(() => (quietViewRefreshing = false));
+        return;
+      }
+      const slowView = view !== 'overview' && view !== 'spy';
+      if (!fromVisibility && slowView && nowMs - lastRefreshAt < 60_000) return;
+      if (quietViewRefreshing) return;
+      lastRefreshAt = nowMs;
+      quietViewRefreshing = true;
+      void refreshViewQuietly()
+        .catch(() => {})
+        .finally(() => (quietViewRefreshing = false));
     };
-    const interval = window.setInterval(refresh, 15_000);
-    const onFocus = () => refresh();
+    const interval = window.setInterval(() => refresh(false), 15_000);
+    const onFocus = () => refresh(true);
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
     return () => {
-      source?.close();
+      closeSpyStream();
       window.clearInterval(interval);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
@@ -476,17 +509,24 @@
     const requested = range;
     const requestedKey = dataKey(requested);
     const request = ++sitesRequest;
-    // Start the stats now, but show the site list (and resolve deep links) as soon as it arrives.
+    const isDeepLink = Boolean(page.params.site);
+    // Start multi-site summaries immediately only for the All-sites rollup; deep links to a
+    // single site skip the heavy multi-site aggregation so the site's own view loads faster.
     const listed = api.sites();
-    const summaries = api.siteSummaries(requested, listed, traffic);
-    summaries.catch(() => {});
+    const summaries = isDeepLink ? null : api.siteSummaries(requested, listed, traffic);
+    summaries?.catch(() => {});
     try {
       const loaded = await listed;
       if (request !== sitesRequest) return;
       sites = loaded.map((item) => ({ ...item, overview: undefined }));
-      // The stats for this range are on their way; returning to All sites must not reload them.
-      sitesRange = requestedKey;
-      summariesPending = true;
+      if (summaries) {
+        // The stats for this range are on their way; returning to All sites must not reload them.
+        sitesRange = requestedKey;
+        summariesPending = true;
+      } else {
+        sitesRange = null;
+        summariesPending = false;
+      }
     } catch (reason) {
       if (request === sitesRequest) {
         error = reason instanceof Error ? reason.message : 'Could not load sites.';
@@ -499,6 +539,7 @@
         sitesLoaded = true;
       }
     }
+    if (!summaries) return;
     try {
       const overviews = await summaries;
       if (request !== sitesRequest) return;
@@ -519,6 +560,20 @@
   let sitesEdits = 0;
   // A background refresh is in flight; later ticks wait rather than superseding it forever.
   let quietRefreshing = false;
+  let quietViewRefreshing = false;
+  let lastRefreshAt = 0;
+  let lastBillingRefreshAt = Date.now();
+  let pendingStreamEvents: LiveEvent[] = [];
+  let streamFlushTimer: number | undefined;
+  function closeSpyStream() {
+    source?.close();
+    source = null;
+    pendingStreamEvents = [];
+    if (streamFlushTimer !== undefined) {
+      window.clearTimeout(streamFlushTimer);
+      streamFlushTimer = undefined;
+    }
+  }
   // The site list is showing but its stats are still loading.
   let summariesPending = $state(false);
   function applySummaries(loaded: Site[], overviews: Map<string, SiteOverview>): Site[] {
@@ -544,7 +599,7 @@
     const load = ++viewLoads;
     loading = true;
     error = '';
-    source?.close();
+    closeSpyStream();
     try {
       await refreshViewQuietly(true);
     } catch (reason) {
@@ -679,10 +734,12 @@
       if (current()) visitors = rows;
     }
     else if (view === 'spy') {
-      events = await api.events(site.id);
+      const [nextEvents, nextVisitors] = await Promise.all([api.events(site.id), api.visitors(site.id)]);
+      if (!current()) return;
+      events = nextEvents;
       if (resetStream) liveWindow = [];
       addToWindow(events);
-      visitors = await api.visitors(site.id);
+      visitors = nextVisitors;
       if (resetStream || !source || source.readyState === EventSource.CLOSED) connectSpy();
     } else if (view === 'goals') {
       const rows = await api.goals(site.id, period);
@@ -749,21 +806,42 @@
     }
   }
   function connectSpy() {
+    closeSpyStream();
     if (!site || paused || demo || typeof EventSource === 'undefined') {
       streamState = paused ? 'paused' : 'offline';
       return;
     }
-    source?.close();
+    const streamSiteId = site.id;
     streamState = 'connecting';
     const streamToken = api.accessToken;
-    source = new EventSource(api.streamUrl(site.id, streamToken));
+    source = new EventSource(api.streamUrl(streamSiteId, streamToken));
+    const flushStream = () => {
+      streamFlushTimer = undefined;
+      if (site?.id !== streamSiteId || view !== 'spy') {
+        pendingStreamEvents = [];
+        return;
+      }
+      if (!pendingStreamEvents.length) return;
+      const batch = pendingStreamEvents;
+      pendingStreamEvents = [];
+      const seen = new Set(events.map((existing) => existing.id));
+      const fresh: LiveEvent[] = [];
+      for (const item of batch) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        fresh.push(item);
+      }
+      if (!fresh.length) return;
+      events = [...fresh.reverse(), ...events].slice(0, 100);
+      addToWindow(fresh);
+    };
     const receive = ({ data }: MessageEvent<string>) => {
       try {
         const item = JSON.parse(data) as LiveEvent;
-        // The stream replays recent events on connect; skip ones already loaded.
-        if (events.some((existing) => existing.id === item.id)) return;
-        events = [item, ...events].slice(0, 100);
-        addToWindow([item]);
+        pendingStreamEvents.push(item);
+        if (streamFlushTimer === undefined) {
+          streamFlushTimer = window.setTimeout(flushStream, 250);
+        }
       } catch {
         /* malformed event */
       }
@@ -1675,7 +1753,7 @@
           </div>
           {#if visitors.length}
             <div class="visitor-list">
-              {#each visitors as visitor}
+              {#each visitors as visitor (visitor.id)}
                 <button onclick={() => (selectedVisitor = visitor)}
                   ><span class="country-code" title={visitor.country.slice(0, 2).toUpperCase()}
                     ><span aria-hidden="true">{flagEmoji(visitor.country)}</span></span

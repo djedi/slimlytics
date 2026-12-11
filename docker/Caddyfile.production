@@ -15,19 +15,35 @@
 	# Slimlytics first-party tracking (dogfood slimlytics.com)
 	handle /5186630f9a8b.js {
 		rewrite * /p/b41680a8-f553-44f1-8387-91dd50c2dd7d/84dd98397edf
-		reverse_proxy frontend:3000
+		reverse_proxy frontend:3000 {
+			transport http {
+				keepalive 60s
+			}
+		}
 	}
 	handle /84dd98397edf {
 		rewrite * /api/collect/b41680a8-f553-44f1-8387-91dd50c2dd7d
 		reverse_proxy backend:8080
 	}
 
-	@backend path /api/* /.well-known/oauth-protected-resource* /.well-known/oauth-authorization-server /health /ready
-	handle @backend {
+	@sse path_regexp sse ^/api/sites/[^/]+/stream$
+	handle @sse {
 		reverse_proxy backend:8080 {
 			flush_interval -1
+			header_down X-Accel-Buffering no
 		}
 	}
+
+	@backend path /api/* /.well-known/oauth-protected-resource* /.well-known/oauth-authorization-server /health /ready
+	handle @backend {
+		reverse_proxy backend:8080
+	}
+
+	@tracker path /s.js /tracker.js
+	header @tracker >Cache-Control "public, max-age=3600, stale-while-revalidate=86400"
+
+	@static_media path /images/* /video/* /favicon.ico /apple-touch-icon.png /og-image.jpg
+	header @static_media >Cache-Control "public, max-age=86400, stale-while-revalidate=604800"
 
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"
@@ -37,5 +53,9 @@
 		-Server
 	}
 
-	reverse_proxy frontend:3000
+	reverse_proxy frontend:3000 {
+		transport http {
+			keepalive 60s
+		}
+	}
 }

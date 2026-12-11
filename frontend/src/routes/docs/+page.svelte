@@ -1,4 +1,5 @@
 <script lang="ts">
+  import '$lib/marketing/marketing.css';
   import { BookOpen, Bot, Code2, Terminal } from '@lucide/svelte';
   import MarketingHeader from '$lib/components/marketing/MarketingHeader.svelte';
   import MarketingFooter from '$lib/components/marketing/MarketingFooter.svelte';

@@ -35,7 +35,9 @@ pub async fn refresh_daily_rollups(pool: &PgPool, days: i64) -> Result<u64, sqlx
            count(*) FILTER(WHERE e.automation_category='ai-crawler'),
            COALESCE(sum(e.revenue_amount) FILTER(WHERE e.traffic_class='human'),0),now()
          FROM sites s JOIN events e ON e.site_id=s.id
-         WHERE (e.occurred_at AT TIME ZONE s.timezone)::date >=
+         WHERE e.occurred_at >= now() - make_interval(days => $1 + 2)
+           AND e.occurred_at < now() + interval '1 day'
+           AND (e.occurred_at AT TIME ZONE s.timezone)::date >=
                  (now() AT TIME ZONE s.timezone)::date - $1
            AND (e.occurred_at AT TIME ZONE s.timezone)::date <
                  (now() AT TIME ZONE s.timezone)::date
@@ -206,4 +208,16 @@ pub async fn prune_auth_state(pool: &PgPool) -> Result<u64, sqlx::Error> {
     .await?
     .rows_affected();
     Ok(challenges + sessions)
+}
+
+/// Remove old SSE replay rows; live streams only replay recent events on reconnect.
+pub async fn prune_stream_events(pool: &PgPool, max_age_hours: i32) -> Result<u64, sqlx::Error> {
+    let hours = max_age_hours.clamp(1, 168);
+    let result = sqlx::query(
+        "DELETE FROM stream_events WHERE created_at < now() - make_interval(hours => $1)",
+    )
+    .bind(hours)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
 }

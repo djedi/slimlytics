@@ -14,8 +14,8 @@ use crate::{
         SITES_READ,
     },
     auth::{
-        generate_api_token, generate_refresh_token, hash_api_token, hash_password,
-        issue_session_token, verify_password, verify_token,
+        generate_api_token, generate_refresh_token, hash_api_token, hash_password_async,
+        issue_session_token, verify_password_async, verify_token,
     },
     bing_webmaster::{
         api_url, authorization_url as bing_authorization_url, bing_error_message,
@@ -47,12 +47,13 @@ use crate::{
     },
     site_icon::{fetch_favicon, normalize_color},
     traffic::{
-        automation_for, browser_bot_reason, client_metadata, collection_origin_allowed,
-        origin_allowed, traffic_class, RateLimiter,
+        browser_bot_reason, classify_traffic, client_metadata, collection_origin_allowed,
+        origin_allowed, RateLimiter,
     },
     webhooks::{signing_secret, validate_webhook_url},
 };
 use axum::{
+    body::Body,
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
     http::{header, request::Parts, HeaderMap, StatusCode},
     response::{sse::Event, IntoResponse, Redirect, Response, Sse},
@@ -95,6 +96,16 @@ pub struct StreamMessage {
     pub payload: Value,
 }
 
+const SITE_COLLECT_CACHE_TTL: Duration = Duration::from_secs(30);
+const SITE_COLLECT_CACHE_MAX: usize = 4096;
+
+#[derive(Clone)]
+struct SiteCollectMeta {
+    id: Uuid,
+    allowed_origins: Vec<String>,
+    proxy_key: Uuid,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
@@ -107,7 +118,10 @@ pub struct AppState {
     oauth_register_limiter: RateLimiter,
     /// Unauthenticated passkey sign-in challenges, keyed by client IP.
     passkey_limiter: RateLimiter,
-    stream_tx: broadcast::Sender<StreamMessage>,
+    /// Per-site SSE broadcast channels so events on one site never wake subscribers of another.
+    stream_channels: Arc<DashMap<Uuid, broadcast::Sender<StreamMessage>>>,
+    /// Short-TTL cache of site collection metadata keyed by write_key.
+    site_collect_cache: Arc<DashMap<Uuid, (Instant, SiteCollectMeta)>>,
     internal_ips: Arc<Vec<IpAddr>>,
     access_token_ttl_seconds: i64,
     trust_proxy: bool,
@@ -124,7 +138,6 @@ pub struct AppState {
 }
 impl AppState {
     pub fn new(pool: PgPool, jwt_secret: String, identity_secret: Vec<u8>) -> Self {
-        let (stream_tx, _) = broadcast::channel(1024);
         Self {
             pool,
             public_url: Arc::new("http://localhost:8080".into()),
@@ -134,7 +147,8 @@ impl AppState {
             login_limiter: RateLimiter::new(10, Duration::from_secs(60)),
             oauth_register_limiter: RateLimiter::new(20, Duration::from_secs(3600)),
             passkey_limiter: RateLimiter::new(30, Duration::from_secs(60)),
-            stream_tx,
+            stream_channels: Arc::new(DashMap::new()),
+            site_collect_cache: Arc::new(DashMap::new()),
             internal_ips: Arc::new(Vec::new()),
             access_token_ttl_seconds: 3600,
             trust_proxy: false,
@@ -146,6 +160,62 @@ impl AppState {
             http: reqwest::Client::new(),
             previous_visitors: Arc::new(DashMap::new()),
         }
+    }
+    fn subscribe_site(&self, site: Uuid) -> broadcast::Receiver<StreamMessage> {
+        self.stream_channels
+            .entry(site)
+            .or_insert_with(|| broadcast::channel(256).0)
+            .subscribe()
+    }
+    fn publish_stream(&self, message: StreamMessage) {
+        let site = message.site_id;
+        let remove = if let Some(tx) = self.stream_channels.get(&site) {
+            if tx.receiver_count() == 0 {
+                true
+            } else {
+                let _ = tx.send(message);
+                false
+            }
+        } else {
+            false
+        };
+        if remove {
+            self.stream_channels
+                .remove_if(&site, |_, tx| tx.receiver_count() == 0);
+        }
+    }
+    async fn lookup_collect_site(&self, key: Uuid) -> Result<Option<SiteCollectMeta>, ApiError> {
+        let now = Instant::now();
+        if let Some(entry) = self.site_collect_cache.get(&key) {
+            if now.duration_since(entry.0) < SITE_COLLECT_CACHE_TTL {
+                return Ok(Some(entry.1.clone()));
+            }
+        }
+        let row: Option<(Uuid, Vec<String>, Uuid)> =
+            sqlx::query_as("SELECT id,allowed_origins,proxy_key FROM sites WHERE write_key=$1")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((id, allowed_origins, proxy_key)) = row else {
+            self.site_collect_cache.remove(&key);
+            return Ok(None);
+        };
+        let meta = SiteCollectMeta {
+            id,
+            allowed_origins,
+            proxy_key,
+        };
+        if self.site_collect_cache.len() > SITE_COLLECT_CACHE_MAX {
+            self.site_collect_cache.retain(|_, (cached_at, _)| {
+                now.duration_since(*cached_at) < SITE_COLLECT_CACHE_TTL
+            });
+        }
+        self.site_collect_cache.insert(key, (now, meta.clone()));
+        Ok(Some(meta))
+    }
+    fn invalidate_site_collect_cache(&self, site: Uuid) {
+        self.site_collect_cache
+            .retain(|_, (_, meta)| meta.id != site);
     }
     pub fn with_public_url(mut self, value: &str) -> Result<Self, ApiError> {
         let url =
@@ -215,15 +285,22 @@ impl FromRequestParts<AppState> for CurrentUser {
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or(ApiError::Unauthorized)?;
         if value.starts_with("slyt_") {
-            let token: Option<(Uuid, Vec<String>)> = sqlx::query_as(
-                "UPDATE api_tokens SET last_used_at=now()
-                 WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND oauth_resource IS NULL
-                 RETURNING user_id,scopes",
+            let token: Option<(Uuid, Uuid, Vec<String>, bool)> = sqlx::query_as(
+                "SELECT id,user_id,scopes,
+                   (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
+                 FROM api_tokens
+                 WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND oauth_resource IS NULL",
             )
             .bind(hash_api_token(value))
             .fetch_optional(&state.pool)
             .await?;
-            let (user, scopes) = token.ok_or(ApiError::Unauthorized)?;
+            let (token_id, user, scopes, touch) = token.ok_or(ApiError::Unauthorized)?;
+            if touch {
+                let _ = sqlx::query("UPDATE api_tokens SET last_used_at=now() WHERE id=$1")
+                    .bind(token_id)
+                    .execute(&state.pool)
+                    .await;
+            }
             let required = required_scope(parts.method.as_str(), parts.uri.path());
             if !scopes.iter().any(|scope| scope == required) {
                 return Err(ApiError::Forbidden);
@@ -335,17 +412,24 @@ impl FromRequestParts<AppState> for AgentUser {
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or(ApiError::Unauthorized)?;
         if value.starts_with("slyt_") {
-            let row: Option<(Uuid, Uuid, Vec<String>)> = sqlx::query_as(
-                "UPDATE api_tokens SET last_used_at=now()
+            let row: Option<(Uuid, Uuid, Vec<String>, bool)> = sqlx::query_as(
+                "SELECT user_id,id,scopes,
+                   (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
+                 FROM api_tokens
                  WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND (oauth_resource IS NULL OR oauth_resource=$2)
-                   AND (access_expires_at IS NULL OR access_expires_at>now())
-                 RETURNING user_id,id,scopes",
+                   AND (access_expires_at IS NULL OR access_expires_at>now())",
             )
             .bind(hash_api_token(value))
-            .bind(format!("{}/api/mcp",state.public_url))
+            .bind(format!("{}/api/mcp", state.public_url))
             .fetch_optional(&state.pool)
             .await?;
-            let (user_id, api_token_id, scopes) = row.ok_or(ApiError::Unauthorized)?;
+            let (user_id, api_token_id, scopes, touch) = row.ok_or(ApiError::Unauthorized)?;
+            if touch {
+                let _ = sqlx::query("UPDATE api_tokens SET last_used_at=now() WHERE id=$1")
+                    .bind(api_token_id)
+                    .execute(&state.pool)
+                    .await;
+            }
             return Ok(Self {
                 user_id,
                 api_token_id: Some(api_token_id),
@@ -702,7 +786,9 @@ async fn register(
     Json(input): Json<Credentials>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_credentials(&input)?;
-    let hash = hash_password(&input.password).map_err(|_| ApiError::Internal)?;
+    let hash = hash_password_async(input.password)
+        .await
+        .map_err(|_| ApiError::Internal)?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO users(email,password_hash) VALUES(lower($1),$2) RETURNING id",
     )
@@ -733,10 +819,14 @@ async fn authenticate_password(
     .await?;
     let Some((id, hash, disabled)) = row else {
         // Spend comparable time so unknown emails are not distinguishable by latency.
-        let _ = hash_password(password);
+        let _ = hash_password_async(password.to_owned()).await;
         return Err(ApiError::Unauthorized);
     };
-    if !verify_password(password, &hash).map_err(|_| ApiError::Unauthorized)? || disabled {
+    if !verify_password_async(password.to_owned(), hash)
+        .await
+        .map_err(|_| ApiError::Unauthorized)?
+        || disabled
+    {
         return Err(ApiError::Unauthorized);
     }
     Ok(id)
@@ -1136,6 +1226,9 @@ async fn ensure_site(
         site.allowed_origins = input.allowed_origins.clone();
     }
     tx.commit().await?;
+    if !created {
+        state.invalidate_site_collect_cache(site.id);
+    }
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -1248,6 +1341,7 @@ async fn update_site(
             .await?;
     }
     tx.commit().await?;
+    state.invalidate_site_collect_cache(site);
     Ok(Json(fetch_site(&state.pool, site).await?))
 }
 
@@ -1308,6 +1402,7 @@ async fn update_site_icon(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    state.invalidate_site_collect_cache(site);
     Ok(Json(fetch_site(&state.pool, site).await?))
 }
 
@@ -1390,6 +1485,7 @@ async fn delete_site(
         .bind(site)
         .execute(&state.pool)
         .await?;
+    state.invalidate_site_collect_cache(site);
     Ok(StatusCode::NO_CONTENT)
 }
 async fn rotate_key(
@@ -1399,6 +1495,7 @@ async fn rotate_key(
 ) -> Result<Json<WriteKeyResponse>, ApiError> {
     require_site(&state.pool, user, site, true).await?;
     let key:Uuid=sqlx::query_scalar("UPDATE sites SET write_key=gen_random_uuid(),updated_at=now() WHERE id=$1 RETURNING write_key").bind(site).fetch_one(&state.pool).await?;
+    state.invalidate_site_collect_cache(site);
     Ok(Json(WriteKeyResponse { write_key: key }))
 }
 
@@ -1433,6 +1530,7 @@ async fn rotate_proxy_key(
     .bind(site)
     .fetch_one(&state.pool)
     .await?;
+    state.invalidate_site_collect_cache(site);
     Ok(Json(json!({"proxyKey":key})))
 }
 
@@ -1484,12 +1582,11 @@ async fn collect_test(
     Path(key): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let allowed: Option<Vec<String>> =
-        sqlx::query_scalar("SELECT allowed_origins FROM sites WHERE write_key=$1")
-            .bind(key)
-            .fetch_optional(&state.pool)
-            .await?;
-    let allowed = allowed.ok_or(ApiError::NotFound)?;
+    let allowed = state
+        .lookup_collect_site(key)
+        .await?
+        .ok_or(ApiError::NotFound)?
+        .allowed_origins;
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok());
@@ -1518,12 +1615,13 @@ async fn collect(
     headers: HeaderMap,
     Json(input): Json<CollectInput>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let site: Option<(Uuid, Vec<String>, Uuid)> =
-        sqlx::query_as("SELECT id,allowed_origins,proxy_key FROM sites WHERE write_key=$1")
-            .bind(key)
-            .fetch_optional(&state.pool)
-            .await?;
-    let (site, allowed, proxy_key) = site.ok_or(ApiError::NotFound)?;
+    let meta = state
+        .lookup_collect_site(key)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let site = meta.id;
+    let allowed = meta.allowed_origins;
+    let proxy_key = meta.proxy_key;
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let referer = headers.get(header::REFERER).and_then(|v| v.to_str().ok());
     if !collection_origin_allowed(origin, referer, &allowed) {
@@ -1579,8 +1677,7 @@ async fn collect(
         .as_deref()
         .and_then(|v| Url::parse(v).ok())
         .and_then(|v| v.host_str().map(str::to_owned));
-    let mut class = traffic_class(ua, ip, &state.internal_ips);
-    let automation = automation_for(ua, ip);
+    let (mut class, automation) = classify_traffic(ua, ip, &state.internal_ips);
     let client = client_metadata(ua);
     // Heuristics only refine human traffic; known crawlers keep bot_reason NULL, and internal
     // addresses stay internal.
@@ -1641,27 +1738,58 @@ async fn collect(
     } else {
         client.device_type
     };
-    let q = |name: &str| {
-        parsed
-            .query_pairs()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.into_owned())
-    };
+    let (mut utm_source, mut utm_medium, mut utm_campaign, mut utm_term, mut utm_content) =
+        (None, None, None, None, None);
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "utm_source" if utm_source.is_none() => utm_source = Some(v.into_owned()),
+            "utm_medium" if utm_medium.is_none() => utm_medium = Some(v.into_owned()),
+            "utm_campaign" if utm_campaign.is_none() => utm_campaign = Some(v.into_owned()),
+            "utm_term" if utm_term.is_none() => utm_term = Some(v.into_owned()),
+            "utm_content" if utm_content.is_none() => utm_content = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    let mut payload = json!({
+        "type": input.name,
+        "page": parsed.path(),
+        "visitorId": ids.visitor_id,
+        "country": location.country_code,
+        "timestamp": at,
+        "referrer": ref_host
+    });
+    // Take the shared goal advisory lock in its own statement before the CTE so that under
+    // READ COMMITTED, if we wait on an exclusive goal-creation lock, the CTE gets a fresh
+    // snapshot that sees the newly committed goal.
     let mut tx = state.pool.begin().await?;
-    // Before any event insert: goal creation waits for this, and taking it later could
-    // deadlock with another batch inserting the same idempotency key.
     lock_site_goals(&mut tx, site, true).await?;
-    let event_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO events(
-            site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer,referrer_host,
-            title,country_code,region,city,continent_code,device_type,browser,browser_version,os,
-            os_version,utm_source,utm_medium,utm_campaign,utm_term,utm_content,revenue_amount,
-            revenue_currency,content_id,content_type,content_author,automation_name,
-            automation_category,properties,traffic_class,privacy_mode,tracker_version,bot_reason
-         ) VALUES(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
-            $22,$23,$24,$25::numeric,$26,$27,$28,$29,$30,$31,$32,$33::traffic_class,$34,$35,$36
-         ) RETURNING id",
+    let (event_id, stream_id): (Uuid, i64) = sqlx::query_as(
+        "WITH ev AS (
+            INSERT INTO events(
+              site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer,referrer_host,
+              title,country_code,region,city,continent_code,device_type,browser,browser_version,os,
+              os_version,utm_source,utm_medium,utm_campaign,utm_term,utm_content,revenue_amount,
+              revenue_currency,content_id,content_type,content_author,automation_name,
+              automation_category,properties,traffic_class,privacy_mode,tracker_version,bot_reason
+            ) VALUES(
+              $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
+              $22,$23,$24,$25::numeric,$26,$27,$28,$29,$30,$31,$32,$33::traffic_class,$34,$35,$36
+            ) RETURNING id
+         ), _gc AS (
+            INSERT INTO goal_completions(goal_id,event_id,site_id,visitor_id,occurred_at)
+            SELECT g.id,ev.id,$1,$3,$2
+            FROM ev
+            JOIN goals g ON g.site_id=$1 AND g.event_name=$5
+              AND (g.path_pattern IS NULL OR $7 LIKE g.path_pattern)
+            WHERE $33='human'
+            ON CONFLICT DO NOTHING
+         ), se AS (
+            INSERT INTO stream_events(site_id,event_id,payload)
+            SELECT $1,ev.id,jsonb_set($37,'{id}',to_jsonb(ev.id))
+            FROM ev
+            RETURNING id
+         )
+         SELECT ev.id,se.id FROM ev,se",
     )
     .bind(site)
     .bind(at)
@@ -1682,11 +1810,11 @@ async fn collect(
     .bind(client.browser_version.as_deref())
     .bind(&client.os)
     .bind(client.os_version.as_deref())
-    .bind(q("utm_source"))
-    .bind(q("utm_medium"))
-    .bind(q("utm_campaign"))
-    .bind(q("utm_term"))
-    .bind(q("utm_content"))
+    .bind(utm_source)
+    .bind(utm_medium)
+    .bind(utm_campaign)
+    .bind(utm_term)
+    .bind(utm_content)
     .bind(marketing.revenue_amount.as_deref())
     .bind(marketing.revenue_currency.as_deref())
     .bind(marketing.content_id.as_deref())
@@ -1699,41 +1827,13 @@ async fn collect(
     .bind(privacy_mode)
     .bind(tracker_version.as_deref())
     .bind(bot_reason)
-    .fetch_one(&mut *tx)
-    .await?;
-    // Same rule as server ingestion: only human events complete goals.
-    if class == "human" {
-        complete_goals(
-            &mut tx,
-            site,
-            event_id,
-            &ids.visitor_id,
-            at,
-            &input.name,
-            parsed.path(),
-        )
-        .await?;
-    }
-    let payload = json!({
-        "id": event_id,
-        "type": input.name,
-        "page": parsed.path(),
-        "visitorId": ids.visitor_id,
-        "country": location.country_code,
-        "timestamp": at,
-        "referrer": ref_host
-    });
-    let stream_id: i64 = sqlx::query_scalar(
-        "INSERT INTO stream_events(site_id,event_id,payload) VALUES($1,$2,$3) RETURNING id",
-    )
-    .bind(site)
-    .bind(event_id)
     .bind(&payload)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    record_collection_acceptance(&state.pool, site, tracker_version.as_deref()).await;
-    let _ = state.stream_tx.send(StreamMessage {
+    record_collection_acceptance_by(&state.pool, site, 1, tracker_version.as_deref()).await;
+    payload["id"] = json!(event_id);
+    state.publish_stream(StreamMessage {
         id: stream_id,
         site_id: site,
         payload,
@@ -1779,12 +1879,41 @@ async fn server_collect(
         return Err(ApiError::RateLimited);
     }
 
-    let mut accepted = 0_i64;
-    let mut duplicates = 0_i64;
-    let mut tx = state.pool.begin().await?;
-    // Before any event insert: goal creation waits for this, and taking it later could
-    // deadlock with another batch inserting the same idempotency key.
-    lock_site_goals(&mut tx, site, true).await?;
+    let total_events = batch.events.len() as i64;
+    let site_str = site.to_string();
+    let mut occurred_at_v = Vec::with_capacity(batch.events.len());
+    let mut visitor_id_v = Vec::with_capacity(batch.events.len());
+    let mut session_id_v = Vec::with_capacity(batch.events.len());
+    let mut event_name_v = Vec::with_capacity(batch.events.len());
+    let mut url_v = Vec::with_capacity(batch.events.len());
+    let mut path_v = Vec::with_capacity(batch.events.len());
+    let mut referrer_v = Vec::with_capacity(batch.events.len());
+    let mut referrer_host_v = Vec::with_capacity(batch.events.len());
+    let mut country_code_v = Vec::with_capacity(batch.events.len());
+    let mut region_v = Vec::with_capacity(batch.events.len());
+    let mut city_v = Vec::with_capacity(batch.events.len());
+    let mut continent_code_v = Vec::with_capacity(batch.events.len());
+    let mut device_type_v = Vec::with_capacity(batch.events.len());
+    let mut browser_v = Vec::with_capacity(batch.events.len());
+    let mut browser_version_v = Vec::with_capacity(batch.events.len());
+    let mut os_v = Vec::with_capacity(batch.events.len());
+    let mut os_version_v = Vec::with_capacity(batch.events.len());
+    let mut utm_source_v = Vec::with_capacity(batch.events.len());
+    let mut utm_medium_v = Vec::with_capacity(batch.events.len());
+    let mut utm_campaign_v = Vec::with_capacity(batch.events.len());
+    let mut utm_term_v = Vec::with_capacity(batch.events.len());
+    let mut utm_content_v = Vec::with_capacity(batch.events.len());
+    let mut automation_name_v = Vec::with_capacity(batch.events.len());
+    let mut automation_category_v = Vec::with_capacity(batch.events.len());
+    let mut properties_v = Vec::with_capacity(batch.events.len());
+    let mut traffic_class_v = Vec::with_capacity(batch.events.len());
+    let mut source_event_id_v = Vec::with_capacity(batch.events.len());
+    let mut revenue_amount_v = Vec::with_capacity(batch.events.len());
+    let mut revenue_currency_v = Vec::with_capacity(batch.events.len());
+    let mut content_id_v = Vec::with_capacity(batch.events.len());
+    let mut content_type_v = Vec::with_capacity(batch.events.len());
+    let mut content_author_v = Vec::with_capacity(batch.events.len());
+
     for raw in batch.events {
         let event = validate_server_event(raw, &domain)
             .map_err(|message| ApiError::BadRequest(message.into()))?;
@@ -1804,7 +1933,7 @@ async fn server_collect(
             .and_then(|value| value.host_str().map(str::to_owned));
         let ids = derive_ids(
             &state.identity_secret,
-            &site.to_string(),
+            &site_str,
             &event.client_ip.to_string(),
             &event.user_agent,
             event.occurred_at,
@@ -1816,83 +1945,142 @@ async fn server_collect(
             .as_ref()
             .and_then(|geoip| geoip.lookup(event.client_ip))
             .unwrap_or_default();
-        let query = |name: &str| {
-            event
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.into_owned())
-        };
+        let (mut utm_source, mut utm_medium, mut utm_campaign, mut utm_term, mut utm_content) =
+            (None, None, None, None, None);
+        for (k, v) in event.url.query_pairs() {
+            match k.as_ref() {
+                "utm_source" if utm_source.is_none() => utm_source = Some(v.into_owned()),
+                "utm_medium" if utm_medium.is_none() => utm_medium = Some(v.into_owned()),
+                "utm_campaign" if utm_campaign.is_none() => utm_campaign = Some(v.into_owned()),
+                "utm_term" if utm_term.is_none() => utm_term = Some(v.into_owned()),
+                "utm_content" if utm_content.is_none() => utm_content = Some(v.into_owned()),
+                _ => {}
+            }
+        }
         let marketing = marketing_context(&event.properties);
-        let event_id: Option<Uuid> = sqlx::query_scalar(
-            "INSERT INTO events(
-               site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer,
+        occurred_at_v.push(event.occurred_at);
+        visitor_id_v.push(ids.visitor_id);
+        session_id_v.push(ids.session_id);
+        event_name_v.push(event.event_name);
+        url_v.push(clean);
+        path_v.push(event.url.path().to_owned());
+        referrer_v.push(referrer);
+        referrer_host_v.push(referrer_host);
+        country_code_v.push(location.country_code);
+        region_v.push(location.region);
+        city_v.push(location.city);
+        continent_code_v.push(location.continent);
+        device_type_v.push(client.device_type.to_owned());
+        browser_v.push(client.browser);
+        browser_version_v.push(client.browser_version);
+        os_v.push(client.os);
+        os_version_v.push(client.os_version);
+        utm_source_v.push(utm_source);
+        utm_medium_v.push(utm_medium);
+        utm_campaign_v.push(utm_campaign);
+        utm_term_v.push(utm_term);
+        utm_content_v.push(utm_content);
+        automation_name_v.push(automation.map(|v| v.name.to_owned()));
+        automation_category_v.push(automation.map(|v| v.category.to_owned()));
+        properties_v.push(event.properties);
+        traffic_class_v.push(class.to_owned());
+        source_event_id_v.push(event.idempotency_key);
+        revenue_amount_v.push(marketing.revenue_amount);
+        revenue_currency_v.push(marketing.revenue_currency);
+        content_id_v.push(marketing.content_id);
+        content_type_v.push(marketing.content_type);
+        content_author_v.push(marketing.content_author);
+    }
+
+    // Take the shared goal advisory lock in its own statement before the bulk insert CTE so
+    // that under READ COMMITTED, if we wait on an exclusive goal-creation lock, the CTE gets
+    // a fresh snapshot that sees the newly committed goal.
+    let mut tx = state.pool.begin().await?;
+    lock_site_goals(&mut tx, site, true).await?;
+    let accepted: i64 = sqlx::query_scalar(
+        "WITH inserted AS (
+           INSERT INTO events(
+             site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer,
+             referrer_host,country_code,region,city,continent_code,device_type,browser,
+             browser_version,os,os_version,utm_source,utm_medium,utm_campaign,utm_term,
+             utm_content,automation_name,automation_category,properties,traffic_class,
+             source_event_id,revenue_amount,revenue_currency,content_id,content_type,
+             content_author,privacy_mode,tracker_version,ingestion_source
+           )
+           SELECT
+             $1,u.occurred_at,u.visitor_id,u.session_id,u.event_name,u.url,u.path,u.referrer,
+             u.referrer_host,u.country_code,u.region,u.city,u.continent_code,u.device_type,
+             u.browser,u.browser_version,u.os,u.os_version,u.utm_source,u.utm_medium,
+             u.utm_campaign,u.utm_term,u.utm_content,u.automation_name,u.automation_category,
+             u.properties,u.traffic_class::traffic_class,u.source_event_id,
+             u.revenue_amount::numeric,u.revenue_currency,u.content_id,u.content_type,
+             u.content_author,'standard','server','server'
+           FROM unnest(
+               $2::timestamptz[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[],
+               $8::text[],$9::text[],$10::text[],$11::text[],$12::text[],$13::text[],
+               $14::text[],$15::text[],$16::text[],$17::text[],$18::text[],$19::text[],
+               $20::text[],$21::text[],$22::text[],$23::text[],$24::text[],$25::text[],
+               $26::jsonb[],$27::text[],$28::text[],$29::text[],$30::text[],$31::text[],
+               $32::text[],$33::text[]
+             ) AS u(
+               occurred_at,visitor_id,session_id,event_name,url,path,referrer,
                referrer_host,country_code,region,city,continent_code,device_type,browser,
                browser_version,os,os_version,utm_source,utm_medium,utm_campaign,utm_term,
                utm_content,automation_name,automation_category,properties,traffic_class,
                source_event_id,revenue_amount,revenue_currency,content_id,content_type,
-               content_author,privacy_mode,tracker_version,ingestion_source
-             ) VALUES(
-               $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
-               $20,$21,$22,$23,$24,$25,$26,$27::traffic_class,$28,$29::numeric,$30,$31,$32,
-               $33,'standard','server','server'
-             ) ON CONFLICT(site_id,source_event_id) WHERE source_event_id IS NOT NULL
-               DO NOTHING RETURNING id",
-        )
-        .bind(site)
-        .bind(event.occurred_at)
-        .bind(&ids.visitor_id)
-        .bind(&ids.session_id)
-        .bind(&event.event_name)
-        .bind(&clean)
-        .bind(event.url.path())
-        .bind(referrer)
-        .bind(referrer_host.as_deref())
-        .bind(location.country_code.as_deref())
-        .bind(location.region.as_deref())
-        .bind(location.city.as_deref())
-        .bind(location.continent.as_deref())
-        .bind(client.device_type)
-        .bind(&client.browser)
-        .bind(client.browser_version.as_deref())
-        .bind(&client.os)
-        .bind(client.os_version.as_deref())
-        .bind(query("utm_source"))
-        .bind(query("utm_medium"))
-        .bind(query("utm_campaign"))
-        .bind(query("utm_term"))
-        .bind(query("utm_content"))
-        .bind(automation.map(|value| value.name))
-        .bind(automation.map(|value| value.category))
-        .bind(&event.properties)
-        .bind(class)
-        .bind(event.idempotency_key.as_deref())
-        .bind(marketing.revenue_amount.as_deref())
-        .bind(marketing.revenue_currency.as_deref())
-        .bind(marketing.content_id.as_deref())
-        .bind(marketing.content_type.as_deref())
-        .bind(marketing.content_author.as_deref())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(event_id) = event_id else {
-            duplicates += 1;
-            continue;
-        };
-        if class == "human" {
-            complete_goals(
-                &mut tx,
-                site,
-                event_id,
-                &ids.visitor_id,
-                event.occurred_at,
-                &event.event_name,
-                event.url.path(),
-            )
-            .await?;
-        }
-        accepted += 1;
-    }
+               content_author
+             )
+           ON CONFLICT(site_id,source_event_id) WHERE source_event_id IS NOT NULL
+             DO NOTHING
+           RETURNING id,visitor_id,occurred_at,event_name,path,traffic_class
+         ), _gc AS (
+           INSERT INTO goal_completions(goal_id,event_id,site_id,visitor_id,occurred_at)
+           SELECT g.id,i.id,$1,i.visitor_id,i.occurred_at
+           FROM inserted i
+           JOIN goals g ON g.site_id=$1 AND g.event_name=i.event_name
+             AND (g.path_pattern IS NULL OR i.path LIKE g.path_pattern)
+           WHERE i.traffic_class='human'
+           ON CONFLICT DO NOTHING
+         )
+         SELECT count(*)::bigint FROM inserted",
+    )
+    .bind(site)
+    .bind(&occurred_at_v)
+    .bind(&visitor_id_v)
+    .bind(&session_id_v)
+    .bind(&event_name_v)
+    .bind(&url_v)
+    .bind(&path_v)
+    .bind(&referrer_v)
+    .bind(&referrer_host_v)
+    .bind(&country_code_v)
+    .bind(&region_v)
+    .bind(&city_v)
+    .bind(&continent_code_v)
+    .bind(&device_type_v)
+    .bind(&browser_v)
+    .bind(&browser_version_v)
+    .bind(&os_v)
+    .bind(&os_version_v)
+    .bind(&utm_source_v)
+    .bind(&utm_medium_v)
+    .bind(&utm_campaign_v)
+    .bind(&utm_term_v)
+    .bind(&utm_content_v)
+    .bind(&automation_name_v)
+    .bind(&automation_category_v)
+    .bind(&properties_v)
+    .bind(&traffic_class_v)
+    .bind(&source_event_id_v)
+    .bind(&revenue_amount_v)
+    .bind(&revenue_currency_v)
+    .bind(&content_id_v)
+    .bind(&content_type_v)
+    .bind(&content_author_v)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
+    let duplicates = total_events - accepted;
     if accepted > 0 {
         record_collection_acceptance_by(&state.pool, site, accepted, Some("server")).await;
     }
@@ -1900,10 +2088,6 @@ async fn server_collect(
         StatusCode::ACCEPTED,
         Json(json!({"accepted":accepted,"duplicates":duplicates})),
     ))
-}
-
-async fn record_collection_acceptance(pool: &PgPool, site: Uuid, tracker_version: Option<&str>) {
-    record_collection_acceptance_by(pool, site, 1, tracker_version).await;
 }
 
 async fn record_collection_acceptance_by(
@@ -1955,12 +2139,11 @@ async fn collect_options(
     Path(key): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let allowed: Option<Vec<String>> =
-        sqlx::query_scalar("SELECT allowed_origins FROM sites WHERE write_key=$1")
-            .bind(key)
-            .fetch_optional(&state.pool)
-            .await?;
-    let allowed = allowed.ok_or(ApiError::NotFound)?;
+    let allowed = state
+        .lookup_collect_site(key)
+        .await?
+        .ok_or(ApiError::NotFound)?
+        .allowed_origins;
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
@@ -1986,21 +2169,6 @@ async fn collect_options(
     response_headers.insert(header::ACCESS_CONTROL_MAX_AGE, "86400".parse().unwrap());
     response_headers.insert(header::VARY, "Origin".parse().unwrap());
     Ok((response_headers, StatusCode::NO_CONTENT))
-}
-
-/// Records completions of the site's goals for one event. The caller's transaction must
-/// already hold the shared goal lock (`lock_site_goals`), taken before it inserted events.
-async fn complete_goals(
-    tx: &mut Transaction<'_, Postgres>,
-    site: Uuid,
-    event: Uuid,
-    visitor: &str,
-    at: DateTime<Utc>,
-    name: &str,
-    path: &str,
-) -> Result<(), ApiError> {
-    sqlx::query("INSERT INTO goal_completions(goal_id,event_id,site_id,visitor_id,occurred_at) SELECT id,$2,$1,$3,$4 FROM goals WHERE site_id=$1 AND event_name=$5 AND (path_pattern IS NULL OR $6 LIKE path_pattern) ON CONFLICT DO NOTHING").bind(site).bind(event).bind(visitor).bind(at).bind(name).bind(path).execute(&mut **tx).await?;
-    Ok(())
 }
 
 /// Serializes goal creation with ingestion for one site, until the transaction ends.
@@ -2077,17 +2245,12 @@ async fn overview(
     let (pa, pb, _) = compare_bounds(q.from, q.to, &timezone, q.compare, Utc::now())
         .map_err(|message| ApiError::BadRequest(message.into()))?;
     let view = q.traffic;
-    let c = counts(&s.pool, site, a, b, view).await?;
-    let old = counts(&s.pool, site, pa, pb, view).await?;
-    let current_online: i64 = sqlx::query_scalar(&view.apply(
+    let current_online_sql = view.apply(
         "SELECT count(DISTINCT visitor_id) FROM events \
          WHERE site_id=$1 AND traffic_class='human' \
          AND occurred_at > now() - interval '5 minutes'",
-    ))
-    .bind(site)
-    .fetch_one(&s.pool)
-    .await?;
-    let (bounce_rate, avg_duration_seconds): (f64, f64) = sqlx::query_as(&view.apply(
+    );
+    let session_stats_sql = view.apply(
         "SELECT \
          COALESCE(100.0 * count(*) FILTER (WHERE page_views=1) / NULLIF(count(*),0),0)::float8, \
          COALESCE(avg(duration_seconds),0)::float8 \
@@ -2099,12 +2262,7 @@ async fn overview(
            WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' \
            GROUP BY session_id \
          ) sessions WHERE page_views > 0",
-    ))
-    .bind(site)
-    .bind(a)
-    .bind(b)
-    .fetch_one(&s.pool)
-    .await?;
+    );
     // Daily rollups hold human counts only; other views group raw events by local day.
     let trend_sql = if view == TrafficView::Human {
         std::borrow::Cow::Borrowed(
@@ -2114,11 +2272,12 @@ async fn overview(
          FROM generate_series($2::date,$3::date,interval '1 day') day \
          LEFT JOIN daily_site_rollups r ON r.site_id=$1 AND r.metric_date=day::date \
          LEFT JOIN LATERAL ( \
-           SELECT count(DISTINCT visitor_id) FILTER(WHERE traffic_class='human') visitors, \
-             count(*) FILTER(WHERE traffic_class='human' AND event_name='pageview') page_views \
+           SELECT count(DISTINCT visitor_id) visitors, \
+             count(*) FILTER(WHERE event_name='pageview') page_views \
            FROM events WHERE r.site_id IS NULL AND site_id=$1 \
-             AND occurred_at >= $5 AND occurred_at < $6 \
-             AND (occurred_at AT TIME ZONE $4)::date=day::date \
+             AND traffic_class='human' \
+             AND occurred_at >= GREATEST($5, (day::date::timestamp AT TIME ZONE $4)) \
+             AND occurred_at < LEAST($6, ((day::date + 1)::timestamp AT TIME ZONE $4)) \
          ) live ON true \
          ORDER BY day",
         )
@@ -2138,21 +2297,54 @@ async fn overview(
             view.predicate()
         ))
     };
-    let trend: Vec<TrendPoint> = sqlx::query_as(&trend_sql)
-        .bind(site)
-        .bind(q.from)
-        .bind(q.to)
-        .bind(&timezone)
-        .bind(a)
-        .bind(b)
-        .fetch_all(&s.pool)
-        .await?;
-    let hourly = if q.from == q.to {
-        let shift = compare_shift(q.from, q.to, q.compare);
-        Some(hourly_trend(&s.pool, site, &timezone, shift, (a, b), view).await?)
-    } else {
-        None
+    let c_fut = counts(&s.pool, site, a, b, view);
+    let old_fut = counts(&s.pool, site, pa, pb, view);
+    let online_fut = async {
+        sqlx::query_scalar::<_, i64>(&current_online_sql)
+            .bind(site)
+            .fetch_one(&s.pool)
+            .await
+            .map_err(ApiError::from)
     };
+    let session_fut = async {
+        sqlx::query_as::<_, (f64, f64)>(&session_stats_sql)
+            .bind(site)
+            .bind(a)
+            .bind(b)
+            .fetch_one(&s.pool)
+            .await
+            .map_err(ApiError::from)
+    };
+    let trend_fut = async {
+        sqlx::query_as::<_, TrendPoint>(&trend_sql)
+            .bind(site)
+            .bind(q.from)
+            .bind(q.to)
+            .bind(&timezone)
+            .bind(a)
+            .bind(b)
+            .fetch_all(&s.pool)
+            .await
+            .map_err(ApiError::from)
+    };
+    let hourly_fut = async {
+        if q.from == q.to {
+            let shift = compare_shift(q.from, q.to, q.compare);
+            Ok(Some(
+                hourly_trend(&s.pool, site, &timezone, shift, (a, b), view).await?,
+            ))
+        } else {
+            Ok(None)
+        }
+    };
+    let (c, old, current_online, (bounce_rate, avg_duration_seconds), trend, hourly) = tokio::try_join!(
+        c_fut,
+        old_fut,
+        online_fut,
+        session_fut,
+        trend_fut,
+        hourly_fut
+    )?;
     Ok(Json(Overview {
         views: metric(c.0, old.0),
         visitors: metric(c.1, old.1),
@@ -2177,23 +2369,50 @@ async fn hourly_trend(
 ) -> Result<Vec<HourPoint>, ApiError> {
     let slots = hour_slots(timezone, a, b, shift)
         .map_err(|message| ApiError::BadRequest(message.into()))?;
+    if slots.is_empty() {
+        return Ok(vec![]);
+    }
     let hours: Vec<i32> = slots.iter().map(|slot| slot.hour).collect();
     let starts: Vec<_> = slots.iter().map(|slot| slot.start).collect();
     let ends: Vec<_> = slots.iter().map(|slot| slot.end).collect();
     let prior_starts: Vec<_> = slots.iter().map(|slot| slot.prior_start).collect();
     let prior_ends: Vec<_> = slots.iter().map(|slot| slot.prior_end).collect();
+    let min_a = *starts.iter().min().unwrap();
+    let max_b = *ends.iter().max().unwrap();
+    let min_pa = *prior_starts.iter().min().unwrap();
+    let max_pb = *prior_ends.iter().max().unwrap();
     let mut points: Vec<HourPoint> = sqlx::query_as(&view.apply(
-        "SELECT s.hour, \
-           (SELECT count(DISTINCT visitor_id) FROM events WHERE site_id=$1 AND traffic_class='human' \
-             AND occurred_at >= s.a AND occurred_at < s.b) AS visitors, \
-           (SELECT count(*) FROM events WHERE site_id=$1 AND traffic_class='human' \
-             AND event_name='pageview' AND occurred_at >= s.a AND occurred_at < s.b) AS page_views, \
-           (SELECT count(DISTINCT visitor_id) FROM events WHERE site_id=$1 AND traffic_class='human' \
-             AND occurred_at >= s.pa AND occurred_at < s.pb) AS previous_visitors, \
-           (SELECT count(*) FROM events WHERE site_id=$1 AND traffic_class='human' \
-             AND event_name='pageview' AND occurred_at >= s.pa AND occurred_at < s.pb) AS previous_page_views \
-         FROM unnest($2::int[],$3::timestamptz[],$4::timestamptz[],$5::timestamptz[],$6::timestamptz[]) \
-           WITH ORDINALITY s(hour,a,b,pa,pb,n) \
+        "WITH slots AS ( \
+           SELECT hour,a,b,pa,pb,n \
+           FROM unnest($2::int[],$3::timestamptz[],$4::timestamptz[],$5::timestamptz[],$6::timestamptz[]) \
+             WITH ORDINALITY s(hour,a,b,pa,pb,n) \
+         ), cur AS ( \
+           SELECT s.n, \
+             count(DISTINCT e.visitor_id) AS visitors, \
+             count(*) FILTER (WHERE e.event_name='pageview') AS page_views \
+           FROM slots s \
+           JOIN events e ON e.site_id=$1 AND traffic_class='human' \
+             AND e.occurred_at >= $7 AND e.occurred_at < $8 \
+             AND e.occurred_at >= s.a AND e.occurred_at < s.b \
+           GROUP BY s.n \
+         ), prev AS ( \
+           SELECT s.n, \
+             count(DISTINCT e.visitor_id) AS visitors, \
+             count(*) FILTER (WHERE e.event_name='pageview') AS page_views \
+           FROM slots s \
+           JOIN events e ON e.site_id=$1 AND traffic_class='human' \
+             AND e.occurred_at >= $9 AND e.occurred_at < $10 \
+             AND e.occurred_at >= s.pa AND e.occurred_at < s.pb \
+           GROUP BY s.n \
+         ) \
+         SELECT s.hour, \
+           COALESCE(cur.visitors,0)::bigint AS visitors, \
+           COALESCE(cur.page_views,0)::bigint AS page_views, \
+           COALESCE(prev.visitors,0)::bigint AS previous_visitors, \
+           COALESCE(prev.page_views,0)::bigint AS previous_page_views \
+         FROM slots s \
+         LEFT JOIN cur ON cur.n=s.n \
+         LEFT JOIN prev ON prev.n=s.n \
          ORDER BY s.n",
     ))
     .bind(site)
@@ -2202,6 +2421,10 @@ async fn hourly_trend(
     .bind(&ends)
     .bind(&prior_starts)
     .bind(&prior_ends)
+    .bind(min_a)
+    .bind(max_b)
+    .bind(min_pa)
+    .bind(max_pb)
     .fetch_all(pool)
     .await?;
     // Hours that have not started yet have no counts of their own.
@@ -2352,8 +2575,9 @@ async fn site_summaries(
            SELECT count(DISTINCT visitor_id) visitors, \
              count(*) FILTER(WHERE event_name='pageview') page_views \
            FROM events WHERE ru.site_id IS NULL AND site_id=r.site_id \
-             AND traffic_class='human' AND occurred_at >= r.a AND occurred_at < r.b \
-             AND (occurred_at AT TIME ZONE r.tz)::date=day::date \
+             AND traffic_class='human' \
+             AND occurred_at >= GREATEST(r.a, (day::date::timestamp AT TIME ZONE r.tz)) \
+             AND occurred_at < LEAST(r.b, ((day::date + 1)::timestamp AT TIME ZONE r.tz)) \
          ) live ON true \
          ORDER BY r.site_id, day",
         )
@@ -2684,10 +2908,10 @@ async fn attribution(
              AND traffic_class='human'
            ORDER BY visitor_id,occurred_at
         ), conversions AS (
-           SELECT e.visitor_id,count(DISTINCT gc.id)::bigint conversions
+           SELECT gc.visitor_id,count(DISTINCT gc.id)::bigint conversions
            FROM goal_completions gc JOIN events e ON e.id=gc.event_id
-           WHERE e.site_id=$1 AND e.occurred_at >= $2 AND e.occurred_at < $3
-             AND e.traffic_class='human' GROUP BY e.visitor_id
+           WHERE gc.site_id=$1 AND gc.occurred_at >= $2 AND gc.occurred_at < $3
+             AND e.traffic_class='human' GROUP BY gc.visitor_id
         ), revenue AS (
            SELECT visitor_id,COALESCE(sum(revenue_amount),0)::float8 revenue
            FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
@@ -2729,12 +2953,18 @@ async fn anomalies(
     require_site(&s.pool, u, site, false).await?;
     let ((a, b, _), timezone) = bounds(&s.pool, site, q.from, q.to).await?;
     let rows: Vec<(chrono::NaiveDate, i64)> = sqlx::query_as(
-        "SELECT day::date,count(events.id)::bigint
+        "SELECT day::date, COALESCE(r.page_views, live.page_views, 0)::bigint
          FROM generate_series($5::date,$6::date,interval '1 day') day
-         LEFT JOIN events ON site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-           AND (occurred_at AT TIME ZONE $4)::date=day::date
-           AND traffic_class='human' AND event_name='pageview'
-         GROUP BY day ORDER BY day",
+         LEFT JOIN daily_site_rollups r ON r.site_id=$1 AND r.metric_date=day::date
+         LEFT JOIN LATERAL (
+           SELECT count(*) AS page_views
+           FROM events
+           WHERE r.site_id IS NULL AND site_id=$1
+             AND traffic_class='human' AND event_name='pageview'
+             AND occurred_at >= GREATEST($2, (day::date::timestamp AT TIME ZONE $4))
+             AND occurred_at < LEAST($3, ((day::date + 1)::timestamp AT TIME ZONE $4))
+         ) live ON true
+         ORDER BY day",
     )
     .bind(site)
     .bind(a)
@@ -5951,12 +6181,23 @@ async fn list_visitors(
         i64,
     );
     let rows: Vec<VisitorRow> = sqlx::query_as(
-        "SELECT visitor_id, max(country_code)::text, max(region), max(city), max(device_type), \
-         max(browser), \
-         (array_agg(path ORDER BY occurred_at DESC))[1], max(occurred_at), \
-         count(DISTINCT session_id) \
-         FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 \
-         AND traffic_class='human' GROUP BY visitor_id ORDER BY max(occurred_at) DESC LIMIT 500",
+        "WITH top_visitors AS ( \
+           SELECT visitor_id, max(occurred_at) last_seen \
+           FROM events \
+           WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' \
+           GROUP BY visitor_id \
+           ORDER BY last_seen DESC \
+           LIMIT 500 \
+         ) \
+         SELECT e.visitor_id, max(e.country_code)::text, max(e.region), max(e.city), \
+           max(e.device_type), max(e.browser), \
+           (array_agg(e.path ORDER BY e.occurred_at DESC))[1], tv.last_seen, \
+           count(DISTINCT e.session_id) \
+         FROM top_visitors tv \
+         JOIN events e ON e.site_id=$1 AND e.visitor_id=tv.visitor_id \
+           AND e.occurred_at >= $2 AND e.occurred_at < $3 AND e.traffic_class='human' \
+         GROUP BY e.visitor_id, tv.last_seen \
+         ORDER BY tv.last_seen DESC",
     )
     .bind(site)
     .bind(a)
@@ -6228,8 +6469,6 @@ async fn conversions_report(
         .bind(b)
         .fetch_one(pool)
     };
-    let current_visitors = visitors(start, end).await?;
-    let previous_visitors = visitors(prior, start).await?;
     let totals = |a: DateTime<Utc>, b: DateTime<Utc>| {
         sqlx::query_as::<_, (Uuid, i64, i64)>(
             "SELECT gc.goal_id,count(*)::bigint,count(DISTINCT gc.visitor_id)::bigint \
@@ -6242,9 +6481,7 @@ async fn conversions_report(
         .bind(b)
         .fetch_all(pool)
     };
-    let current = totals(start, end).await?;
-    let previous = totals(prior, start).await?;
-    let daily: Vec<(Uuid, NaiveDate, i64, i64)> = sqlx::query_as(
+    let daily_fut = sqlx::query_as::<_, (Uuid, NaiveDate, i64, i64)>(
         "SELECT gc.goal_id,(gc.occurred_at AT TIME ZONE $4)::date local_day, \
            count(*)::bigint,count(DISTINCT gc.visitor_id)::bigint \
          FROM goal_completions gc JOIN events e ON e.id=gc.event_id \
@@ -6255,8 +6492,7 @@ async fn conversions_report(
     .bind(start)
     .bind(end)
     .bind(&timezone)
-    .fetch_all(pool)
-    .await?;
+    .fetch_all(pool);
     // A converter's source is their earliest retained human event (first touch): a signup
     // event itself rarely carries the original referrer. It is not limited to the range, so
     // a visit that began before local midnight keeps its source.
@@ -6269,7 +6505,7 @@ async fn conversions_report(
              AND traffic_class='human' \
              AND visitor_id IN (SELECT visitor_id FROM conv) \
            ORDER BY visitor_id,occurred_at)";
-    let sources: Vec<(Uuid, String, String, String, i64, i64)> = sqlx::query_as(&format!(
+    let sources_sql = format!(
         "WITH conv AS ( \
            SELECT gc.goal_id,gc.visitor_id,count(*) n \
            FROM goal_completions gc JOIN events e ON e.id=gc.event_id \
@@ -6280,12 +6516,12 @@ async fn conversions_report(
            sum(conv.n)::bigint conversions,count(*)::bigint converters \
          FROM conv JOIN first_touch ft USING(visitor_id) \
          GROUP BY 1,2,3,4 ORDER BY conversions DESC,converters DESC,2,3,4"
-    ))
-    .bind(site)
-    .bind(start)
-    .bind(end)
-    .fetch_all(pool)
-    .await?;
+    );
+    let sources_fut = sqlx::query_as::<_, (Uuid, String, String, String, i64, i64)>(&sources_sql)
+        .bind(site)
+        .bind(start)
+        .bind(end)
+        .fetch_all(pool);
     type RecentRow = (
         Uuid,
         DateTime<Utc>,
@@ -6298,7 +6534,7 @@ async fn conversions_report(
         Option<String>,
         Option<String>,
     );
-    let recent: Vec<RecentRow> = sqlx::query_as(&format!(
+    let recent_sql = format!(
         "WITH recent AS ( \
            SELECT gc.goal_id,gc.occurred_at,e.visitor_id,e.path,e.country_code::text country, \
              e.device_type,e.properties \
@@ -6311,19 +6547,47 @@ async fn conversions_report(
            ft.source,ft.medium,ft.campaign \
          FROM recent r LEFT JOIN first_touch ft USING(visitor_id) \
          ORDER BY r.occurred_at DESC"
-    ))
+    );
+    let recent_fut = sqlx::query_as::<_, RecentRow>(&recent_sql)
+        .bind(site)
+        .bind(start)
+        .bind(end)
+        .bind(goal)
+        .bind(limit)
+        .fetch_all(pool);
+    // O(1) lookup via collection_health PK, falling back to indexed max(occurred_at) when
+    // events were inserted directly without updating collection_health.
+    let data_through_fut = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+        "SELECT COALESCE( \
+           (SELECT last_accepted_at FROM collection_health WHERE site_id=$1), \
+           (SELECT max(occurred_at) FROM events WHERE site_id=$1) \
+         )",
+    )
     .bind(site)
-    .bind(start)
-    .bind(end)
-    .bind(goal)
-    .bind(limit)
-    .fetch_all(pool)
-    .await?;
-    let data_through: Option<DateTime<Utc>> =
-        sqlx::query_scalar("SELECT max(received_at) FROM events WHERE site_id=$1")
-            .bind(site)
-            .fetch_one(pool)
-            .await?;
+    .fetch_one(pool);
+    let (
+        current_visitors,
+        previous_visitors,
+        current,
+        previous,
+        daily,
+        sources,
+        recent,
+        data_through,
+    ) = tokio::try_join!(
+        visitors(start, end),
+        visitors(prior, start),
+        totals(start, end),
+        totals(prior, start),
+        daily_fut,
+        sources_fut,
+        recent_fut,
+        data_through_fut
+    )?;
+    let daily_map: std::collections::HashMap<(Uuid, NaiveDate), (i64, i64)> = daily
+        .into_iter()
+        .map(|(goal_id, day, convs, uniq)| ((goal_id, day), (convs, uniq)))
+        .collect();
     let rate = |converters: i64, visitors: i64| {
         if visitors == 0 {
             0.0
@@ -6347,11 +6611,11 @@ async fn conversions_report(
                 .iter_days()
                 .take_while(|day| *day <= to)
                 .map(|day| {
-                    let row = daily.iter().find(|row| row.0 == g.id && row.1 == day);
+                    let (convs, uniq) = daily_map.get(&(g.id, day)).copied().unwrap_or((0, 0));
                     json!({
                         "date":day,
-                        "conversions":row.map_or(0, |row| row.2),
-                        "uniqueConverters":row.map_or(0, |row| row.3)
+                        "conversions":convs,
+                        "uniqueConverters":uniq
                     })
                 })
                 .collect();
@@ -6445,21 +6709,71 @@ async fn export_csv(
 ) -> Result<impl IntoResponse, ApiError> {
     require_site(&s.pool, u, site, false).await?;
     let ((a, b, _), _) = bounds(&s.pool, site, q.from, q.to).await?;
-    let rows: Vec<CsvRow> = sqlx::query_as("SELECT occurred_at,event_name,path,visitor_id,referrer_host,utm_campaign FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 ORDER BY occurred_at").bind(site).bind(a).bind(b).fetch_all(&s.pool).await?;
-    let mut w = csv::Writer::from_writer(vec![]);
-    w.write_record([
-        "occurred_at",
-        "event_name",
-        "path",
-        "visitor_id",
-        "referrer",
-        "campaign",
-    ])
-    .map_err(|_| ApiError::Internal)?;
-    for r in rows {
-        w.serialize(r).map_err(|_| ApiError::Internal)?
-    }
-    let data = w.into_inner().map_err(|_| ApiError::Internal)?;
+    let pool = s.pool.clone();
+    let stream = async_stream::stream! {
+        let mut header_writer = csv::Writer::from_writer(Vec::with_capacity(128));
+        if header_writer
+            .write_record([
+                "occurred_at",
+                "event_name",
+                "path",
+                "visitor_id",
+                "referrer",
+                "campaign",
+            ])
+            .is_err()
+        {
+            yield Err(std::io::Error::other("csv header error"));
+            return;
+        }
+        match header_writer.into_inner() {
+            Ok(header_bytes) => yield Ok::<Vec<u8>, std::io::Error>(header_bytes),
+            Err(_) => {
+                yield Err(std::io::Error::other("csv header flush error"));
+                return;
+            }
+        }
+
+        let mut rows = sqlx::query_as::<_, CsvRow>(
+            "SELECT occurred_at,event_name,path,visitor_id,referrer_host,utm_campaign \
+             FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 \
+             ORDER BY occurred_at",
+        )
+        .bind(site)
+        .bind(a)
+        .bind(b)
+        .fetch(&pool);
+
+        let mut buf = Vec::with_capacity(8192);
+        let mut buffered_rows = 0_usize;
+        while let Some(item) = rows.next().await {
+            let row = match item {
+                Ok(row) => row,
+                Err(err) => {
+                    yield Err(std::io::Error::other(err.to_string()));
+                    return;
+                }
+            };
+            let serialized = {
+                let mut w = csv::WriterBuilder::new()
+                    .has_headers(false)
+                    .from_writer(&mut buf);
+                w.serialize(row).and_then(|_| w.flush().map_err(csv::Error::from))
+            };
+            if serialized.is_err() {
+                yield Err(std::io::Error::other("csv serialize error"));
+                return;
+            }
+            buffered_rows += 1;
+            if buffered_rows >= 128 || buf.len() >= 16384 {
+                yield Ok(std::mem::take(&mut buf));
+                buffered_rows = 0;
+            }
+        }
+        if !buf.is_empty() {
+            yield Ok(buf);
+        }
+    };
     Ok((
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -6468,7 +6782,7 @@ async fn export_csv(
                 "attachment; filename=events.csv",
             ),
         ],
-        data,
+        Body::from_stream(stream),
     ))
 }
 async fn stream(
@@ -6480,13 +6794,23 @@ async fn stream(
     let token = q.token.as_deref().ok_or(ApiError::Unauthorized)?;
     // EventSource cannot set Authorization; accept session JWTs or personal API tokens.
     let u = if token.starts_with("slyt_") {
-        sqlx::query_scalar(
-            "UPDATE api_tokens SET last_used_at=now() WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND oauth_resource IS NULL RETURNING user_id",
+        let row: Option<(Uuid, Uuid, bool)> = sqlx::query_as(
+            "SELECT id,user_id,
+               (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
+             FROM api_tokens
+             WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND oauth_resource IS NULL",
         )
         .bind(hash_api_token(token))
         .fetch_optional(&s.pool)
-        .await?
-        .ok_or(ApiError::Unauthorized)?
+        .await?;
+        let (token_id, user_id, touch) = row.ok_or(ApiError::Unauthorized)?;
+        if touch {
+            let _ = sqlx::query("UPDATE api_tokens SET last_used_at=now() WHERE id=$1")
+                .bind(token_id)
+                .execute(&s.pool)
+                .await;
+        }
+        user_id
     } else {
         authenticate_jwt(&s, token).await?.user_id
     };
@@ -6510,7 +6834,7 @@ async fn stream(
     .await?;
     let resync = replay.len() > 1000;
     let replay = if resync { Vec::new() } else { replay };
-    let rx = s.stream_tx.subscribe();
+    let rx = s.subscribe_site(site);
     let initial = tokio_stream::iter(replay.into_iter().map(|(id, payload)| {
         Ok(Event::default()
             .id(id.to_string())

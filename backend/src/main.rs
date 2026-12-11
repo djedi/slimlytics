@@ -11,7 +11,7 @@ use slimlytics_backend::{
     enrichment::GeoIp,
     maintenance::{
         classify_rapid_visitors, prune_auth_state, prune_expired_events, prune_oauth_state,
-        refresh_daily_rollups,
+        prune_stream_events, refresh_daily_rollups,
     },
     AppState,
 };
@@ -50,21 +50,18 @@ async fn main() -> Result<()> {
     if jwt_secret.len() < 32 || identity_secret.len() < 32 {
         anyhow::bail!("secrets must be at least 32 bytes");
     }
+    let max_connections: u32 = env::var("DB_MAX_CONNECTIONS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&v| (5..=100).contains(&v))
+        .unwrap_or(25);
     let pool = PgPoolOptions::new()
-        .max_connections(20)
+        .max_connections(max_connections)
+        .acquire_timeout(std::time::Duration::from_secs(10))
+        .max_lifetime(std::time::Duration::from_secs(1800))
         .connect(&database_url)
         .await?;
     sqlx::migrate!("../migrations").run(&pool).await?;
-    // Re-evaluate all retained history before rebuilding rollups from it, so a threshold
-    // change (or the first deploy of the rule) corrects past numbers too.
-    // A failure must not stop the API from starting: classification only refines reports, and
-    // the periodic run retries the recent days.
-    match classify_rapid_visitors(&pool, 3660).await {
-        Ok(0) => {}
-        Ok(reclassified) => tracing::info!(reclassified, "rapid-browsing events reclassified"),
-        Err(error) => tracing::error!(%error, "startup rapid-browsing classification failed"),
-    }
-    refresh_daily_rollups(&pool, 3660).await?;
     let maintenance_pool = pool.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(3600));
@@ -100,12 +97,34 @@ async fn main() -> Result<()> {
                 Ok(removed) => tracing::info!(removed, "stale sign-in state pruned"),
                 Err(error) => tracing::error!(%error, "sign-in state pruning failed"),
             }
+            match prune_stream_events(&maintenance_pool, 2).await {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(removed, "old stream replay events pruned"),
+                Err(error) => tracing::error!(%error, "stream replay event pruning failed"),
+            }
         }
     });
     let rollup_pool = pool.clone();
     tokio::spawn(async move {
+        // Run full-history backfill as the first step of the rollup worker so deploys bind
+        // immediately without overlapping the periodic rollup refreshes.
+        match classify_rapid_visitors(&rollup_pool, 3660).await {
+            Ok(0) => {}
+            Ok(reclassified) => {
+                tracing::info!(reclassified, "rapid-browsing events reclassified")
+            }
+            Err(error) => {
+                tracing::error!(%error, "startup rapid-browsing classification failed")
+            }
+        }
+        if let Err(error) = refresh_daily_rollups(&rollup_pool, 3660).await {
+            tracing::error!(%error, "startup daily analytics rollup refresh failed");
+        }
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // First tick fires immediately; consume it so the periodic loop waits 5 minutes
+        // after the startup backfill finishes.
+        interval.tick().await;
         loop {
             interval.tick().await;
             // Two UTC days: collection accepts events up to 24 hours old. Rollups below

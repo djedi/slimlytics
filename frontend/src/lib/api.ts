@@ -231,13 +231,25 @@ interface WireSiteSummary {
 }
 interface WireReportRow { value: string; views: number; visitors: number }
 interface WireGoal { id: string; name: string; eventName?: string; event_name?: string; pathPattern?: string; path_pattern?: string; conversions?: number; conversionRate?: number; conversion_rate?: number }
+const dateFormatCache = new Map<string, Intl.DateTimeFormat>();
 /** Today's calendar date in `timeZone` (the viewer's zone when omitted), as YYYY-MM-DD. */
 export function localDate(now: Date, timeZone?: string) {
-  let format: Intl.DateTimeFormat;
-  try { format = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }); }
-  catch { format = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: '2-digit', day: '2-digit' }); }
-  const part = (type: string) => format.formatToParts(now).find((item) => item.type === type)?.value;
-  return `${part('year')}-${part('month')}-${part('day')}`;
+  const key = timeZone ?? '__local__';
+  let format = dateFormatCache.get(key);
+  if (!format) {
+    try { format = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }); }
+    catch { format = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: '2-digit', day: '2-digit' }); }
+    dateFormatCache.set(key, format);
+  }
+  let year = '';
+  let month = '';
+  let day = '';
+  for (const item of format.formatToParts(now)) {
+    if (item.type === 'year') year = item.value;
+    else if (item.type === 'month') month = item.value;
+    else if (item.type === 'day') day = item.value;
+  }
+  return `${year}-${month}-${day}`;
 }
 /** The inclusive dates a period covers in the site's zone, which is how the API reads dates. */
 export function dates(period: Period, timeZone?: string, now = new Date()) {
