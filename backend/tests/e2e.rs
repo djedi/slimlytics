@@ -403,15 +403,26 @@ async fn auth_site_goal_and_collection_flow() {
     let started_after = utc_hour();
     let summary_hours = today_summary["hourly"].as_array().unwrap();
     assert_eq!(summary_hours.len(), 24);
-    assert!(summary_hours[..=started_after]
-        .iter()
-        .any(|point| point["visitors"].as_i64().unwrap_or(0) >= 1));
-    assert!(summary_hours[..=started_before]
-        .iter()
-        .all(|point| point["visitors"].is_i64() && point["pageViews"].is_i64()));
-    assert!(summary_hours[started_after + 1..]
-        .iter()
-        .all(|point| point["visitors"].is_null() && point["pageViews"].is_null()));
+    // A request that finished after UTC midnight asked about a day that is now over.
+    let same_day = chrono::Utc::now().date_naive() == today;
+    assert!(
+        !same_day
+            || summary_hours[..=started_after]
+                .iter()
+                .any(|point| point["visitors"].as_i64().unwrap_or(0) >= 1)
+    );
+    assert!(
+        !same_day
+            || summary_hours[..=started_before]
+                .iter()
+                .all(|point| point["visitors"].is_i64() && point["pageViews"].is_i64())
+    );
+    assert!(
+        !same_day
+            || summary_hours[started_after + 1..]
+                .iter()
+                .all(|point| point["visitors"].is_null() && point["pageViews"].is_null())
+    );
     assert!(summary_hours
         .iter()
         .enumerate()

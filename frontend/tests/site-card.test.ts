@@ -45,7 +45,8 @@ describe('site card', () => {
     const overview = { ...zeroTraffic, visitors: 17, pageViews: 24, trend: [{ date: '2026-09-30', visitors: 17, pageViews: 24 }], hourly };
     render(SiteCard, { site: { ...site, overview }, range: { period: 'today', compare: 'previous' } });
     const chart = screen.getByRole('img');
-    expect(chart.getAttribute('aria-label')).toMatch(/^Shop: 17 visitors today, peaking at 6 at 9\sAM$/);
+    const nineAm = new Date(2000, 0, 1, 9).toLocaleTimeString(undefined, { hour: 'numeric' });
+    expect(chart.getAttribute('aria-label')).toBe(`Shop: 17 visitors today, peaking at 6 at ${nineAm}`);
     // Twelve of 24 hours have happened, so the line ends at 11 AM: 11/23 of the width.
     const line = chart.querySelector('path.line')!.getAttribute('d')!;
     const lastX = Number(line.trim().split(/[ ,]/).at(-2));
@@ -68,6 +69,8 @@ describe('site card', () => {
       { date: '2026-09-30', visitors: 5, pageViews: 6 }
     ];
     render(SiteCard, { site: { ...site, overview: { ...zeroTraffic, visitors: 8, trend } }, range: { period: 7, compare: 'previous' } });
-    expect(screen.getByRole('img').getAttribute('aria-label')).toMatch(/peaking at 5 on Sep 30$/);
+    // The calendar day itself, in any locale or timezone (not the day before, west of UTC).
+    const sep30 = new Date(2026, 8, 30).toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    expect(screen.getByRole('img').getAttribute('aria-label')).toBe(`Shop: 8 visitors in the last 7 days, peaking at 5 on ${sep30}`);
   });
 });

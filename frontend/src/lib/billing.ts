@@ -13,8 +13,9 @@ export interface PlanAlert {
 export function planAlert(status: BillingStatus): PlanAlert | null {
   const plan = status.plan;
   if (!status.enabled || !plan) return null;
-  if (status.planSource === 'stripe' && status.subscriptionStatus === 'past_due') {
-    return { tone: 'danger', text: `Your last payment for the ${plan.name} plan didn’t go through. Update your billing details to keep it.` };
+  // Checked whatever the effective plan is: an admin grant can sit on top of a lapsing subscription.
+  if (status.subscriptionStatus === 'past_due') {
+    return { tone: 'danger', text: 'Your last subscription payment didn’t go through. Update your billing details.' };
   }
   const limit = plan.dailyPageViews;
   if (!limit) return null;

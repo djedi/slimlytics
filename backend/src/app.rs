@@ -2251,7 +2251,6 @@ async fn site_summaries(
     let mut cached = std::collections::HashMap::new();
     // A single day is also drawn hour by hour, in each site's own zone (as the overview does).
     let single_day = q.from == q.to;
-    let shift = compare_shift(q.from, q.to, q.compare);
     let mut day_hours: Vec<Vec<HourSlot>> = vec![];
     for (id, timezone) in sites {
         // Each site's range is its own local calendar days. A site whose timezone cannot place
@@ -2263,7 +2262,8 @@ async fn site_summaries(
             continue;
         };
         let hours = if single_day {
-            let Ok(hours) = hour_slots(&timezone, a, b, shift) else {
+            // Cards show no comparison day, so no shift: a clock gap on that day cannot matter.
+            let Ok(hours) = hour_slots(&timezone, a, b, chrono::Days::new(0)) else {
                 continue;
             };
             hours

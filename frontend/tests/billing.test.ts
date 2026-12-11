@@ -35,5 +35,6 @@ describe('dashboard plan alert', () => {
   it('flags a payment that did not go through', () => {
     expect(planAlert(status({ planSource: 'stripe', subscriptionStatus: 'past_due' }))?.tone).toBe('danger');
     expect(planAlert(status({ planSource: 'stripe', subscriptionStatus: 'past_due' }))?.text).toMatch(/payment/);
+    expect(planAlert(status({ plan: unlimited, planSource: 'admin', subscriptionStatus: 'past_due' }))?.tone).toBe('danger');
   });
 });
