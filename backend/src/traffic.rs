@@ -1,26 +1,39 @@
 use dashmap::DashMap;
 use std::{
-    net::IpAddr,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 use woothee::parser::Parser;
 
-pub fn traffic_class(user_agent: &str, ip: IpAddr, internal: &[IpAddr]) -> &'static str {
+/// Classify traffic and extract automation metadata in a single pass.
+pub fn classify_traffic(
+    user_agent: &str,
+    ip: IpAddr,
+    internal: &[IpAddr],
+) -> (&'static str, Option<AutomationMetadata>) {
     if internal.contains(&ip) {
-        return "internal";
-    }
-    if automation_for(user_agent, ip).is_some() {
-        return "bot";
+        return ("internal", None);
     }
     let ua = user_agent.to_ascii_lowercase();
+    if let Some(meta) = automation_for_lower(&ua, ip) {
+        return ("bot", Some(meta));
+    }
     if ["bot", "spider", "crawler", "headless", "preview"]
         .iter()
         .any(|v| ua.contains(v))
     {
-        "bot"
+        ("bot", None)
     } else {
-        "human"
+        ("human", None)
     }
+}
+
+pub fn traffic_class(user_agent: &str, ip: IpAddr, internal: &[IpAddr]) -> &'static str {
+    classify_traffic(user_agent, ip, internal).0
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -29,114 +42,166 @@ pub struct AutomationMetadata {
     pub category: &'static str,
 }
 
-/// Known automated agents, matched case-insensitively against the user agent.
+/// Known automated agents, matched case-insensitively against the lowercased user agent.
 /// Order matters: more specific products come before generic ones.
+/// Needles MUST be lowercase ASCII.
 const AGENTS: &[(&str, &str, &str)] = &[
-    ("OAI-SearchBot", "OAI-SearchBot", "ai-crawler"),
-    ("ChatGPT-User", "ChatGPT-User", "ai-crawler"),
-    ("GPTBot", "GPTBot", "ai-crawler"),
-    ("ClaudeBot", "ClaudeBot", "ai-crawler"),
-    ("Claude-User", "Claude-User", "ai-crawler"),
-    ("PerplexityBot", "PerplexityBot", "ai-crawler"),
-    ("Perplexity-User", "Perplexity-User", "ai-crawler"),
-    ("Google-Extended", "Google-Extended", "ai-crawler"),
-    ("Bytespider", "Bytespider", "ai-crawler"),
+    ("oai-searchbot", "OAI-SearchBot", "ai-crawler"),
+    ("chatgpt-user", "ChatGPT-User", "ai-crawler"),
+    ("gptbot", "GPTBot", "ai-crawler"),
+    ("claudebot", "ClaudeBot", "ai-crawler"),
+    ("claude-user", "Claude-User", "ai-crawler"),
+    ("perplexitybot", "PerplexityBot", "ai-crawler"),
+    ("perplexity-user", "Perplexity-User", "ai-crawler"),
+    ("google-extended", "Google-Extended", "ai-crawler"),
+    ("bytespider", "Bytespider", "ai-crawler"),
     ("meta-externalagent", "Meta", "ai-crawler"),
-    ("CCBot", "CCBot", "ai-crawler"),
-    ("Amazonbot", "Amazonbot", "ai-crawler"),
-    ("AdsBot-Google", "Google Ads", "crawler"),
-    ("Mediapartners-Google", "Google Ads", "crawler"),
-    ("Google-InspectionTool", "Googlebot", "crawler"),
-    ("GoogleOther", "Googlebot", "crawler"),
-    ("Googlebot", "Googlebot", "crawler"),
-    ("Google-Read-Aloud", "Google Read Aloud", "crawler"),
-    ("FeedFetcher-Google", "Google Feedfetcher", "crawler"),
-    ("Bingbot", "Bingbot", "crawler"),
-    ("BingPreview", "Bingbot", "crawler"),
+    ("ccbot", "CCBot", "ai-crawler"),
+    ("amazonbot", "Amazonbot", "ai-crawler"),
+    ("adsbot-google", "Google Ads", "crawler"),
+    ("mediapartners-google", "Google Ads", "crawler"),
+    ("google-inspectiontool", "Googlebot", "crawler"),
+    ("googleother", "Googlebot", "crawler"),
+    ("googlebot", "Googlebot", "crawler"),
+    ("google-read-aloud", "Google Read Aloud", "crawler"),
+    ("feedfetcher-google", "Google Feedfetcher", "crawler"),
+    ("bingbot", "Bingbot", "crawler"),
+    ("bingpreview", "Bingbot", "crawler"),
     ("facebookexternalhit", "Meta", "crawler"),
     ("meta-externalfetcher", "Meta", "crawler"),
     ("facebookcatalog", "Meta", "crawler"),
-    ("Applebot", "Applebot", "crawler"),
-    ("DuckDuckBot", "DuckDuckBot", "crawler"),
-    ("Baiduspider", "Baiduspider", "crawler"),
-    ("YandexBot", "YandexBot", "crawler"),
-    ("Twitterbot", "Twitterbot", "crawler"),
-    ("LinkedInBot", "LinkedInBot", "crawler"),
-    ("Slackbot", "Slackbot", "crawler"),
-    ("Discordbot", "Discordbot", "crawler"),
-    ("AhrefsBot", "AhrefsBot", "seo"),
-    ("SemrushBot", "SemrushBot", "seo"),
-    ("MJ12bot", "MJ12bot", "seo"),
-    ("DotBot", "DotBot", "seo"),
-    ("PetalBot", "PetalBot", "seo"),
+    ("applebot", "Applebot", "crawler"),
+    ("duckduckbot", "DuckDuckBot", "crawler"),
+    ("baiduspider", "Baiduspider", "crawler"),
+    ("yandexbot", "YandexBot", "crawler"),
+    ("twitterbot", "Twitterbot", "crawler"),
+    ("linkedinbot", "LinkedInBot", "crawler"),
+    ("slackbot", "Slackbot", "crawler"),
+    ("discordbot", "Discordbot", "crawler"),
+    ("ahrefsbot", "AhrefsBot", "seo"),
+    ("semrushbot", "SemrushBot", "seo"),
+    ("mj12bot", "MJ12bot", "seo"),
+    ("dotbot", "DotBot", "seo"),
+    ("petalbot", "PetalBot", "seo"),
 ];
 
-pub fn automation_metadata(user_agent: &str) -> Option<AutomationMetadata> {
-    let ua = user_agent.to_ascii_lowercase();
+fn automation_metadata_lower(ua_lower: &str) -> Option<AutomationMetadata> {
     AGENTS
         .iter()
-        .find(|(needle, _, _)| ua.contains(&needle.to_ascii_lowercase()))
+        .find(|(needle, _, _)| ua_lower.contains(needle))
         .map(|&(_, name, category)| AutomationMetadata { name, category })
+}
+
+pub fn automation_metadata(user_agent: &str) -> Option<AutomationMetadata> {
+    automation_metadata_lower(&user_agent.to_ascii_lowercase())
+}
+
+const fn ipv4_mask(bits: u32) -> u32 {
+    if bits == 0 {
+        0
+    } else {
+        u32::MAX << (32 - bits)
+    }
+}
+
+const fn ipv6_mask(bits: u32) -> u128 {
+    if bits == 0 {
+        0
+    } else {
+        u128::MAX << (128 - bits)
+    }
+}
+
+const fn v4_net(
+    a: u8,
+    b: u8,
+    c: u8,
+    d: u8,
+    bits: u32,
+    name: &'static str,
+) -> (u32, u32, &'static str) {
+    let mask = ipv4_mask(bits);
+    let base = u32::from_be_bytes([a, b, c, d]) & mask;
+    (base, mask, name)
+}
+
+const fn v6_net(segs: [u16; 8], bits: u32, name: &'static str) -> (u128, u128, &'static str) {
+    let mask = ipv6_mask(bits);
+    let base = Ipv6Addr::new(
+        segs[0], segs[1], segs[2], segs[3], segs[4], segs[5], segs[6], segs[7],
+    )
+    .to_bits()
+        & mask;
+    (base, mask, name)
 }
 
 /// Published crawler networks whose fetchers frequently send stock browser user agents
 /// (ad review, link previews, rendering). Traffic from these ranges is never a site visitor.
-const CRAWLER_NETWORKS: &[(&str, &str)] = &[
-    ("66.249.64.0/19", "Google (network)"),
-    ("66.102.0.0/20", "Google (network)"),
-    ("2001:4860:4801::/48", "Google (network)"),
-    ("57.141.0.0/24", "Meta (network)"),
-    ("69.63.176.0/20", "Meta (network)"),
-    ("66.220.144.0/20", "Meta (network)"),
-    ("173.252.64.0/18", "Meta (network)"),
-    ("2a03:2880::/32", "Meta (network)"),
-    ("157.55.39.0/24", "Bing (network)"),
-    ("207.46.13.0/24", "Bing (network)"),
-    ("40.77.167.0/24", "Bing (network)"),
+const CRAWLER_NETWORKS_V4: &[(u32, u32, &str)] = &[
+    v4_net(66, 249, 64, 0, 19, "Google (network)"),
+    v4_net(66, 102, 0, 0, 20, "Google (network)"),
+    v4_net(57, 141, 0, 0, 24, "Meta (network)"),
+    v4_net(69, 63, 176, 0, 20, "Meta (network)"),
+    v4_net(66, 220, 144, 0, 20, "Meta (network)"),
+    v4_net(173, 252, 64, 0, 18, "Meta (network)"),
+    v4_net(157, 55, 39, 0, 24, "Bing (network)"),
+    v4_net(207, 46, 13, 0, 24, "Bing (network)"),
+    v4_net(40, 77, 167, 0, 24, "Bing (network)"),
 ];
 
-fn in_network(ip: IpAddr, cidr: &str) -> bool {
-    let Some((base, bits)) = cidr.split_once('/') else {
-        return false;
+const CRAWLER_NETWORKS_V6: &[(u128, u128, &str)] = &[
+    v6_net(
+        [0x2001, 0x4860, 0x4801, 0, 0, 0, 0, 0],
+        48,
+        "Google (network)",
+    ),
+    v6_net([0x2a03, 0x2880, 0, 0, 0, 0, 0, 0], 32, "Meta (network)"),
+];
+
+fn crawler_network_for(ip: IpAddr) -> Option<&'static str> {
+    let ip = match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        v4 => v4,
     };
-    let (Ok(base), Ok(bits)) = (base.parse::<IpAddr>(), bits.parse::<u32>()) else {
-        return false;
-    };
-    match (ip, base) {
-        (IpAddr::V4(ip), IpAddr::V4(base)) if bits <= 32 => {
-            let mask = u32::MAX.checked_shl(32 - bits).unwrap_or(0);
-            u32::from(ip) & mask == u32::from(base) & mask
+    match ip {
+        IpAddr::V4(v4) => {
+            let bits = u32::from(Ipv4Addr::from(v4.octets()));
+            CRAWLER_NETWORKS_V4
+                .iter()
+                .find(|&&(base, mask, _)| bits & mask == base)
+                .map(|&(_, _, name)| name)
         }
-        (IpAddr::V6(ip), IpAddr::V6(base)) if bits <= 128 => {
-            let mask = u128::MAX.checked_shl(128 - bits).unwrap_or(0);
-            u128::from(ip) & mask == u128::from(base) & mask
+        IpAddr::V6(v6) => {
+            let bits = v6.to_bits();
+            CRAWLER_NETWORKS_V6
+                .iter()
+                .find(|&&(base, mask, _)| bits & mask == base)
+                .map(|&(_, _, name)| name)
         }
-        _ => false,
     }
+}
+
+fn automation_for_lower(ua_lower: &str, ip: IpAddr) -> Option<AutomationMetadata> {
+    automation_metadata_lower(ua_lower).or_else(|| {
+        crawler_network_for(ip).map(|name| AutomationMetadata {
+            name,
+            category: "crawler",
+        })
+    })
 }
 
 /// Identify automation by product name first, then by published crawler network.
 pub fn automation_for(user_agent: &str, ip: IpAddr) -> Option<AutomationMetadata> {
-    automation_metadata(user_agent).or_else(|| {
-        let ip = match ip {
-            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-            v4 => v4,
-        };
-        CRAWLER_NETWORKS
-            .iter()
-            .find(|(cidr, _)| in_network(ip, cidr))
-            .map(|&(_, name)| AutomationMetadata {
-                name,
-                category: "crawler",
-            })
-    })
+    automation_for_lower(&user_agent.to_ascii_lowercase(), ip)
 }
 
 #[derive(Clone)]
 pub struct RateLimiter {
-    hits: std::sync::Arc<DashMap<String, (Instant, u32)>>,
+    hits: Arc<DashMap<String, (Instant, u32)>>,
     limit: u32,
     window: Duration,
+    created_at: Instant,
+    last_prune_secs: Arc<AtomicU64>,
 }
 impl RateLimiter {
     pub fn new(limit: u32, window: Duration) -> Self {
@@ -144,13 +209,31 @@ impl RateLimiter {
             hits: Default::default(),
             limit,
             window,
+            created_at: Instant::now(),
+            last_prune_secs: Arc::new(AtomicU64::new(0)),
         }
     }
     pub fn check(&self, key: &str) -> bool {
         let now = Instant::now();
         if self.hits.len() > 10_000 {
-            self.hits
-                .retain(|_, (start, _)| now.duration_since(*start) < self.window);
+            let elapsed = now.duration_since(self.created_at).as_secs();
+            let last = self.last_prune_secs.load(Ordering::Relaxed);
+            if elapsed.saturating_sub(last) >= 10
+                && self
+                    .last_prune_secs
+                    .compare_exchange(last, elapsed, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            {
+                self.hits
+                    .retain(|_, (start, _)| now.duration_since(*start) < self.window);
+            }
+        }
+        if let Some(mut entry) = self.hits.get_mut(key) {
+            if now.duration_since(entry.0) >= self.window {
+                *entry = (now, 0);
+            }
+            entry.1 += 1;
+            return entry.1 <= self.limit;
         }
         let mut entry = self.hits.entry(key.to_owned()).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {

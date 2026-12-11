@@ -60,10 +60,18 @@
       : 'No traffic data for this period.'
   );
 
+  let cachedLeft: number | null = null;
+  function enter(event: PointerEvent) {
+    cachedLeft = (event.currentTarget as HTMLElement).getBoundingClientRect().left;
+  }
+  function leave() {
+    cachedLeft = null;
+    active = null;
+  }
   function pick(event: PointerEvent) {
     if (!points.length || !plotWidth) return;
-    const bounds = (event.currentTarget as HTMLElement).getBoundingClientRect();
-    const x = event.clientX - bounds.left - gutter;
+    const left = cachedLeft ?? (event.currentTarget as HTMLElement).getBoundingClientRect().left;
+    const x = event.clientX - left - gutter;
     active = Math.min(points.length - 1, Math.max(0, Math.round((x / plotWidth) * (points.length - 1))));
   }
   function step(event: KeyboardEvent) {
@@ -97,8 +105,9 @@
   aria-valuenow={active ?? Math.max(0, points.length - 1)}
   aria-valuetext={pointLabel}
   tabindex="0"
+  onpointerenter={enter}
   onpointermove={pick}
-  onpointerleave={() => (active = null)}
+  onpointerleave={leave}
   onkeydown={step}
   onblur={() => (active = null)}
 >

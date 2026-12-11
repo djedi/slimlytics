@@ -39,11 +39,9 @@ pub async fn build_marketing_brief(
         .fetch_one(pool)
         .await
     };
-    let current = totals(from, to).await?;
-    let previous = totals(previous_from, previous_to).await?;
     let (start, end, _) = date_bounds(from, to, &timezone)
         .map_err(|message| sqlx::Error::Protocol(message.into()))?;
-    let top_pages: Vec<(String, i64, i64)> = sqlx::query_as(
+    let top_pages_fut = sqlx::query_as::<_, (String, i64, i64)>(
         "SELECT path,count(*)::bigint,count(DISTINCT visitor_id)::bigint FROM events
          WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
            AND traffic_class='human' AND event_name='pageview'
@@ -52,13 +50,12 @@ pub async fn build_marketing_brief(
     .bind(site)
     .bind(start)
     .bind(end)
-    .fetch_all(pool)
-    .await?;
-    let anomalies: Vec<(NaiveDate, i64, f64)> = sqlx::query_as(
+    .fetch_all(pool);
+    let anomalies_fut = sqlx::query_as::<_, (NaiveDate, i64, f64)>(
         "WITH daily AS (
            SELECT metric_date,page_views,
              avg(page_views) OVER(ORDER BY metric_date ROWS BETWEEN 7 PRECEDING AND 1 PRECEDING) baseline
-           FROM daily_site_rollups WHERE site_id=$1 AND metric_date <= $3
+           FROM daily_site_rollups WHERE site_id=$1 AND metric_date >= $2 - 7 AND metric_date <= $3
          )
          SELECT metric_date,page_views,
            CASE WHEN baseline>0 THEN 100.0*(page_views-baseline)/baseline ELSE 0 END::float8
@@ -69,8 +66,13 @@ pub async fn build_marketing_brief(
     .bind(site)
     .bind(from)
     .bind(to)
-    .fetch_all(pool)
-    .await?;
+    .fetch_all(pool);
+    let (current, previous, top_pages, anomalies) = tokio::try_join!(
+        totals(from, to),
+        totals(previous_from, previous_to),
+        top_pages_fut,
+        anomalies_fut
+    )?;
     let change = |now: i64, before: i64| {
         (before != 0).then(|| (now - before) as f64 * 100.0 / before as f64)
     };

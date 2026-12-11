@@ -10,6 +10,23 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    shm_size: 128m
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - effective_cache_size=384MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - wal_compression=zstd
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -90,6 +107,9 @@ services:
       ORIGIN: ${ORIGIN:-http://localhost:8080}
       HOST: 0.0.0.0
       PORT: 3000
+      KEEP_ALIVE_TIMEOUT: "65"
+      HEADERS_TIMEOUT: "66"
+      NODE_OPTIONS: "--max-old-space-size=192"
     depends_on:
       backend:
         condition: service_healthy

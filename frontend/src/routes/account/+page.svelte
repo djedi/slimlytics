@@ -83,9 +83,13 @@
       () => {}
     );
     try {
-      [account, passkeys, sessions] = await Promise.all([api.me(), api.passkeys(), api.accountSessions()]);
-      // Optional: the page still works if this deployment has no integration key.
-      porkbun = await api.porkbunStatus().catch(() => null);
+      // Porkbun is optional: the page still works if this deployment has no integration key.
+      [account, passkeys, sessions, porkbun] = await Promise.all([
+        api.me(),
+        api.passkeys(),
+        api.accountSessions(),
+        api.porkbunStatus().catch(() => null)
+      ]);
     } catch (reason) {
       error = reason instanceof Error ? reason.message : 'Could not load your account.';
     }

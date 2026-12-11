@@ -130,10 +130,13 @@ function privacySignals(): { dnt: boolean; gpc: boolean } {
   };
 }
 
+const MAX_QUEUE_SIZE = 100;
+const MAX_RETRIES = 3;
+
 async function defaultTransport(url: string, payload: TrackerPayload, stillValid: () => boolean = () => true): Promise<boolean> {
   const results = await Promise.all(payload.events.map(async (event) => {
     const body = JSON.stringify(toCollectInput(event));
-    // Prefer fetch: Safari sendBeacon has historically dropped or mishandled
+    // Prefer fetch with keepalive: Safari sendBeacon has historically dropped or mishandled
     // application/json Content-Type while still returning true.
     if (typeof fetch === 'function') {
       try {
@@ -145,6 +148,8 @@ async function defaultTransport(url: string, payload: TrackerPayload, stillValid
           credentials: 'omit'
         });
         if (response.ok) return true;
+        // Non-retryable client error (e.g. forbidden origin, invalid payload): drop rather than retry forever.
+        if (response.status >= 400 && response.status < 500 && response.status !== 429) return true;
       } catch {
         /* fall through to sendBeacon */
       }
@@ -152,7 +157,11 @@ async function defaultTransport(url: string, payload: TrackerPayload, stillValid
     // The browser may have opted out (and possibly resumed) while the fetch was pending.
     if (applyIgnoreToggle() || !stillValid()) return false;
     if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-      return navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }));
+      try {
+        return navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }));
+      } catch {
+        return false;
+      }
     }
     return false;
   }));
@@ -204,9 +213,26 @@ export function createTracker(options: TrackerOptions): Tracker {
   const queuedIds = new Set<string>();
   const disposers: Array<() => void> = [];
   const batchSize = Math.max(1, options.batchSize ?? 10);
+  const batchInterval = Math.max(50, options.batchInterval ?? 5_000);
   let allowed = options.consent !== false && options.consent !== 'denied';
   let destroyed = false;
   let sending: Promise<boolean> | undefined;
+  let timer: number | undefined;
+  let consecutiveFailures = 0;
+
+  const clearTimer = () => {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      timer = undefined;
+    }
+  };
+  const scheduleFlush = (delay = batchInterval) => {
+    if (destroyed || typeof window === 'undefined' || timer !== undefined || queue.length === 0) return;
+    timer = window.setTimeout(() => {
+      timer = undefined;
+      void flush();
+    }, delay);
+  };
 
   const signals = () => privacySignals();
   const enabled = () => {
@@ -225,6 +251,7 @@ export function createTracker(options: TrackerOptions): Tracker {
     queueGeneration = optOutGeneration;
     queue.length = 0;
     queuedIds.clear();
+    clearTimer();
     return true;
   };
   const enqueue = (event: TrackerEvent): string | undefined => {
@@ -232,9 +259,14 @@ export function createTracker(options: TrackerOptions): Tracker {
     if (typeof window !== 'undefined') applyIgnoreToggle();
     discardIfIgnored();
     if (!enabled() || queuedIds.has(event.id)) return undefined;
+    if (queue.length >= MAX_QUEUE_SIZE) {
+      const dropped = queue.shift();
+      if (dropped) queuedIds.delete(dropped.id);
+    }
     queuedIds.add(event.id);
     queue.push(event);
     if (queue.length >= batchSize) void flush();
+    else scheduleFlush();
     return event.id;
   };
   const context = () => ({
@@ -258,17 +290,32 @@ export function createTracker(options: TrackerOptions): Tracker {
     if (typeof window !== 'undefined') applyIgnoreToggle();
     discardIfIgnored();
     if (sending) return sending;
+    clearTimer();
     if (!enabled() || queue.length === 0) return false;
     const events = queue.splice(0, batchSize);
     const epoch = optOutGeneration;
     const requeue = () => {
-      if (discardIfIgnored() || epoch !== optOutGeneration) events.forEach((item) => queuedIds.delete(item.id));
-      else queue.unshift(...events);
+      consecutiveFailures += 1;
+      if (discardIfIgnored() || epoch !== optOutGeneration || consecutiveFailures > MAX_RETRIES) {
+        events.forEach((item) => queuedIds.delete(item.id));
+        if (consecutiveFailures > MAX_RETRIES) consecutiveFailures = 0;
+      } else {
+        queue.unshift(...events);
+        if (queue.length > MAX_QUEUE_SIZE) {
+          queue.splice(MAX_QUEUE_SIZE).forEach((item) => queuedIds.delete(item.id));
+        }
+        scheduleFlush(batchInterval * Math.min(8, 2 ** (consecutiveFailures - 1)));
+      }
     };
     sending = Promise.resolve(transport(endpoint, { sentAt: new Date().toISOString(), events }, () => epoch === optOutGeneration))
       .then((ok) => {
-        if (ok) events.forEach((item) => queuedIds.delete(item.id));
-        else requeue();
+        if (ok) {
+          consecutiveFailures = 0;
+          events.forEach((item) => queuedIds.delete(item.id));
+          if (queue.length > 0) scheduleFlush();
+        } else {
+          requeue();
+        }
         return ok;
       })
       .catch(() => { requeue(); return false; })
@@ -299,25 +346,34 @@ export function createTracker(options: TrackerOptions): Tracker {
     });
   }
   if (options.autoTrack !== false && typeof window !== 'undefined') {
+    let lastTrackedUrl = redactUrl(location.href);
     page();
     // Send the first pageview promptly so short visits are not lost waiting on the batch timer.
     void flush();
     const originalPush = history.pushState;
     const originalReplace = history.replaceState;
-    const trackNavigation = () => queueMicrotask(() => { applyIgnoreToggle(); page(); });
-    history.pushState = function (...args) { originalPush.apply(this, args); trackNavigation(); };
-    history.replaceState = function (...args) { originalReplace.apply(this, args); trackNavigation(); };
-    addEventListener('popstate', trackNavigation);
+    const trackNavigation = (dedupe = false) => queueMicrotask(() => {
+      applyIgnoreToggle();
+      const nextUrl = redactUrl(location.href);
+      if (dedupe && nextUrl === lastTrackedUrl) return;
+      lastTrackedUrl = nextUrl;
+      page();
+    });
+    const onPopState = () => trackNavigation(false);
+    history.pushState = function (...args) { originalPush.apply(this, args); trackNavigation(false); };
+    history.replaceState = function (...args) { originalReplace.apply(this, args); trackNavigation(true); };
+    addEventListener('popstate', onPopState);
     disposers.push(() => {
       history.pushState = originalPush;
       history.replaceState = originalReplace;
-      removeEventListener('popstate', trackNavigation);
+      removeEventListener('popstate', onPopState);
     });
 
     const onClick = (click: MouseEvent) => {
       const target = click.target instanceof Element ? click.target.closest('a[href]') as HTMLAnchorElement | null : null;
       if (!target || target.hasAttribute('data-slimlytics-ignore')) return;
-      const url = new URL(target.href, location.href);
+      let url: URL;
+      try { url = new URL(target.href, location.href); } catch { return; }
       const extension = url.pathname.split('.').pop()?.toLowerCase();
       if (extension && (options.downloadExtensions ?? DEFAULT_DOWNLOADS).includes(extension)) {
         event('download', { url: redactUrl(url.href), label: (target.textContent ?? '').trim().slice(0, 120) });
@@ -325,11 +381,10 @@ export function createTracker(options: TrackerOptions): Tracker {
         event('outbound', { url: redactUrl(url.href), label: (target.textContent ?? '').trim().slice(0, 120) });
       }
     };
-    document.addEventListener('click', onClick, true);
+    document.addEventListener('click', onClick, { capture: true, passive: true });
     disposers.push(() => document.removeEventListener('click', onClick, true));
   }
 
-  const timer = typeof window === 'undefined' ? undefined : window.setInterval(() => void flush(), options.batchInterval ?? 5_000);
   const onHidden = () => { if (document.visibilityState === 'hidden') void flush(); };
   if (typeof document !== 'undefined') {
     document.addEventListener('visibilitychange', onHidden);
@@ -341,14 +396,14 @@ export function createTracker(options: TrackerOptions): Tracker {
     event,
     consent(value) {
       allowed = value === true || value === 'granted';
-      if (!allowed) { queue.length = 0; queuedIds.clear(); }
+      if (!allowed) { queue.length = 0; queuedIds.clear(); clearTimer(); }
     },
     flush,
     destroy() {
       if (destroyed) return;
       void flush();
       destroyed = true;
-      if (timer !== undefined) clearInterval(timer);
+      clearTimer();
       disposers.splice(0).forEach((dispose) => dispose());
     }
   };

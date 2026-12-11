@@ -58,7 +58,7 @@
           </tr>
         </thead>
         <tbody>
-          {#each rows as row}
+          {#each rows as row, i (`${i}:${row.label}`)}
             {@const href = pageHref(row.label, pageOrigin) ?? (linkHosts ? referrerHref(row.label) : null)}
             <tr style={`--share:${row.value / max}`}>
               <th scope="row">
