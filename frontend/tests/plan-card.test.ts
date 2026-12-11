@@ -38,6 +38,12 @@ describe('plan card', () => {
     expect(document.body).toHaveTextContent('You’ve used 99% of today’s page views.');
   });
 
+  it('fills the meter of a zero-view plan once a page view arrives', () => {
+    const none = { ...plans[0], dailyPageViews: 0 };
+    render(PlanCard, { props: { status: status({ plan: none, plans: [none], usage: { sites: 1, pageViewsToday: 1 } }), onCheckout: vi.fn(), onPortal: vi.fn() } });
+    expect(document.body).toHaveTextContent('You’re over today’s limit');
+  });
+
   it('keeps Manage billing for a comped account that still has a Stripe customer', () => {
     render(PlanCard, { props: { status: status({ planSource: 'admin', hasBillingAccount: true }), onCheckout: vi.fn(), onPortal: vi.fn() } });
     expect(screen.getByRole('button', { name: /Manage billing/ })).toBeInTheDocument();

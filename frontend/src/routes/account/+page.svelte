@@ -39,6 +39,8 @@
   // Hosted-plan billing; stays { enabled: false } on self-hosted installs.
   let billing = $state<BillingStatus>({ enabled: false });
   let billingBusy = $state(false);
+  // Each load asks for billing again; only the newest answer is applied.
+  let billingRequest = 0;
   // Shown with the plan, where the button that failed is.
   let billingError = $state('');
 
@@ -58,8 +60,10 @@
   async function load() {
     // Billing loads on its own, so a slow or failed security request never hides Manage billing,
     // and a transient billing failure keeps the plan already shown.
+    const request = ++billingRequest;
     void api.billing().then(
       async (plan) => {
+        if (request !== billingRequest) return;
         const first = !billing.plan;
         billing = plan;
         // /account#plan scrolled before the card existed; bring it into view once it does.

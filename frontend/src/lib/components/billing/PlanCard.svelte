@@ -31,7 +31,8 @@
               (option.dailyPageViews ?? Infinity) > (plan.dailyPageViews ?? Infinity))
         )
   );
-  const ratio = (used: number, limit: number | null) => (limit ? used / limit : 0);
+  // null is unlimited; a zero allowance is full as soon as anything is used.
+  const ratio = (used: number, limit: number | null) => (limit === null ? 0 : limit === 0 ? (used > 0 ? 1 : 0) : used / limit);
   const viewsRatio = $derived(ratio(usage.pageViewsToday, plan.dailyPageViews));
   const sitesRatio = $derived(ratio(usage.sites, plan.sites));
   const fmt = (value: number) => value.toLocaleString();
