@@ -8,6 +8,7 @@
     ApiError,
     browserSession,
     type AccountSession,
+    type BillingStatus,
     type PasskeySummary,
     type PorkbunStatus,
     type User
@@ -15,6 +16,7 @@
   import { createPasskey, getPasskey, passkeyErrorMessage, passkeysSupported } from '$lib/webauthn';
   import { describeUserAgent, formatDate, formatDateTime, suggestedPasskeyName } from '$lib/account';
   import ConsoleBar from '$lib/components/account/ConsoleBar.svelte';
+  import PlanCard from '$lib/components/billing/PlanCard.svelte';
 
   const api = new ApiClient(env.PUBLIC_API_BASE_URL || '/api', fetch, false);
   api.onUnauthorized = () => {
@@ -34,6 +36,9 @@
   let porkbun = $state<PorkbunStatus | null>(null);
   let porkbunKey = $state('');
   let porkbunSecret = $state('');
+  // Hosted-plan billing; stays { enabled: false } on self-hosted installs.
+  let billing = $state<BillingStatus>({ enabled: false });
+  let billingBusy = $state(false);
 
   const mfa = $derived(account?.mfaVerified ?? false);
   // Adding a first passkey needs the password. Adding or removing one once any exist needs
@@ -51,8 +56,11 @@
   async function load() {
     try {
       [account, passkeys, sessions] = await Promise.all([api.me(), api.passkeys(), api.accountSessions()]);
-      // Optional: the page still works if this deployment has no integration key.
-      porkbun = await api.porkbunStatus().catch(() => null);
+      // Optional: the page still works without billing or the Porkbun integration key.
+      const [plan, dns] = await Promise.all([api.billing().catch(() => null), api.porkbunStatus().catch(() => null)]);
+      // A transient billing failure keeps the plan already shown.
+      if (plan) billing = plan;
+      porkbun = dns;
     } catch (reason) {
       error = reason instanceof Error ? reason.message : 'Could not load your account.';
     }
@@ -70,6 +78,24 @@
   }
   function removePorkbun() {
     void run(() => api.deletePorkbun(), 'Porkbun disconnected. Its keys were deleted.');
+  }
+
+  // Both leave the page for Stripe; busy stays set until then so the buttons cannot double-submit.
+  async function startCheckout(plan: string, interval: 'month' | 'year') {
+    await leaveForStripe(async () => (await api.billingCheckout(plan, interval)).url, 'Could not start checkout.');
+  }
+  async function openBillingPortal() {
+    await leaveForStripe(async () => (await api.billingPortal()).url, 'Could not open billing.');
+  }
+  async function leaveForStripe(url: () => Promise<string>, failure: string) {
+    billingBusy = true;
+    error = '';
+    try {
+      location.assign(await url());
+    } catch (reason) {
+      error = reason instanceof Error ? reason.message : failure;
+      billingBusy = false;
+    }
   }
 
   async function run(task: () => Promise<void>, success: string) {
@@ -122,14 +148,14 @@
     }, 'Signed out every other device.');
 </script>
 
-<svelte:head><title>Account security · Slimlytics</title></svelte:head>
+<svelte:head><title>Account · Slimlytics</title></svelte:head>
 
 <div class="console">
   <ConsoleBar current="account" isAdmin={account?.isAdmin} />
   <main id="main" class="console-main">
     <section class="console-head">
       <p class="eyebrow">Account</p>
-      <h1>Account security</h1>
+      <h1>Your account</h1>
       <p>
         {account?.email ?? 'Loading…'} · Each device stays signed in for 30 days after you last use it.
       </p>
@@ -137,6 +163,12 @@
 
     {#if error}<div class="alert" role="alert">{error}</div>{/if}
     {#if notice}<div class="console-notice" role="status">{notice}</div>{/if}
+
+    {#if billing.enabled && billing.plan}
+      <div id="plan" class="plan-slot">
+        <PlanCard status={billing} busy={billingBusy} onCheckout={startCheckout} onPortal={openBillingPortal} />
+      </div>
+    {/if}
 
     <section class="console-card" aria-labelledby="passkeys-title">
       <div class="console-card-head">
@@ -280,3 +312,10 @@
     </section>
   </main>
 </div>
+
+<style>
+  /* The console grid spaces its cards; the card's own dashboard margin would double that. */
+  .plan-slot :global(.plan-card) {
+    margin-bottom: 0;
+  }
+</style>

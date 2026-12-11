@@ -371,6 +371,51 @@ async fn auth_site_goal_and_collection_flow() {
         .all(|point| point["visitors"].is_null()));
     assert!(hourly.iter().all(|point| point["previousVisitors"] == 0));
 
+    // The all-sites cards get the same hour-by-hour line for a single day, without the
+    // comparison day's hours; longer ranges keep their daily trend only.
+    let summary = |range: String| {
+        let router = router.clone();
+        let token = token.clone();
+        async move {
+            let response = router
+                .oneshot(json_request(
+                    "GET",
+                    &format!("/api/sites/summary?{range}"),
+                    Some(&token),
+                    json!({}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_json(response.into_body()).await;
+            body.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["siteId"] == site_id)
+                .cloned()
+                .unwrap()
+        }
+    };
+    let today_summary = summary(format!("from={today}&to={today}")).await;
+    let summary_hours = today_summary["hourly"].as_array().unwrap();
+    assert_eq!(summary_hours.len(), 24);
+    assert!(summary_hours[hour]["visitors"].as_i64().unwrap() >= 1);
+    assert!(summary_hours[..hour]
+        .iter()
+        .all(|point| point["visitors"].is_i64() && point["pageViews"].is_i64()));
+    assert!(summary_hours[hour + 1..]
+        .iter()
+        .all(|point| point["visitors"].is_null() && point["pageViews"].is_null()));
+    assert!(summary_hours
+        .iter()
+        .enumerate()
+        .all(|(index, point)| point["hour"] == index as i64
+            && point.get("previousVisitors").is_none()));
+    let week_start = today - chrono::Days::new(6);
+    let week_summary = summary(format!("from={week_start}&to={today}")).await;
+    assert!(week_summary.get("hourly").is_none());
+    assert_eq!(week_summary["trend"].as_array().unwrap().len(), 7);
+
     for path in [
         format!("/api/sites/{site_id}/overview?from={today}&to={today}&compare=week"),
         format!("/api/sites/summary?from={today}&to={today}&compare=week"),
@@ -922,6 +967,38 @@ async fn site_summaries_match_each_sites_overview() {
         [site_ids[0].to_string(), site_ids[1].to_string(), santiago]
     );
     assert_eq!(summaries[2]["trend"].as_array().unwrap().len(), 28);
+
+    // A single day's cards carry the overview's hours (without the comparison day), in each
+    // site's own zone: Santiago's spring-forward day has 23 of them.
+    let hours = |points: &Value| -> Vec<Value> {
+        points
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| json!([point["hour"], point["visitors"], point["pageViews"]]))
+            .collect()
+    };
+    for day in [to.to_string(), "2026-09-06".into()] {
+        let single = format!("from={day}&to={day}");
+        let summaries = get(format!("/api/sites/summary?{single}")).await;
+        for summary in summaries.as_array().unwrap() {
+            let id = summary["siteId"].as_str().unwrap();
+            let overview = get(format!("/api/sites/{id}/overview?{single}")).await;
+            assert_eq!(
+                hours(&summary["hourly"]),
+                hours(&overview["hourly"]),
+                "{id} {day}"
+            );
+        }
+        if day == "2026-09-06" {
+            assert_eq!(summaries[2]["hourly"].as_array().unwrap().len(), 23);
+        } else {
+            let busy = hours(&summaries[0]["hourly"]);
+            let counted: i64 = busy.iter().filter_map(|hour| hour[2].as_i64()).sum();
+            assert_eq!(counted, summaries[0]["trend"][0]["pageViews"]);
+            assert!(counted > 0);
+        }
+    }
     let reversed = router
         .clone()
         .oneshot(json_request(

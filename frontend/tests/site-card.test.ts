@@ -37,4 +37,29 @@ describe('site card', () => {
     expect(document.body).not.toHaveTextContent('No visits');
     expect(screen.getByRole('link')).toHaveAttribute('aria-busy', 'true');
   });
+
+  it('draws a single day hour by hour, stopping at the current hour', () => {
+    const hourly = Array.from({ length: 24 }, (_, hour) =>
+      hour < 12 ? { hour, visitors: hour === 9 ? 6 : 1, pageViews: 2 } : { hour, visitors: null, pageViews: null }
+    );
+    const overview = { ...zeroTraffic, visitors: 17, pageViews: 24, trend: [{ date: '2026-09-30', visitors: 17, pageViews: 24 }], hourly };
+    render(SiteCard, { site: { ...site, overview }, range: { period: 'today', compare: 'previous' } });
+    const chart = screen.getByRole('img');
+    expect(chart.getAttribute('aria-label')).toMatch(/^Shop: 17 visitors today, peaking at 6 at 9\sAM$/);
+    // Twelve of 24 hours have happened, so the line ends at 11 AM: 11/23 of the width.
+    const line = chart.querySelector('path.line')!.getAttribute('d')!;
+    const lastX = Number(line.trim().split(/[ ,]/).at(-2));
+    expect(lastX).toBeCloseTo((11 / 23) * 300, 1);
+    // The daily trend's single point would have been a flat line across the whole card.
+    expect(line).toContain('C');
+  });
+
+  it('keeps the daily line for longer ranges', () => {
+    const trend = [
+      { date: '2026-09-29', visitors: 3, pageViews: 4 },
+      { date: '2026-09-30', visitors: 5, pageViews: 6 }
+    ];
+    render(SiteCard, { site: { ...site, overview: { ...zeroTraffic, visitors: 8, trend } }, range: { period: 7, compare: 'previous' } });
+    expect(screen.getByRole('img').getAttribute('aria-label')).toMatch(/peaking at 5 on Sep 30$/);
+  });
 });

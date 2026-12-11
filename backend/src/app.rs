@@ -33,7 +33,9 @@ use crate::{
     models::*,
     porkbun::{is_dns_label, key_hint, relative_name, zone_candidates, PorkbunConfig},
     privacy::sanitize_url,
-    reporting::{compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, TrafficView},
+    reporting::{
+        compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, HourSlot, TrafficView,
+    },
     search_console::{
         authorization_url, decrypt_token, domain_property, encrypt_token, forbidden_message,
         missing_scopes, oauth_state, preferred_property, site_resource_url, state_hash,
@@ -2247,6 +2249,10 @@ async fn site_summaries(
     // Each site's comparison window: where its scan starts, where it ends, and the cache key.
     let (mut prior_starts, mut prior_ends, mut prior_keys) = (vec![], vec![], vec![]);
     let mut cached = std::collections::HashMap::new();
+    // A single day is also drawn hour by hour, in each site's own zone (as the overview does).
+    let single_day = q.from == q.to;
+    let shift = compare_shift(q.from, q.to, q.compare);
+    let mut day_hours: Vec<Vec<HourSlot>> = vec![];
     for (id, timezone) in sites {
         // Each site's range is its own local calendar days. A site whose timezone cannot place
         // them (an unknown timezone) is left out, so its card alone shows unavailable.
@@ -2255,6 +2261,14 @@ async fn site_summaries(
         };
         let Ok((pa, pb, _)) = compare_bounds(q.from, q.to, &timezone, q.compare, wall_now) else {
             continue;
+        };
+        let hours = if single_day {
+            let Ok(hours) = hour_slots(&timezone, a, b, shift) else {
+                continue;
+            };
+            hours
+        } else {
+            vec![]
         };
         // Only a period that has fully ended is cached; a future range's "previous" can be live.
         let cacheable = pb <= wall_now;
@@ -2277,6 +2291,7 @@ async fn site_summaries(
         prior_ends.push(pb);
         prior_keys.push((pa, pb));
         zones.push(timezone);
+        day_hours.push(hours);
     }
     if ids.is_empty() {
         return Ok(Json(vec![]));
@@ -2376,7 +2391,42 @@ async fn site_summaries(
     let online = sqlx::query_as::<_, (Uuid, i64)>(&online_sql)
         .bind(&ids)
         .fetch_all(&s.pool);
-    let (visitors, sessions, trend, online) = tokio::try_join!(visitors, sessions, trend, online)?;
+    // Every site's hours that have started, in one query; later hours stay null.
+    let (mut hour_ids, mut hour_starts, mut hour_ends, mut hour_refs) =
+        (vec![], vec![], vec![], vec![]);
+    for (site_index, (&id, slots)) in ids.iter().zip(&day_hours).enumerate() {
+        for (slot_index, slot) in slots.iter().enumerate() {
+            if slot.start <= wall_now {
+                hour_ids.push(id);
+                hour_starts.push(slot.start);
+                hour_ends.push(slot.end);
+                hour_refs.push((site_index, slot_index));
+            }
+        }
+    }
+    let hourly_sql = view.apply(
+        "SELECT s.n, \
+           (SELECT count(*) FROM (SELECT DISTINCT visitor_id FROM events \
+             WHERE site_id=s.site_id AND traffic_class='human' \
+             AND occurred_at >= s.a AND occurred_at < s.b) v), \
+           (SELECT count(*) FROM events WHERE site_id=s.site_id AND traffic_class='human' \
+             AND event_name='pageview' AND occurred_at >= s.a AND occurred_at < s.b) \
+         FROM unnest($1::uuid[],$2::timestamptz[],$3::timestamptz[]) \
+           WITH ORDINALITY s(site_id,a,b,n)",
+    );
+    let hourly = async {
+        if hour_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        sqlx::query_as::<_, (i64, i64, i64)>(&hourly_sql)
+            .bind(&hour_ids)
+            .bind(&hour_starts)
+            .bind(&hour_ends)
+            .fetch_all(&s.pool)
+            .await
+    };
+    let (visitors, sessions, trend, online, hourly) =
+        tokio::try_join!(visitors, sessions, trend, online, hourly)?;
 
     let mut visitors: std::collections::HashMap<_, _> = visitors
         .into_iter()
@@ -2387,6 +2437,36 @@ async fn site_summaries(
         .map(|(id, bounce, duration)| (id, (bounce, duration)))
         .collect();
     let online: std::collections::HashMap<_, _> = online.into_iter().collect();
+    let mut hours: Vec<Option<Vec<HourTotal>>> = day_hours
+        .iter()
+        .map(|slots| {
+            single_day.then(|| {
+                slots
+                    .iter()
+                    .map(|slot| HourTotal {
+                        hour: slot.hour,
+                        visitors: None,
+                        page_views: None,
+                    })
+                    .collect()
+            })
+        })
+        .collect();
+    for (ordinal, visitors, page_views) in hourly {
+        let Some(&(site_index, slot_index)) = usize::try_from(ordinal - 1)
+            .ok()
+            .and_then(|index| hour_refs.get(index))
+        else {
+            continue;
+        };
+        if let Some(point) = hours[site_index]
+            .as_mut()
+            .and_then(|points| points.get_mut(slot_index))
+        {
+            point.visitors = Some(visitors);
+            point.page_views = Some(page_views);
+        }
+    }
     let mut trends: std::collections::HashMap<Uuid, Vec<TrendPoint>> =
         std::collections::HashMap::new();
     for (id, date, visitors, page_views) in trend {
@@ -2403,7 +2483,8 @@ async fn site_summaries(
     let summaries = ids
         .iter()
         .zip(&prior_keys)
-        .map(|(&id, &(pa, pb))| {
+        .zip(hours)
+        .map(|((&id, &(pa, pb)), hourly)| {
             // Raw counts, like the single-site overview, so late events show up immediately.
             let (current, scanned_previous, views) = visitors.remove(&id).unwrap_or_default();
             let previous = match cached.get(&id) {
@@ -2425,6 +2506,7 @@ async fn site_summaries(
                 bounce_rate,
                 avg_duration_seconds,
                 trend,
+                hourly,
             }
         })
         .collect();
