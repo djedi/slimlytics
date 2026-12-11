@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { goto } from '$app/navigation';
   import { env } from '$env/dynamic/public';
   import { Globe, KeyRound, Laptop, ShieldCheck, Trash2 } from '@lucide/svelte';
@@ -56,7 +56,18 @@
   async function load() {
     // Billing loads on its own, so a slow or failed security request never hides Manage billing,
     // and a transient billing failure keeps the plan already shown.
-    void api.billing().then((plan) => (billing = plan), () => {});
+    void api.billing().then(
+      async (plan) => {
+        const first = !billing.plan;
+        billing = plan;
+        // /account#plan scrolled before the card existed; bring it into view once it does.
+        if (first && plan.plan && location.hash === '#plan') {
+          await tick();
+          document.getElementById('plan')?.scrollIntoView();
+        }
+      },
+      () => {}
+    );
     try {
       [account, passkeys, sessions] = await Promise.all([api.me(), api.passkeys(), api.accountSessions()]);
       // Optional: the page still works if this deployment has no integration key.

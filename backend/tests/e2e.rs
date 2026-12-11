@@ -396,14 +396,20 @@ async fn auth_site_goal_and_collection_flow() {
                 .unwrap()
         }
     };
+    // Hours sampled on both sides of the request, so a new hour starting mid-test is allowed.
+    let utc_hour = || chrono::Timelike::hour(&chrono::Utc::now()) as usize;
+    let started_before = utc_hour();
     let today_summary = summary(format!("from={today}&to={today}")).await;
+    let started_after = utc_hour();
     let summary_hours = today_summary["hourly"].as_array().unwrap();
     assert_eq!(summary_hours.len(), 24);
-    assert!(summary_hours[hour]["visitors"].as_i64().unwrap() >= 1);
-    assert!(summary_hours[..hour]
+    assert!(summary_hours[..=started_after]
+        .iter()
+        .any(|point| point["visitors"].as_i64().unwrap_or(0) >= 1));
+    assert!(summary_hours[..=started_before]
         .iter()
         .all(|point| point["visitors"].is_i64() && point["pageViews"].is_i64()));
-    assert!(summary_hours[hour + 1..]
+    assert!(summary_hours[started_after + 1..]
         .iter()
         .all(|point| point["visitors"].is_null() && point["pageViews"].is_null()));
     assert!(summary_hours
@@ -989,10 +995,15 @@ async fn site_summaries_match_each_sites_overview() {
     };
     for day in [to.to_string(), "2026-09-06".into()] {
         let single = format!("from={day}&to={day}");
+        let started = chrono::Timelike::hour(&chrono::Utc::now());
         let summaries = get(format!("/api/sites/summary?{single}")).await;
         for summary in summaries.as_array().unwrap() {
             let id = summary["siteId"].as_str().unwrap();
             let overview = get(format!("/api/sites/{id}/overview?{single}")).await;
+            // Today's later hours are null only until they start: skip a sample that crossed one.
+            if chrono::Timelike::hour(&chrono::Utc::now()) != started {
+                continue;
+            }
             assert_eq!(
                 hours(&summary["hourly"]),
                 hours(&overview["hourly"]),

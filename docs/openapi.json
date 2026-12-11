@@ -7715,7 +7715,7 @@
           },
           "hourly": {
             "type": "array",
-            "description": "Present only for single-day ranges: consecutive hour-long slots through the local day in the site's timezone (fewer or more than 24 on daylight saving days, and the last may be shorter than an hour), without the comparison day",
+            "description": "Present only for single-day ranges: consecutive hour-long slots through the local day in the site's timezone (the count can differ from 24 on daylight saving days, and the last slot can be shorter than an hour), without the comparison day",
             "items": {
               "$ref": "#/components/schemas/HourTotal"
             }
