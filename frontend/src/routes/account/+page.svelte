@@ -55,6 +55,14 @@
     supported = passkeysSupported();
     passkeyName = suggestedPasskeyName(navigator.userAgent);
     void load();
+    // Back from Stripe, the browser may restore this page as it was left: buttons still busy.
+    const restored = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      billingBusy = false;
+      void load();
+    };
+    window.addEventListener('pageshow', restored);
+    return () => window.removeEventListener('pageshow', restored);
   });
 
   async function load() {

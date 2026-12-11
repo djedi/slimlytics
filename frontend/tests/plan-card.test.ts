@@ -42,6 +42,7 @@ describe('plan card', () => {
     const none = { ...plans[0], dailyPageViews: 0 };
     render(PlanCard, { props: { status: status({ plan: none, plans: [none], usage: { sites: 1, pageViewsToday: 1 } }), onCheckout: vi.fn(), onPortal: vi.fn() } });
     expect(document.body).toHaveTextContent('You’re over today’s limit');
+    expect(document.querySelector('.meter.full i')).toHaveStyle('width: 100%');
   });
 
   it('keeps Manage billing for a comped account that still has a Stripe customer', () => {
