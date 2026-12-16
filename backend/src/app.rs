@@ -38,8 +38,8 @@ use crate::{
     },
     search_console::{
         authorization_url, decrypt_token, domain_property, encrypt_token, forbidden_message,
-        missing_scopes, oauth_state, preferred_property, site_resource_url, state_hash,
-        verification_request, verified_property_urls, SearchConsoleConfig,
+        missing_scopes, oauth_state, preferred_property, refresh_date_range, site_resource_url,
+        state_hash, verification_request, verified_property_urls, SearchConsoleConfig,
     },
     server_ingest::{
         server_event_classification, valid_server_event_name, validate_server_event,
@@ -3663,6 +3663,95 @@ async fn search_console_callback(
         )
         .append_pair("site", &site.to_string());
     Ok(Redirect::to(return_url.as_str()))
+}
+
+pub async fn refresh_connected_search_console(state: &AppState) -> (usize, usize) {
+    if state.search_console.is_none() {
+        return (0, 0);
+    }
+    let (from, to) = refresh_date_range(Utc::now());
+    let integrations: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT site_id,connected_by FROM search_console_integrations WHERE property_url IS NOT NULL",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, "could not list connected Search Console integrations");
+        Vec::new()
+    });
+    let mut succeeded = 0;
+    let mut failed = 0;
+    for (site, user) in integrations {
+        match sync_search_console(
+            State(state.clone()),
+            CurrentUser(user),
+            Path(site),
+            Query(RangeQuery {
+                from,
+                to,
+                compare: Default::default(),
+                traffic: Default::default(),
+            }),
+        )
+        .await
+        {
+            Ok(_) => succeeded += 1,
+            Err(error) => {
+                failed += 1;
+                tracing::warn!(%site, %error, "scheduled Search Console refresh failed");
+                if let Err(update_error) = sqlx::query(
+                    "UPDATE search_console_integrations
+                     SET last_error=$2,updated_at=now() WHERE site_id=$1",
+                )
+                .bind(site)
+                .bind("Scheduled refresh failed; reconnect the integration if this persists")
+                .execute(&state.pool)
+                .await
+                {
+                    tracing::error!(%site, %update_error, "could not persist Search Console refresh failure");
+                }
+            }
+        }
+    }
+    (succeeded, failed)
+}
+
+pub async fn refresh_connected_bing(state: &AppState) -> (usize, usize) {
+    if state.bing.is_none() {
+        return (0, 0);
+    }
+    let integrations: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT site_id,connected_by FROM bing_webmaster_integrations WHERE site_url IS NOT NULL",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, "could not list connected Bing Webmaster integrations");
+        Vec::new()
+    });
+    let mut succeeded = 0;
+    let mut failed = 0;
+    for (site, user) in integrations {
+        match sync_bing(State(state.clone()), CurrentUser(user), Path(site)).await {
+            Ok(_) => succeeded += 1,
+            Err(error) => {
+                failed += 1;
+                tracing::warn!(%site, %error, "scheduled Bing Webmaster refresh failed");
+                if let Err(update_error) = sqlx::query(
+                    "UPDATE bing_webmaster_integrations
+                     SET last_error=$2,updated_at=now() WHERE site_id=$1",
+                )
+                .bind(site)
+                .bind("Scheduled refresh failed; reconnect the integration if this persists")
+                .execute(&state.pool)
+                .await
+                {
+                    tracing::error!(%site, %update_error, "could not persist Bing refresh failure");
+                }
+            }
+        }
+    }
+    (succeeded, failed)
 }
 
 async fn search_console_status(

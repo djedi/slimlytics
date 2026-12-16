@@ -6,14 +6,13 @@ use slimlytics_backend::bing_webmaster::{
 use slimlytics_backend::porkbun::{PorkbunConfig, PORKBUN_API_BASE};
 use slimlytics_backend::search_console::SearchConsoleConfig;
 use slimlytics_backend::{
-    app,
+    app::{app, refresh_connected_bing, refresh_connected_search_console, AppState},
     briefs::process_due_reports,
     enrichment::GeoIp,
     maintenance::{
         classify_rapid_visitors, prune_auth_state, prune_expired_events, prune_oauth_state,
         prune_stream_events, refresh_daily_rollups,
     },
-    AppState,
 };
 use sqlx::postgres::PgPoolOptions;
 use std::{env, net::SocketAddr};
@@ -275,6 +274,38 @@ async fn main() -> Result<()> {
              configured together, along with INTEGRATION_ENCRYPTION_KEY"
         ),
     }
+    let search_console_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(21_600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let (succeeded, failed) = refresh_connected_search_console(&search_console_state).await;
+            if succeeded > 0 || failed > 0 {
+                tracing::info!(
+                    succeeded,
+                    failed,
+                    "scheduled Search Console refresh completed"
+                );
+            }
+        }
+    });
+    let bing_state = state.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(21_600));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            let (succeeded, failed) = refresh_connected_bing(&bing_state).await;
+            if succeeded > 0 || failed > 0 {
+                tracing::info!(
+                    succeeded,
+                    failed,
+                    "scheduled Bing Webmaster refresh completed"
+                );
+            }
+        }
+    });
     let report_pool = pool;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
