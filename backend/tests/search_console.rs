@@ -1,7 +1,8 @@
+use chrono::{NaiveDate, TimeZone, Utc};
 use slimlytics_backend::search_console::{
     authorization_url, decrypt_token, domain_property, encrypt_token, forbidden_message,
-    missing_scopes, preferred_property, site_resource_url, verification_request,
-    verified_property_urls, SearchConsoleConfig, GOOGLE_SCOPES,
+    missing_scopes, preferred_property, refresh_date_range, site_resource_url,
+    verification_request, verified_property_urls, SearchConsoleConfig, GOOGLE_SCOPES,
 };
 
 #[test]
@@ -120,4 +121,14 @@ fn explains_why_google_denied_permission() {
         "Google denied permission: User does not have sufficient permission for site"
     );
     assert!(!forbidden_message("not json").is_empty());
+}
+
+#[test]
+fn recurring_refresh_reloads_a_safe_overlapping_window() {
+    let now = Utc.with_ymd_and_hms(2026, 12, 15, 18, 0, 0).unwrap();
+
+    let (from, to) = refresh_date_range(now);
+
+    assert_eq!(from, NaiveDate::from_ymd_opt(2026, 11, 15).unwrap());
+    assert_eq!(to, NaiveDate::from_ymd_opt(2026, 12, 12).unwrap());
 }

@@ -3,6 +3,7 @@ use aes_gcm::{
     Aes256Gcm, Nonce,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use chrono::{DateTime, Duration, NaiveDate, Utc};
 use rand::{rngs::OsRng, RngCore};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -75,6 +76,11 @@ pub fn decrypt_token(key: &[u8; 32], encrypted: &str) -> Result<String, &'static
         .decrypt(Nonce::from_slice(&payload[..12]), &payload[12..])
         .map_err(|_| "token decryption failed")?;
     String::from_utf8(plaintext).map_err(|_| "invalid token encoding")
+}
+
+pub fn refresh_date_range(now: DateTime<Utc>) -> (NaiveDate, NaiveDate) {
+    let to = (now - Duration::days(3)).date_naive();
+    (to - Duration::days(27), to)
 }
 
 pub fn preferred_property(domain: &str, properties: &[String]) -> Option<String> {
