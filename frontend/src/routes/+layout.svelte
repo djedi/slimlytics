@@ -2,8 +2,11 @@
   import '../app.css';
   import { onMount } from 'svelte';
   import { page } from '$app/state';
+  import { canonicalUrl } from '$lib/canonical';
   import { applyTheme, type Theme } from '$lib/ui';
+
   let { children } = $props();
+  const canonical = $derived(canonicalUrl(page.url.origin, page.url.pathname));
   onMount(() => {
     const theme = (localStorage.getItem('slimlytics_theme') ?? 'system') as Theme;
     applyTheme(theme);
@@ -11,6 +14,9 @@
 </script>
 <svelte:head>
   <title>Slimlytics · Private web analytics</title>
+  {#if canonical}
+    <link rel="canonical" href={canonical} />
+  {/if}
   <!-- Social previews need absolute URLs; the origin comes from ORIGIN when server-rendered. -->
   <meta property="og:site_name" content="Slimlytics" />
   <meta property="og:type" content="website" />
