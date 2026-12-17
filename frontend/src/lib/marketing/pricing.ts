@@ -25,7 +25,7 @@ export const pricingPlans: PricingPlan[] = [
     price: '$0',
     priceNote: 'free forever',
     ctaLabel: 'Read the setup guide',
-    ctaHref: '/docs',
+    ctaHref: '/docs#self-hosting',
     features: [
       'Unlimited sites and page views',
       'Every feature included',
@@ -40,7 +40,7 @@ export const pricingPlans: PricingPlan[] = [
     tagline: 'Hosted analytics for a personal site.',
     price: '$0',
     priceNote: 'per month',
-    ctaLabel: 'Get started free',
+    ctaLabel: 'Start free in the cloud',
     ctaHref: '/register?plan=free',
     features: [
       '1 website',

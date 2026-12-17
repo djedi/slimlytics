@@ -101,7 +101,9 @@ For a predictable workflow, add this instruction to the website's `AGENTS.md`:
 When asked to add analytics, use the Slimlytics MCP server. Call setup_site
 with the production domain, site name, timezone, and available proxy serverType.
 Install the returned same-origin script and exact proxy routes. Preserve consent,
-DNT, and GPC. Check both verification URLs and confirm a page view in analytics.
+DNT, and GPC. Check both verification URLs and confirm a page view arrived
+(dataThrough advances). Visits from automated browsers are recorded as bots and
+left out of visitor counts, so confirm counts from a normal browser.
 Reuse the existing site on retries. Keep account tokens and server ingestion keys
 out of browser code. Report any deployment step that still needs operator access.
 ```
@@ -113,11 +115,13 @@ More example prompts (any client):
 - "Add Slimlytics to this SvelteKit app on Vercel. Call setup_site for https://blog.example.com, implement the two returned proxy paths as server routes, add the script to the root layout, and verify both test URLs on a preview deploy."
 - "Summarize traffic for shop.example.com from last Monday through Sunday, compare with the previous week, and call out the biggest page and referrer changes."
 - "Pull the campaigns report for the last 14 days. Which utm_campaign values reached the signup goal?"
+- "Track signups for app.example.com in Slimlytics: create a Signup goal with create_goal, send the signup event where an account is created in this repository as the returned instrumentation shows, then confirm it in conversions_report."
+- "Who signed up yesterday? Use conversions_report and list each signup's time, source, and campaign."
 - "Get yesterday's marketing_brief for shop.example.com and turn it into three actions with supporting numbers."
 - "Compare search_console_report queries with the pages report for 28 days and flag high-impression, low-CTR queries."
 - "List every site I can access, fetch tracking_setup for each, and check scriptTestUrl and beaconTestUrl."
 
-`setup_site` returns whether the site was created and a `setup` object containing `siteId`, `serverType`, `serverConfig`, `snippet`, the JavaScript and beacon paths, and verification URLs. Repeating it for the same domain reuses the site. Existing timezone, retention, and origin settings are preserved; an explicit `serverType` changes only the proxy type, retaining its paths. Existing sites require administrator or owner access for setup.
+`setup_site` returns whether the site was created and a `setup` object containing `siteId`, `serverType`, `serverConfig`, `snippet`, the JavaScript and beacon paths, verification URLs, and the proxy key fields described under [Proxy key](#proxy-key). Repeating it for the same domain reuses the site. Existing timezone, retention, and origin settings are preserved; an explicit `serverType` changes only the proxy type, retaining its paths. Existing sites require administrator or owner access for setup.
 
 The default proxy type is Caddy. Choose `serverType: "nginx"` or `"apache"` when applicable. `tracking_setup` retrieves the current installation for a known `siteId`; `list_sites` finds accessible sites. Reporting tools remain available after installation.
 
@@ -127,7 +131,18 @@ The MCP server configures Slimlytics and returns installation artifacts. Your co
 
 Install **both** routes in `serverConfig` on the measured website before adding `snippet`. One serves the initialized tracker from `/p/{writeKey}/{beacon}`; the other forwards collection to `/api/collect/{writeKey}`. Both browser requests stay on the measured website's origin. Caddy routes must precede a broad application fallback; Nginx exact locations belong inside the website's server block; Apache needs the listed modules. Validate the configuration before reloading.
 
-For framework or edge hosting without these proxies, implement equivalent exact server routes for the returned paths. Forward to the fixed Slimlytics origin and the specified bootstrap/collection paths, preserve method/body/content type/Origin/Referer/User-Agent, strip Cookie and Authorization, and remove upstream Set-Cookie. On the collection route, send the visitor IP as `X-Slimlytics-Client-IP` and the setup's `proxyKey` as `X-Slimlytics-Proxy-Key`, or locations and visitor counts will reflect the website's server. `proxyKey` is a server-side secret: load it from private deployment config rather than committing it to a public repository, and rotate it with `POST /api/sites/{siteId}/rotate-proxy-key` if it is exposed. Do not expose an arbitrary upstream URL or forward a browser-supplied X-Forwarded-For. Avoid caching collection responses. See [FIRST_PARTY_PROXY.md](FIRST_PARTY_PROXY.md) for routing and verification details.
+For framework or edge hosting without these proxies, implement equivalent exact server routes for the returned paths. Forward to the fixed Slimlytics origin and the specified bootstrap/collection paths, preserve method/body/content type/Origin/Referer/User-Agent, strip Cookie and Authorization, and remove upstream Set-Cookie. On the collection route, send the visitor IP as `X-Slimlytics-Client-IP` and the site's proxy key (from the `SLIMLYTICS_PROXY_KEY` environment variable) as `X-Slimlytics-Proxy-Key`, or locations and visitor counts will reflect the website's server. Do not expose an arbitrary upstream URL or forward a browser-supplied X-Forwarded-For. Avoid caching collection responses. See [FIRST_PARTY_PROXY.md](FIRST_PARTY_PROXY.md) for routing and verification details.
+
+### Proxy key
+
+The collection route vouches for the forwarded visitor IP with the site's proxy key, a server-side secret. MCP output keeps it out of the generated configuration and out of agent transcripts:
+
+- `serverConfig` reads the key from the `SLIMLYTICS_PROXY_KEY` environment variable, in the server's own syntax (`proxyKeyPlaceholder`): Caddy `{$SLIMLYTICS_PROXY_KEY}`, Apache `${SLIMLYTICS_PROXY_KEY}`, and Nginx `${SLIMLYTICS_PROXY_KEY}`. Nginx does not read environment variables itself, so render its config with `envsubst '${SLIMLYTICS_PROXY_KEY}'` (or the official image's `/etc/nginx/templates`) so that Nginx variables such as `$remote_addr` are left alone.
+- `proxyKeyEnv` names the variable and `proxyKeyHint` shows the key's last four characters, so the operator can confirm which key is installed.
+- `tracking_setup` never returns the key itself. Copy it from the site's **Anti-adblock tracking** settings in the dashboard and set it in the web server's private environment or secrets store.
+- `setup_site` returns the full key as `proxyKey` only when it has just created the site (this requires the `sites:write` scope). Reusing an existing site returns only the hint.
+
+Never commit the key to a repository. If it is exposed, rotate it from the dashboard or with `POST /api/sites/{siteId}/rotate-proxy-key` and update the environment variable.
 
 Anti-adblock here means reliable first-party delivery. It remains cookieless and preserves the tracker's consent, DNT, and GPC behavior. It cannot guarantee that every blocker permits tracking. A consent-controlled website should insert the script only after consent, following its existing consent mechanism.
 
@@ -153,7 +168,7 @@ Discovery:
 - `GET|POST /api/oauth/authorize`
 - `POST /api/oauth/token` (form-encoded)
 
-Authorization requests must include `resource` equal to the configured MCP URL; token requests may include it and are rejected with `invalid_target` if it differs. The default scopes are `sites:read sites:write analytics:read`. Optional `integrations:read` enables Search Console reports. Scope checks and site membership checks apply independently. Read-only clients should request `sites:read analytics:read`; they cannot set up sites.
+Authorization requests must include `resource` equal to the configured MCP URL; token requests may include it and are rejected with `invalid_target` if it differs. The default scopes are `sites:read sites:write analytics:read analytics:write`; `analytics:write` lets the agent create and delete goals. Connections authorized before goals were available keep their original scopes, so reconnect to grant it. Optional `integrations:read` enables Search Console and Bing Webmaster Tools reports. Scope checks and site membership checks apply independently. Read-only clients should request `sites:read analytics:read`; they cannot set up sites.
 
 Access tokens are stored only as hashes, restricted to `/api/mcp`, and expire after one hour. Each token response also carries a refresh token. Refresh tokens rotate on every use (`grant_type=refresh_token`), are bound to the client that received them, and may narrow but never widen scopes. Presenting a refresh token that was already used revokes the whole connection, because it means another party holds a copy. A connection stays active until it is revoked or goes 90 days without a refresh; after that, reconnect using browser login (`/mcp` in Claude Code, `codex mcp login slimlytics`, or `hermes mcp login slimlytics`). Revoke a connection immediately from the account's API token settings, which also ends its refresh token; OAuth connections appear as **MCP OAuth agent**. Expired codes, ended connections' refresh tokens, and registrations that never completed a login are pruned hourly. Agent calls use the existing audit log. Never put bearer tokens, passwords, or server ingestion keys in website code or committed MCP configuration. Collection keys in generated proxy configuration are public ingestion credentials, not account credentials.
 

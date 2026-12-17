@@ -31,13 +31,18 @@ Migrations are append-only after release. Use explicit indexes and constraints, 
 
 Use conventional prefixes such as `feat:`, `fix:`, `test:`, `docs:`, `refactor:`, and `chore:`.
 
-## Pull request checks
+## Merging and CI
 
-CI selects checks from the full PR diff. Backend or migration changes run Rust and database tests; frontend or tracker changes run web checks; CLI changes run CLI checks. Changes to `docs/openapi.json` run both backend and web checks because both compile it. Application and container changes also build and smoke-test the Compose stack. Prose-only documentation skips application builds. Unknown files, shared tooling, and CI changes select all gates; pushes to `main` always run the full suite.
+PRs have no required status checks: review and merge. The **Build and deploy** workflow does two things:
 
-The change selection rules are in `scripts/ci-changes.mjs`, with coverage run by `node --test scripts/ci-changes.test.mjs`. The job names remain `backend`, `web`, `cli`, and `container`; unaffected jobs appear as skipped. The existing restriction that fork PR code cannot execute on the persistent self-hosted runner remains in place.
+- **On a PR**, in the background: every test gate (`backend`, `web`, `cli`) plus an `artifacts` job that builds the production release with `scripts/build-prebuilt.sh`. That release is the x86-64 Linux backend binary, cross-compiled in Docker on the ARM Mac mini by `docker/backend-cross.Dockerfile`, plus the SvelteKit build. The release is stored on the runner host at `~/.local/share/slimlytics-ci/releases/<git tree hash>`. A `smoke` job runs those exact amd64 images as a composed stack under emulation. When every gate and the smoke test pass, `mark-tested` marks the release deployable. Releases are immutable and reused per tree.
+- **On merge to `main`**: if `main`'s tree matches a tested PR release, which is normal when the PR was up to date, `deploy` ships that release right away with no tests or builds. Otherwise the run tests, builds, and deploys. A failing gate stops the run before `deploy`, so production stays on the last good commit. To redeploy without a new merge, start **Build and deploy** manually from `main` (Actions → Run workflow).
 
-Container checks use `compose.ci.yaml` to poll health every second instead of waiting for production polling intervals. The frontend Docker build skips duplicate checks only when the web job passed for the same revision; ordinary Docker builds still run their checks. Rust build dependencies and targets are cached in BuildKit mounts, with the executable copied into the image outside the cache. The first build fills the cache; later source changes reuse dependency compilation.
+Deploys pass `--prebuilt` to `scripts/deploy-production.sh`. The server only packages the artifacts into images (`compose.prebuilt.yaml`, `docker/prebuilt/`) and does not compile anything. Caddy is recreated only when `docker/Caddyfile` changed. Health checks poll every second while containers start. Rollback still rebuilds the previous source snapshot on the server.
+
+Three runners on the Mac mini carry the `slimlytics` label (`slimlytics-mini`, `-2`, `-3` in `~/.local/share/github-runners/slimlytics*`), so jobs run in parallel. Each runner keeps its own Cargo target directory, so its first Rust build is cold; the cross-compile cache lives in Docker BuildKit and is shared.
+
+The runners are launchd services, and macOS denies those access to external volumes. Everything a job touches must be on the internal disk: the release store above, and the pinned Rust toolchain in `~/.local/share/slimlytics-ci/rustup`, which each runner's `.env` selects with `RUSTUP_HOME`. After changing `rust-toolchain.toml`, install the new toolchain there (`RUSTUP_HOME=~/.local/share/slimlytics-ci/rustup rustup toolchain install`, run from the repository).
 
 ## Local AI review
 

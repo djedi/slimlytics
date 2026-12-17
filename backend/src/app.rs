@@ -10,40 +10,58 @@ mod mcp_oauth;
 mod tracking_setup;
 use crate::{
     agent::{
-        required_scope, validate_idempotency_key, validate_scopes, ANALYTICS_READ, SITES_READ,
+        required_scope, validate_idempotency_key, validate_scopes, ANALYTICS_READ, ANALYTICS_WRITE,
+        SITES_READ,
     },
     auth::{
-        generate_api_token, generate_refresh_token, hash_api_token, hash_password,
-        issue_session_token, verify_password, verify_token,
+        generate_api_token, generate_refresh_token, hash_api_token, hash_password_async,
+        issue_session_token, verify_password_async, verify_token,
+    },
+    bing_webmaster::{
+        api_url, authorization_url as bing_authorization_url, bing_error_message,
+        matching_site_url, merge_metrics, method_url, parse_date, pkce_challenge, position,
+        report_value, same_site_url, site_url_for, token_url as bing_token_url,
+        verification_methods, BingConfig, BingOAuthConfig, Credential as BingCredential,
+        Metric as BingMetric,
     },
     briefs::{build_marketing_brief, deliver_report},
     enrichment::{location_from_headers, GeoIp},
     error::ApiError,
+    goals::{validate_goal, GoalDefinition},
     identity::derive_ids,
     marketing::marketing_context,
     models::*,
+    porkbun::{is_dns_label, key_hint, relative_name, zone_candidates, PorkbunConfig},
     privacy::sanitize_url,
-    reporting::{date_bounds, DateBounds},
-    search_console::{
-        authorization_url, decrypt_token, encrypt_token, oauth_state, preferred_property,
-        state_hash, SearchConsoleConfig,
+    reporting::{
+        compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, HourSlot, TrafficView,
     },
-    server_ingest::{validate_server_event, ServerEventBatch},
+    search_console::{
+        authorization_url, decrypt_token, domain_property, encrypt_token, forbidden_message,
+        missing_scopes, oauth_state, preferred_property, refresh_date_range, site_resource_url,
+        state_hash, verification_request, verified_property_urls, SearchConsoleConfig,
+    },
+    server_ingest::{
+        server_event_classification, valid_server_event_name, validate_server_event,
+        ServerEventBatch,
+    },
     site_icon::{fetch_favicon, normalize_color},
     traffic::{
-        automation_for, client_metadata, collection_origin_allowed, origin_allowed, traffic_class,
-        RateLimiter,
+        browser_bot_reason, classify_traffic, client_metadata, collection_origin_allowed,
+        origin_allowed, RateLimiter,
     },
     webhooks::{signing_secret, validate_webhook_url},
 };
 use axum::{
+    body::Body,
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
     http::{header, request::Parts, HeaderMap, StatusCode},
     response::{sse::Event, IntoResponse, Redirect, Response, Sse},
     routing::{delete, get, post},
     Json, Router,
 };
-use chrono::{DateTime, Duration as ChronoDuration, Utc};
+use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
+use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Transaction};
@@ -51,7 +69,7 @@ use std::{
     convert::Infallible,
     net::{IpAddr, SocketAddr},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::broadcast;
 use tokio_stream::{wrappers::BroadcastStream, StreamExt};
@@ -78,6 +96,16 @@ pub struct StreamMessage {
     pub payload: Value,
 }
 
+const SITE_COLLECT_CACHE_TTL: Duration = Duration::from_secs(30);
+const SITE_COLLECT_CACHE_MAX: usize = 4096;
+
+#[derive(Clone)]
+struct SiteCollectMeta {
+    id: Uuid,
+    allowed_origins: Vec<String>,
+    proxy_key: Uuid,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub pool: PgPool,
@@ -90,19 +118,26 @@ pub struct AppState {
     oauth_register_limiter: RateLimiter,
     /// Unauthenticated passkey sign-in challenges, keyed by client IP.
     passkey_limiter: RateLimiter,
-    stream_tx: broadcast::Sender<StreamMessage>,
+    /// Per-site SSE broadcast channels so events on one site never wake subscribers of another.
+    stream_channels: Arc<DashMap<Uuid, broadcast::Sender<StreamMessage>>>,
+    /// Short-TTL cache of site collection metadata keyed by write_key.
+    site_collect_cache: Arc<DashMap<Uuid, (Instant, SiteCollectMeta)>>,
     internal_ips: Arc<Vec<IpAddr>>,
     access_token_ttl_seconds: i64,
     trust_proxy: bool,
     geoip: Option<Arc<GeoIp>>,
     search_console: Option<Arc<SearchConsoleConfig>>,
+    bing: Option<Arc<BingConfig>>,
+    porkbun: Option<Arc<PorkbunConfig>>,
     /// Hosted-plan billing; `None` (the default) means no plans or limits.
     billing: Option<Arc<crate::billing::BillingConfig>>,
     http: reqwest::Client,
+    /// Previous-period distinct visitors per (site, period start, period end). Those periods
+    /// have ended, so the all-sites dashboard reuses them instead of rescanning raw events.
+    previous_visitors: Arc<DashMap<PreviousPeriodKey, (Instant, i64)>>,
 }
 impl AppState {
     pub fn new(pool: PgPool, jwt_secret: String, identity_secret: Vec<u8>) -> Self {
-        let (stream_tx, _) = broadcast::channel(1024);
         Self {
             pool,
             public_url: Arc::new("http://localhost:8080".into()),
@@ -112,15 +147,75 @@ impl AppState {
             login_limiter: RateLimiter::new(10, Duration::from_secs(60)),
             oauth_register_limiter: RateLimiter::new(20, Duration::from_secs(3600)),
             passkey_limiter: RateLimiter::new(30, Duration::from_secs(60)),
-            stream_tx,
+            stream_channels: Arc::new(DashMap::new()),
+            site_collect_cache: Arc::new(DashMap::new()),
             internal_ips: Arc::new(Vec::new()),
             access_token_ttl_seconds: 3600,
             trust_proxy: false,
             geoip: None,
             search_console: None,
+            bing: None,
+            porkbun: None,
             billing: None,
             http: reqwest::Client::new(),
+            previous_visitors: Arc::new(DashMap::new()),
         }
+    }
+    fn subscribe_site(&self, site: Uuid) -> broadcast::Receiver<StreamMessage> {
+        self.stream_channels
+            .entry(site)
+            .or_insert_with(|| broadcast::channel(256).0)
+            .subscribe()
+    }
+    fn publish_stream(&self, message: StreamMessage) {
+        let site = message.site_id;
+        let remove = if let Some(tx) = self.stream_channels.get(&site) {
+            if tx.receiver_count() == 0 {
+                true
+            } else {
+                let _ = tx.send(message);
+                false
+            }
+        } else {
+            false
+        };
+        if remove {
+            self.stream_channels
+                .remove_if(&site, |_, tx| tx.receiver_count() == 0);
+        }
+    }
+    async fn lookup_collect_site(&self, key: Uuid) -> Result<Option<SiteCollectMeta>, ApiError> {
+        let now = Instant::now();
+        if let Some(entry) = self.site_collect_cache.get(&key) {
+            if now.duration_since(entry.0) < SITE_COLLECT_CACHE_TTL {
+                return Ok(Some(entry.1.clone()));
+            }
+        }
+        let row: Option<(Uuid, Vec<String>, Uuid)> =
+            sqlx::query_as("SELECT id,allowed_origins,proxy_key FROM sites WHERE write_key=$1")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?;
+        let Some((id, allowed_origins, proxy_key)) = row else {
+            self.site_collect_cache.remove(&key);
+            return Ok(None);
+        };
+        let meta = SiteCollectMeta {
+            id,
+            allowed_origins,
+            proxy_key,
+        };
+        if self.site_collect_cache.len() > SITE_COLLECT_CACHE_MAX {
+            self.site_collect_cache.retain(|_, (cached_at, _)| {
+                now.duration_since(*cached_at) < SITE_COLLECT_CACHE_TTL
+            });
+        }
+        self.site_collect_cache.insert(key, (now, meta.clone()));
+        Ok(Some(meta))
+    }
+    fn invalidate_site_collect_cache(&self, site: Uuid) {
+        self.site_collect_cache
+            .retain(|_, (_, meta)| meta.id != site);
     }
     pub fn with_public_url(mut self, value: &str) -> Result<Self, ApiError> {
         let url =
@@ -161,6 +256,14 @@ impl AppState {
         self.search_console = Some(Arc::new(config));
         self
     }
+    pub fn with_porkbun(mut self, config: PorkbunConfig) -> Self {
+        self.porkbun = Some(Arc::new(config));
+        self
+    }
+    pub fn with_bing(mut self, config: BingConfig) -> Self {
+        self.bing = Some(Arc::new(config));
+        self
+    }
     pub fn with_billing(mut self, config: crate::billing::BillingConfig) -> Self {
         self.billing = Some(Arc::new(config));
         self
@@ -182,15 +285,22 @@ impl FromRequestParts<AppState> for CurrentUser {
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or(ApiError::Unauthorized)?;
         if value.starts_with("slyt_") {
-            let token: Option<(Uuid, Vec<String>)> = sqlx::query_as(
-                "UPDATE api_tokens SET last_used_at=now()
-                 WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND oauth_resource IS NULL
-                 RETURNING user_id,scopes",
+            let token: Option<(Uuid, Uuid, Vec<String>, bool)> = sqlx::query_as(
+                "SELECT id,user_id,scopes,
+                   (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
+                 FROM api_tokens
+                 WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND oauth_resource IS NULL",
             )
             .bind(hash_api_token(value))
             .fetch_optional(&state.pool)
             .await?;
-            let (user, scopes) = token.ok_or(ApiError::Unauthorized)?;
+            let (token_id, user, scopes, touch) = token.ok_or(ApiError::Unauthorized)?;
+            if touch {
+                let _ = sqlx::query("UPDATE api_tokens SET last_used_at=now() WHERE id=$1")
+                    .bind(token_id)
+                    .execute(&state.pool)
+                    .await;
+            }
             let required = required_scope(parts.method.as_str(), parts.uri.path());
             if !scopes.iter().any(|scope| scope == required) {
                 return Err(ApiError::Forbidden);
@@ -302,17 +412,24 @@ impl FromRequestParts<AppState> for AgentUser {
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or(ApiError::Unauthorized)?;
         if value.starts_with("slyt_") {
-            let row: Option<(Uuid, Uuid, Vec<String>)> = sqlx::query_as(
-                "UPDATE api_tokens SET last_used_at=now()
+            let row: Option<(Uuid, Uuid, Vec<String>, bool)> = sqlx::query_as(
+                "SELECT user_id,id,scopes,
+                   (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
+                 FROM api_tokens
                  WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND (oauth_resource IS NULL OR oauth_resource=$2)
-                   AND (access_expires_at IS NULL OR access_expires_at>now())
-                 RETURNING user_id,id,scopes",
+                   AND (access_expires_at IS NULL OR access_expires_at>now())",
             )
             .bind(hash_api_token(value))
-            .bind(format!("{}/api/mcp",state.public_url))
+            .bind(format!("{}/api/mcp", state.public_url))
             .fetch_optional(&state.pool)
             .await?;
-            let (user_id, api_token_id, scopes) = row.ok_or(ApiError::Unauthorized)?;
+            let (user_id, api_token_id, scopes, touch) = row.ok_or(ApiError::Unauthorized)?;
+            if touch {
+                let _ = sqlx::query("UPDATE api_tokens SET last_used_at=now() WHERE id=$1")
+                    .bind(api_token_id)
+                    .execute(&state.pool)
+                    .await;
+            }
             return Ok(Self {
                 user_id,
                 api_token_id: Some(api_token_id),
@@ -359,6 +476,10 @@ pub fn app(state: AppState) -> Router {
             delete(revoke_current_api_token),
         )
         .route("/api/account/tokens/{token_id}", delete(revoke_api_token))
+        .route(
+            "/api/account/integrations/porkbun",
+            get(porkbun_status).put(save_porkbun).delete(delete_porkbun),
+        )
         .route("/api/sites", get(list_sites).post(create_site))
         .route("/api/sites/ensure", post(ensure_site))
         .route(
@@ -386,8 +507,13 @@ pub fn app(state: AppState) -> Router {
             "/api/sites/{site_id}/collection-health",
             get(get_collection_health),
         )
+        .route("/api/sites/summary", get(site_summaries))
         .route("/api/sites/{site_id}/overview", get(overview))
         .route("/api/sites/{site_id}/reports/{dimension}", get(report))
+        .route(
+            "/api/sites/{site_id}/excluded-traffic",
+            get(excluded_traffic),
+        )
         .route(
             "/api/sites/{site_id}/insights/journeys",
             get(common_journeys),
@@ -446,9 +572,42 @@ pub fn app(state: AppState) -> Router {
             post(sync_search_console),
         )
         .route(
+            "/api/sites/{site_id}/integrations/search-console/property",
+            post(add_search_console_property),
+        )
+        .route(
+            "/api/sites/{site_id}/integrations/search-console/property/verify",
+            post(verify_search_console_property),
+        )
+        .route(
             "/api/sites/{site_id}/reports/search-console",
             get(search_console_report),
         )
+        .route(
+            "/api/sites/{site_id}/integrations/bing",
+            get(bing_status).post(connect_bing).delete(disconnect_bing),
+        )
+        .route(
+            "/api/sites/{site_id}/integrations/bing/sync",
+            post(sync_bing),
+        )
+        .route(
+            "/api/sites/{site_id}/integrations/bing/oauth",
+            post(start_bing_oauth),
+        )
+        .route(
+            "/api/sites/{site_id}/integrations/bing/oauth/complete",
+            post(complete_bing_oauth),
+        )
+        .route(
+            "/api/sites/{site_id}/integrations/bing/site",
+            post(add_bing_site),
+        )
+        .route(
+            "/api/sites/{site_id}/integrations/bing/site/verify",
+            post(verify_bing_site),
+        )
+        .route("/api/sites/{site_id}/reports/bing", get(bing_report))
         .route(
             "/api/integrations/search-console/callback",
             get(search_console_callback),
@@ -472,6 +631,7 @@ pub fn app(state: AppState) -> Router {
             "/api/sites/{site_id}/goals",
             get(list_goals).post(create_goal),
         )
+        .route("/api/sites/{site_id}/conversions", get(conversions))
         .route("/api/sites/{site_id}/goals/{goal_id}", delete(delete_goal))
         .route("/api/sites/{site_id}/export.csv", get(export_csv))
         .route("/api/sites/{site_id}/stream", get(stream))
@@ -626,7 +786,9 @@ async fn register(
     Json(input): Json<Credentials>,
 ) -> Result<impl IntoResponse, ApiError> {
     validate_credentials(&input)?;
-    let hash = hash_password(&input.password).map_err(|_| ApiError::Internal)?;
+    let hash = hash_password_async(input.password)
+        .await
+        .map_err(|_| ApiError::Internal)?;
     let id: Uuid = sqlx::query_scalar(
         "INSERT INTO users(email,password_hash) VALUES(lower($1),$2) RETURNING id",
     )
@@ -657,10 +819,14 @@ async fn authenticate_password(
     .await?;
     let Some((id, hash, disabled)) = row else {
         // Spend comparable time so unknown emails are not distinguishable by latency.
-        let _ = hash_password(password);
+        let _ = hash_password_async(password.to_owned()).await;
         return Err(ApiError::Unauthorized);
     };
-    if !verify_password(password, &hash).map_err(|_| ApiError::Unauthorized)? || disabled {
+    if !verify_password_async(password.to_owned(), hash)
+        .await
+        .map_err(|_| ApiError::Unauthorized)?
+        || disabled
+    {
         return Err(ApiError::Unauthorized);
     }
     Ok(id)
@@ -1006,6 +1172,11 @@ async fn ensure_site(
 ) -> Result<(StatusCode, Json<EnsureSiteResponse>), ApiError> {
     validate_site(&input)?;
     input.domain = canonical_domain(&input.domain)?;
+    // Collection rejects every origin not on the list, so an empty list would silently drop all
+    // traffic. Default to the site's own domain.
+    if input.allowed_origins.is_empty() {
+        input.allowed_origins = default_allowed_origins(&input.domain);
+    }
     let mut tx = state.pool.begin().await?;
     if state.billing.is_some() {
         billing_routes::lock_account_sites(&mut tx, user).await?;
@@ -1041,7 +1212,23 @@ async fn ensure_site(
         .ok_or_else(|| ApiError::BadRequest("domain is already managed by another account".into()))?;
         (false, site)
     };
+    let mut site = site;
+    // Repair a reused site left with no allowed origins (it could not collect anything).
+    if !created
+        && site.allowed_origins.is_empty()
+        && require_site(&state.pool, user, site.id, true).await.is_ok()
+    {
+        sqlx::query("UPDATE sites SET allowed_origins=$2,updated_at=now() WHERE id=$1")
+            .bind(site.id)
+            .bind(&input.allowed_origins)
+            .execute(&mut *tx)
+            .await?;
+        site.allowed_origins = input.allowed_origins.clone();
+    }
     tx.commit().await?;
+    if !created {
+        state.invalidate_site_collect_cache(site.id);
+    }
     let status = if created {
         StatusCode::CREATED
     } else {
@@ -1072,6 +1259,18 @@ fn validate_site(input: &SiteInput) -> Result<(), ApiError> {
         }
     }
     Ok(())
+}
+
+fn default_allowed_origins(domain: &str) -> Vec<String> {
+    if domain == "localhost" {
+        return vec!["http://localhost".into()];
+    }
+    let mut origins = vec![format!("https://{domain}")];
+    match domain.strip_prefix("www.") {
+        Some(apex) => origins.push(format!("https://{apex}")),
+        None => origins.push(format!("https://www.{domain}")),
+    }
+    origins
 }
 
 fn canonical_domain(value: &str) -> Result<String, ApiError> {
@@ -1109,16 +1308,40 @@ async fn update_site(
     require_site(&state.pool, user, site, true).await?;
     validate_site(&i)?;
     i.domain = canonical_domain(&i.domain)?;
+    let mut tx = state.pool.begin().await?;
+    let previous: String = sqlx::query_scalar("SELECT domain FROM sites WHERE id=$1 FOR UPDATE")
+        .bind(site)
+        .fetch_one(&mut *tx)
+        .await?;
+    let domain_changed = previous != i.domain;
     sqlx::query("UPDATE sites SET name=$2,domain=$3,timezone=$4,allowed_origins=$5,retention_days=$6,updated_at=now() WHERE id=$1")
         .bind(site)
         .bind(i.name)
-        .bind(i.domain)
+        .bind(&i.domain)
         .bind(i.timezone)
         .bind(i.allowed_origins)
         .bind(i.retention_days)
-        .execute(&state.pool)
+        .execute(&mut *tx)
         .await
         .map_err(map_conflict)?;
+    if domain_changed {
+        // The matched Bing site and its metrics belong to the old domain.
+        sqlx::query(
+            "UPDATE bing_webmaster_integrations
+             SET site_url=NULL,last_synced_at=NULL,updated_at=now(),
+                 last_error='The site domain changed. Connect Bing Webmaster Tools again to match the new domain.'
+             WHERE site_id=$1",
+        )
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM bing_webmaster_metrics WHERE site_id=$1")
+            .bind(site)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    state.invalidate_site_collect_cache(site);
     Ok(Json(fetch_site(&state.pool, site).await?))
 }
 
@@ -1179,6 +1402,7 @@ async fn update_site_icon(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    state.invalidate_site_collect_cache(site);
     Ok(Json(fetch_site(&state.pool, site).await?))
 }
 
@@ -1261,6 +1485,7 @@ async fn delete_site(
         .bind(site)
         .execute(&state.pool)
         .await?;
+    state.invalidate_site_collect_cache(site);
     Ok(StatusCode::NO_CONTENT)
 }
 async fn rotate_key(
@@ -1270,6 +1495,7 @@ async fn rotate_key(
 ) -> Result<Json<WriteKeyResponse>, ApiError> {
     require_site(&state.pool, user, site, true).await?;
     let key:Uuid=sqlx::query_scalar("UPDATE sites SET write_key=gen_random_uuid(),updated_at=now() WHERE id=$1 RETURNING write_key").bind(site).fetch_one(&state.pool).await?;
+    state.invalidate_site_collect_cache(site);
     Ok(Json(WriteKeyResponse { write_key: key }))
 }
 
@@ -1304,6 +1530,7 @@ async fn rotate_proxy_key(
     .bind(site)
     .fetch_one(&state.pool)
     .await?;
+    state.invalidate_site_collect_cache(site);
     Ok(Json(json!({"proxyKey":key})))
 }
 
@@ -1355,12 +1582,11 @@ async fn collect_test(
     Path(key): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let allowed: Option<Vec<String>> =
-        sqlx::query_scalar("SELECT allowed_origins FROM sites WHERE write_key=$1")
-            .bind(key)
-            .fetch_optional(&state.pool)
-            .await?;
-    let allowed = allowed.ok_or(ApiError::NotFound)?;
+    let allowed = state
+        .lookup_collect_site(key)
+        .await?
+        .ok_or(ApiError::NotFound)?
+        .allowed_origins;
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok());
@@ -1389,12 +1615,13 @@ async fn collect(
     headers: HeaderMap,
     Json(input): Json<CollectInput>,
 ) -> Result<impl IntoResponse, ApiError> {
-    let site: Option<(Uuid, Vec<String>, Uuid)> =
-        sqlx::query_as("SELECT id,allowed_origins,proxy_key FROM sites WHERE write_key=$1")
-            .bind(key)
-            .fetch_optional(&state.pool)
-            .await?;
-    let (site, allowed, proxy_key) = site.ok_or(ApiError::NotFound)?;
+    let meta = state
+        .lookup_collect_site(key)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let site = meta.id;
+    let allowed = meta.allowed_origins;
+    let proxy_key = meta.proxy_key;
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let referer = headers.get(header::REFERER).and_then(|v| v.to_str().ok());
     if !collection_origin_allowed(origin, referer, &allowed) {
@@ -1424,7 +1651,7 @@ async fn collect(
             .title
             .as_ref()
             .is_some_and(|v| v.chars().count() > 500)
-        || input.properties.to_string().len() > 16 * 1024
+        || input.properties.to_string().len() > MAX_EVENT_PROPERTIES_BYTES
     {
         record_collection_rejection(&state.pool, site, "invalid_payload").await;
         return Err(ApiError::BadRequest("event payload too large".into()));
@@ -1450,9 +1677,18 @@ async fn collect(
         .as_deref()
         .and_then(|v| Url::parse(v).ok())
         .and_then(|v| v.host_str().map(str::to_owned));
-    let class = traffic_class(ua, ip, &state.internal_ips);
-    let automation = automation_for(ua, ip);
+    let (mut class, automation) = classify_traffic(ua, ip, &state.internal_ips);
     let client = client_metadata(ua);
+    // Heuristics only refine human traffic; known crawlers keep bot_reason NULL, and internal
+    // addresses stay internal.
+    let bot_reason = if class == "human" {
+        browser_bot_reason(&client, input.webdriver)
+    } else {
+        None
+    };
+    if bot_reason.is_some() {
+        class = "bot";
+    }
     if !input.properties.is_object() {
         record_collection_rejection(&state.pool, site, "invalid_properties").await;
         return Err(ApiError::BadRequest("properties must be an object".into()));
@@ -1502,24 +1738,58 @@ async fn collect(
     } else {
         client.device_type
     };
-    let q = |name: &str| {
-        parsed
-            .query_pairs()
-            .find(|(k, _)| k == name)
-            .map(|(_, v)| v.into_owned())
-    };
+    let (mut utm_source, mut utm_medium, mut utm_campaign, mut utm_term, mut utm_content) =
+        (None, None, None, None, None);
+    for (k, v) in parsed.query_pairs() {
+        match k.as_ref() {
+            "utm_source" if utm_source.is_none() => utm_source = Some(v.into_owned()),
+            "utm_medium" if utm_medium.is_none() => utm_medium = Some(v.into_owned()),
+            "utm_campaign" if utm_campaign.is_none() => utm_campaign = Some(v.into_owned()),
+            "utm_term" if utm_term.is_none() => utm_term = Some(v.into_owned()),
+            "utm_content" if utm_content.is_none() => utm_content = Some(v.into_owned()),
+            _ => {}
+        }
+    }
+    let mut payload = json!({
+        "type": input.name,
+        "page": parsed.path(),
+        "visitorId": ids.visitor_id,
+        "country": location.country_code,
+        "timestamp": at,
+        "referrer": ref_host
+    });
+    // Take the shared goal advisory lock in its own statement before the CTE so that under
+    // READ COMMITTED, if we wait on an exclusive goal-creation lock, the CTE gets a fresh
+    // snapshot that sees the newly committed goal.
     let mut tx = state.pool.begin().await?;
-    let event_id: Uuid = sqlx::query_scalar(
-        "INSERT INTO events(
-            site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer,referrer_host,
-            title,country_code,region,city,continent_code,device_type,browser,browser_version,os,
-            os_version,utm_source,utm_medium,utm_campaign,utm_term,utm_content,revenue_amount,
-            revenue_currency,content_id,content_type,content_author,automation_name,
-            automation_category,properties,traffic_class,privacy_mode,tracker_version
-         ) VALUES(
-            $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
-            $22,$23,$24,$25::numeric,$26,$27,$28,$29,$30,$31,$32,$33::traffic_class,$34,$35
-         ) RETURNING id",
+    lock_site_goals(&mut tx, site, true).await?;
+    let (event_id, stream_id): (Uuid, i64) = sqlx::query_as(
+        "WITH ev AS (
+            INSERT INTO events(
+              site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer,referrer_host,
+              title,country_code,region,city,continent_code,device_type,browser,browser_version,os,
+              os_version,utm_source,utm_medium,utm_campaign,utm_term,utm_content,revenue_amount,
+              revenue_currency,content_id,content_type,content_author,automation_name,
+              automation_category,properties,traffic_class,privacy_mode,tracker_version,bot_reason
+            ) VALUES(
+              $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
+              $22,$23,$24,$25::numeric,$26,$27,$28,$29,$30,$31,$32,$33::traffic_class,$34,$35,$36
+            ) RETURNING id
+         ), _gc AS (
+            INSERT INTO goal_completions(goal_id,event_id,site_id,visitor_id,occurred_at)
+            SELECT g.id,ev.id,$1,$3,$2
+            FROM ev
+            JOIN goals g ON g.site_id=$1 AND g.event_name=$5
+              AND (g.path_pattern IS NULL OR $7 LIKE g.path_pattern)
+            WHERE $33='human'
+            ON CONFLICT DO NOTHING
+         ), se AS (
+            INSERT INTO stream_events(site_id,event_id,payload)
+            SELECT $1,ev.id,jsonb_set($37,'{id}',to_jsonb(ev.id))
+            FROM ev
+            RETURNING id
+         )
+         SELECT ev.id,se.id FROM ev,se",
     )
     .bind(site)
     .bind(at)
@@ -1540,11 +1810,11 @@ async fn collect(
     .bind(client.browser_version.as_deref())
     .bind(&client.os)
     .bind(client.os_version.as_deref())
-    .bind(q("utm_source"))
-    .bind(q("utm_medium"))
-    .bind(q("utm_campaign"))
-    .bind(q("utm_term"))
-    .bind(q("utm_content"))
+    .bind(utm_source)
+    .bind(utm_medium)
+    .bind(utm_campaign)
+    .bind(utm_term)
+    .bind(utm_content)
     .bind(marketing.revenue_amount.as_deref())
     .bind(marketing.revenue_currency.as_deref())
     .bind(marketing.content_id.as_deref())
@@ -1556,38 +1826,14 @@ async fn collect(
     .bind(class)
     .bind(privacy_mode)
     .bind(tracker_version.as_deref())
-    .fetch_one(&mut *tx)
-    .await?;
-    complete_goals(
-        &mut tx,
-        site,
-        event_id,
-        &ids.visitor_id,
-        at,
-        &input.name,
-        parsed.path(),
-    )
-    .await?;
-    let payload = json!({
-        "id": event_id,
-        "type": input.name,
-        "page": parsed.path(),
-        "visitorId": ids.visitor_id,
-        "country": location.country_code,
-        "timestamp": at,
-        "referrer": ref_host
-    });
-    let stream_id: i64 = sqlx::query_scalar(
-        "INSERT INTO stream_events(site_id,event_id,payload) VALUES($1,$2,$3) RETURNING id",
-    )
-    .bind(site)
-    .bind(event_id)
+    .bind(bot_reason)
     .bind(&payload)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    record_collection_acceptance(&state.pool, site, tracker_version.as_deref()).await;
-    let _ = state.stream_tx.send(StreamMessage {
+    record_collection_acceptance_by(&state.pool, site, 1, tracker_version.as_deref()).await;
+    payload["id"] = json!(event_id);
+    state.publish_stream(StreamMessage {
         id: stream_id,
         site_id: site,
         payload,
@@ -1633,9 +1879,41 @@ async fn server_collect(
         return Err(ApiError::RateLimited);
     }
 
-    let mut accepted = 0_i64;
-    let mut duplicates = 0_i64;
-    let mut tx = state.pool.begin().await?;
+    let total_events = batch.events.len() as i64;
+    let site_str = site.to_string();
+    let mut occurred_at_v = Vec::with_capacity(batch.events.len());
+    let mut visitor_id_v = Vec::with_capacity(batch.events.len());
+    let mut session_id_v = Vec::with_capacity(batch.events.len());
+    let mut event_name_v = Vec::with_capacity(batch.events.len());
+    let mut url_v = Vec::with_capacity(batch.events.len());
+    let mut path_v = Vec::with_capacity(batch.events.len());
+    let mut referrer_v = Vec::with_capacity(batch.events.len());
+    let mut referrer_host_v = Vec::with_capacity(batch.events.len());
+    let mut country_code_v = Vec::with_capacity(batch.events.len());
+    let mut region_v = Vec::with_capacity(batch.events.len());
+    let mut city_v = Vec::with_capacity(batch.events.len());
+    let mut continent_code_v = Vec::with_capacity(batch.events.len());
+    let mut device_type_v = Vec::with_capacity(batch.events.len());
+    let mut browser_v = Vec::with_capacity(batch.events.len());
+    let mut browser_version_v = Vec::with_capacity(batch.events.len());
+    let mut os_v = Vec::with_capacity(batch.events.len());
+    let mut os_version_v = Vec::with_capacity(batch.events.len());
+    let mut utm_source_v = Vec::with_capacity(batch.events.len());
+    let mut utm_medium_v = Vec::with_capacity(batch.events.len());
+    let mut utm_campaign_v = Vec::with_capacity(batch.events.len());
+    let mut utm_term_v = Vec::with_capacity(batch.events.len());
+    let mut utm_content_v = Vec::with_capacity(batch.events.len());
+    let mut automation_name_v = Vec::with_capacity(batch.events.len());
+    let mut automation_category_v = Vec::with_capacity(batch.events.len());
+    let mut properties_v = Vec::with_capacity(batch.events.len());
+    let mut traffic_class_v = Vec::with_capacity(batch.events.len());
+    let mut source_event_id_v = Vec::with_capacity(batch.events.len());
+    let mut revenue_amount_v = Vec::with_capacity(batch.events.len());
+    let mut revenue_currency_v = Vec::with_capacity(batch.events.len());
+    let mut content_id_v = Vec::with_capacity(batch.events.len());
+    let mut content_type_v = Vec::with_capacity(batch.events.len());
+    let mut content_author_v = Vec::with_capacity(batch.events.len());
+
     for raw in batch.events {
         let event = validate_server_event(raw, &domain)
             .map_err(|message| ApiError::BadRequest(message.into()))?;
@@ -1655,89 +1933,154 @@ async fn server_collect(
             .and_then(|value| value.host_str().map(str::to_owned));
         let ids = derive_ids(
             &state.identity_secret,
-            &site.to_string(),
+            &site_str,
             &event.client_ip.to_string(),
             &event.user_agent,
             event.occurred_at,
         );
-        let class = traffic_class(&event.user_agent, event.client_ip, &state.internal_ips);
-        let automation = automation_for(&event.user_agent, event.client_ip);
+        let (class, automation) = server_event_classification(&event, &state.internal_ips);
         let client = client_metadata(&event.user_agent);
         let location = state
             .geoip
             .as_ref()
             .and_then(|geoip| geoip.lookup(event.client_ip))
             .unwrap_or_default();
-        let query = |name: &str| {
-            event
-                .url
-                .query_pairs()
-                .find(|(key, _)| key == name)
-                .map(|(_, value)| value.into_owned())
-        };
-        let properties = json!({"method":event.method,"status":event.status});
-        let event_id: Option<Uuid> = sqlx::query_scalar(
-            "INSERT INTO events(
-               site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer,
+        let (mut utm_source, mut utm_medium, mut utm_campaign, mut utm_term, mut utm_content) =
+            (None, None, None, None, None);
+        for (k, v) in event.url.query_pairs() {
+            match k.as_ref() {
+                "utm_source" if utm_source.is_none() => utm_source = Some(v.into_owned()),
+                "utm_medium" if utm_medium.is_none() => utm_medium = Some(v.into_owned()),
+                "utm_campaign" if utm_campaign.is_none() => utm_campaign = Some(v.into_owned()),
+                "utm_term" if utm_term.is_none() => utm_term = Some(v.into_owned()),
+                "utm_content" if utm_content.is_none() => utm_content = Some(v.into_owned()),
+                _ => {}
+            }
+        }
+        let marketing = marketing_context(&event.properties);
+        occurred_at_v.push(event.occurred_at);
+        visitor_id_v.push(ids.visitor_id);
+        session_id_v.push(ids.session_id);
+        event_name_v.push(event.event_name);
+        url_v.push(clean);
+        path_v.push(event.url.path().to_owned());
+        referrer_v.push(referrer);
+        referrer_host_v.push(referrer_host);
+        country_code_v.push(location.country_code);
+        region_v.push(location.region);
+        city_v.push(location.city);
+        continent_code_v.push(location.continent);
+        device_type_v.push(client.device_type.to_owned());
+        browser_v.push(client.browser);
+        browser_version_v.push(client.browser_version);
+        os_v.push(client.os);
+        os_version_v.push(client.os_version);
+        utm_source_v.push(utm_source);
+        utm_medium_v.push(utm_medium);
+        utm_campaign_v.push(utm_campaign);
+        utm_term_v.push(utm_term);
+        utm_content_v.push(utm_content);
+        automation_name_v.push(automation.map(|v| v.name.to_owned()));
+        automation_category_v.push(automation.map(|v| v.category.to_owned()));
+        properties_v.push(event.properties);
+        traffic_class_v.push(class.to_owned());
+        source_event_id_v.push(event.idempotency_key);
+        revenue_amount_v.push(marketing.revenue_amount);
+        revenue_currency_v.push(marketing.revenue_currency);
+        content_id_v.push(marketing.content_id);
+        content_type_v.push(marketing.content_type);
+        content_author_v.push(marketing.content_author);
+    }
+
+    // Take the shared goal advisory lock in its own statement before the bulk insert CTE so
+    // that under READ COMMITTED, if we wait on an exclusive goal-creation lock, the CTE gets
+    // a fresh snapshot that sees the newly committed goal.
+    let mut tx = state.pool.begin().await?;
+    lock_site_goals(&mut tx, site, true).await?;
+    let accepted: i64 = sqlx::query_scalar(
+        "WITH inserted AS (
+           INSERT INTO events(
+             site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer,
+             referrer_host,country_code,region,city,continent_code,device_type,browser,
+             browser_version,os,os_version,utm_source,utm_medium,utm_campaign,utm_term,
+             utm_content,automation_name,automation_category,properties,traffic_class,
+             source_event_id,revenue_amount,revenue_currency,content_id,content_type,
+             content_author,privacy_mode,tracker_version,ingestion_source
+           )
+           SELECT
+             $1,u.occurred_at,u.visitor_id,u.session_id,u.event_name,u.url,u.path,u.referrer,
+             u.referrer_host,u.country_code,u.region,u.city,u.continent_code,u.device_type,
+             u.browser,u.browser_version,u.os,u.os_version,u.utm_source,u.utm_medium,
+             u.utm_campaign,u.utm_term,u.utm_content,u.automation_name,u.automation_category,
+             u.properties,u.traffic_class::traffic_class,u.source_event_id,
+             u.revenue_amount::numeric,u.revenue_currency,u.content_id,u.content_type,
+             u.content_author,'standard','server','server'
+           FROM unnest(
+               $2::timestamptz[],$3::text[],$4::text[],$5::text[],$6::text[],$7::text[],
+               $8::text[],$9::text[],$10::text[],$11::text[],$12::text[],$13::text[],
+               $14::text[],$15::text[],$16::text[],$17::text[],$18::text[],$19::text[],
+               $20::text[],$21::text[],$22::text[],$23::text[],$24::text[],$25::text[],
+               $26::jsonb[],$27::text[],$28::text[],$29::text[],$30::text[],$31::text[],
+               $32::text[],$33::text[]
+             ) AS u(
+               occurred_at,visitor_id,session_id,event_name,url,path,referrer,
                referrer_host,country_code,region,city,continent_code,device_type,browser,
                browser_version,os,os_version,utm_source,utm_medium,utm_campaign,utm_term,
                utm_content,automation_name,automation_category,properties,traffic_class,
-               privacy_mode,tracker_version,ingestion_source,source_event_id
-             ) VALUES(
-               $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,
-               $20,$21,$22,$23,$24,$25,$26,$27::traffic_class,'standard','server','server',$28
-             ) ON CONFLICT(site_id,source_event_id) WHERE source_event_id IS NOT NULL
-               DO NOTHING RETURNING id",
-        )
-        .bind(site)
-        .bind(event.occurred_at)
-        .bind(&ids.visitor_id)
-        .bind(&ids.session_id)
-        .bind(&event.event_name)
-        .bind(&clean)
-        .bind(event.url.path())
-        .bind(referrer)
-        .bind(referrer_host.as_deref())
-        .bind(location.country_code.as_deref())
-        .bind(location.region.as_deref())
-        .bind(location.city.as_deref())
-        .bind(location.continent.as_deref())
-        .bind(client.device_type)
-        .bind(&client.browser)
-        .bind(client.browser_version.as_deref())
-        .bind(&client.os)
-        .bind(client.os_version.as_deref())
-        .bind(query("utm_source"))
-        .bind(query("utm_medium"))
-        .bind(query("utm_campaign"))
-        .bind(query("utm_term"))
-        .bind(query("utm_content"))
-        .bind(automation.map(|value| value.name))
-        .bind(automation.map(|value| value.category))
-        .bind(properties)
-        .bind(class)
-        .bind(event.idempotency_key.as_deref())
-        .fetch_optional(&mut *tx)
-        .await?;
-        let Some(event_id) = event_id else {
-            duplicates += 1;
-            continue;
-        };
-        if class == "human" {
-            complete_goals(
-                &mut tx,
-                site,
-                event_id,
-                &ids.visitor_id,
-                event.occurred_at,
-                &event.event_name,
-                event.url.path(),
-            )
-            .await?;
-        }
-        accepted += 1;
-    }
+               source_event_id,revenue_amount,revenue_currency,content_id,content_type,
+               content_author
+             )
+           ON CONFLICT(site_id,source_event_id) WHERE source_event_id IS NOT NULL
+             DO NOTHING
+           RETURNING id,visitor_id,occurred_at,event_name,path,traffic_class
+         ), _gc AS (
+           INSERT INTO goal_completions(goal_id,event_id,site_id,visitor_id,occurred_at)
+           SELECT g.id,i.id,$1,i.visitor_id,i.occurred_at
+           FROM inserted i
+           JOIN goals g ON g.site_id=$1 AND g.event_name=i.event_name
+             AND (g.path_pattern IS NULL OR i.path LIKE g.path_pattern)
+           WHERE i.traffic_class='human'
+           ON CONFLICT DO NOTHING
+         )
+         SELECT count(*)::bigint FROM inserted",
+    )
+    .bind(site)
+    .bind(&occurred_at_v)
+    .bind(&visitor_id_v)
+    .bind(&session_id_v)
+    .bind(&event_name_v)
+    .bind(&url_v)
+    .bind(&path_v)
+    .bind(&referrer_v)
+    .bind(&referrer_host_v)
+    .bind(&country_code_v)
+    .bind(&region_v)
+    .bind(&city_v)
+    .bind(&continent_code_v)
+    .bind(&device_type_v)
+    .bind(&browser_v)
+    .bind(&browser_version_v)
+    .bind(&os_v)
+    .bind(&os_version_v)
+    .bind(&utm_source_v)
+    .bind(&utm_medium_v)
+    .bind(&utm_campaign_v)
+    .bind(&utm_term_v)
+    .bind(&utm_content_v)
+    .bind(&automation_name_v)
+    .bind(&automation_category_v)
+    .bind(&properties_v)
+    .bind(&traffic_class_v)
+    .bind(&source_event_id_v)
+    .bind(&revenue_amount_v)
+    .bind(&revenue_currency_v)
+    .bind(&content_id_v)
+    .bind(&content_type_v)
+    .bind(&content_author_v)
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
+    let duplicates = total_events - accepted;
     if accepted > 0 {
         record_collection_acceptance_by(&state.pool, site, accepted, Some("server")).await;
     }
@@ -1745,10 +2088,6 @@ async fn server_collect(
         StatusCode::ACCEPTED,
         Json(json!({"accepted":accepted,"duplicates":duplicates})),
     ))
-}
-
-async fn record_collection_acceptance(pool: &PgPool, site: Uuid, tracker_version: Option<&str>) {
-    record_collection_acceptance_by(pool, site, 1, tracker_version).await;
 }
 
 async fn record_collection_acceptance_by(
@@ -1800,12 +2139,11 @@ async fn collect_options(
     Path(key): Path<Uuid>,
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, ApiError> {
-    let allowed: Option<Vec<String>> =
-        sqlx::query_scalar("SELECT allowed_origins FROM sites WHERE write_key=$1")
-            .bind(key)
-            .fetch_optional(&state.pool)
-            .await?;
-    let allowed = allowed.ok_or(ApiError::NotFound)?;
+    let allowed = state
+        .lookup_collect_site(key)
+        .await?
+        .ok_or(ApiError::NotFound)?
+        .allowed_origins;
     let origin = headers
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok())
@@ -1833,16 +2171,26 @@ async fn collect_options(
     Ok((response_headers, StatusCode::NO_CONTENT))
 }
 
-async fn complete_goals(
+/// Serializes goal creation with ingestion for one site, until the transaction ends.
+///
+/// Ingestion completes goals that exist when its statement runs, and a new goal backfills
+/// events that are committed. Without this lock an event inserted by a transaction that
+/// checked goals before the goal was committed, but committed after the backfill read, would
+/// be missed by both. Ingestion takes the lock shared; goal creation takes it exclusively, so
+/// it waits for in-flight ingestion to commit and later ingestion sees the new goal.
+/// Ingestion takes it right after BEGIN, before inserting any event, so lock order is
+/// always advisory lock first, then event rows.
+async fn lock_site_goals(
     tx: &mut Transaction<'_, Postgres>,
     site: Uuid,
-    event: Uuid,
-    visitor: &str,
-    at: DateTime<Utc>,
-    name: &str,
-    path: &str,
+    shared: bool,
 ) -> Result<(), ApiError> {
-    sqlx::query("INSERT INTO goal_completions(goal_id,event_id,site_id,visitor_id,occurred_at) SELECT id,$2,$1,$3,$4 FROM goals WHERE site_id=$1 AND event_name=$5 AND (path_pattern IS NULL OR $6 LIKE path_pattern) ON CONFLICT DO NOTHING").bind(site).bind(event).bind(visitor).bind(at).bind(name).bind(path).execute(&mut **tx).await?;
+    let sql = if shared {
+        "SELECT pg_advisory_xact_lock_shared(hashtextextended('slimlytics:goals:' || $1::text, 0))"
+    } else {
+        "SELECT pg_advisory_xact_lock(hashtextextended('slimlytics:goals:' || $1::text, 0))"
+    };
+    sqlx::query(sql).bind(site).execute(&mut **tx).await?;
     Ok(())
 }
 
@@ -1865,8 +2213,15 @@ async fn counts(
     site: Uuid,
     a: DateTime<Utc>,
     b: DateTime<Utc>,
+    view: TrafficView,
 ) -> Result<(i64, i64, i64, i64), ApiError> {
-    Ok(sqlx::query_as("SELECT count(*) FILTER(WHERE event_name='pageview'),count(DISTINCT visitor_id),count(DISTINCT session_id),count(*) FILTER(WHERE event_name<>'pageview') FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human'").bind(site).bind(a).bind(b).fetch_one(pool).await?)
+    let sql = view.apply("SELECT count(*) FILTER(WHERE event_name='pageview'),count(DISTINCT visitor_id),count(DISTINCT session_id),count(*) FILTER(WHERE event_name<>'pageview') FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human'");
+    Ok(sqlx::query_as(&sql)
+        .bind(site)
+        .bind(a)
+        .bind(b)
+        .fetch_one(pool)
+        .await?)
 }
 fn metric(current: i64, previous: i64) -> Metric {
     Metric {
@@ -1886,18 +2241,16 @@ async fn overview(
     Query(q): Query<RangeQuery>,
 ) -> Result<Json<Overview>, ApiError> {
     require_site(&s.pool, u, site, false).await?;
-    let ((a, b, p), timezone) = bounds(&s.pool, site, q.from, q.to).await?;
-    let c = counts(&s.pool, site, a, b).await?;
-    let old = counts(&s.pool, site, p, a).await?;
-    let current_online: i64 = sqlx::query_scalar(
+    let ((a, b, _), timezone) = bounds(&s.pool, site, q.from, q.to).await?;
+    let (pa, pb, _) = compare_bounds(q.from, q.to, &timezone, q.compare, Utc::now())
+        .map_err(|message| ApiError::BadRequest(message.into()))?;
+    let view = q.traffic;
+    let current_online_sql = view.apply(
         "SELECT count(DISTINCT visitor_id) FROM events \
          WHERE site_id=$1 AND traffic_class='human' \
          AND occurred_at > now() - interval '5 minutes'",
-    )
-    .bind(site)
-    .fetch_one(&s.pool)
-    .await?;
-    let (bounce_rate, avg_duration_seconds): (f64, f64) = sqlx::query_as(
+    );
+    let session_stats_sql = view.apply(
         "SELECT \
          COALESCE(100.0 * count(*) FILTER (WHERE page_views=1) / NULLIF(count(*),0),0)::float8, \
          COALESCE(avg(duration_seconds),0)::float8 \
@@ -1909,34 +2262,89 @@ async fn overview(
            WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' \
            GROUP BY session_id \
          ) sessions WHERE page_views > 0",
-    )
-    .bind(site)
-    .bind(a)
-    .bind(b)
-    .fetch_one(&s.pool)
-    .await?;
-    let trend: Vec<TrendPoint> = sqlx::query_as(
-        "SELECT day::date date, \
+    );
+    // Daily rollups hold human counts only; other views group raw events by local day.
+    let trend_sql = if view == TrafficView::Human {
+        std::borrow::Cow::Borrowed(
+            "SELECT day::date date, \
          COALESCE(r.visitors,live.visitors,0)::bigint visitors, \
          COALESCE(r.page_views,live.page_views,0)::bigint page_views \
          FROM generate_series($2::date,$3::date,interval '1 day') day \
          LEFT JOIN daily_site_rollups r ON r.site_id=$1 AND r.metric_date=day::date \
          LEFT JOIN LATERAL ( \
-           SELECT count(DISTINCT visitor_id) FILTER(WHERE traffic_class='human') visitors, \
-             count(*) FILTER(WHERE traffic_class='human' AND event_name='pageview') page_views \
-           FROM events WHERE site_id=$1 AND occurred_at >= $5 AND occurred_at < $6 \
-             AND (occurred_at AT TIME ZONE $4)::date=day::date \
-         ) live ON r.site_id IS NULL \
+           SELECT count(DISTINCT visitor_id) visitors, \
+             count(*) FILTER(WHERE event_name='pageview') page_views \
+           FROM events WHERE r.site_id IS NULL AND site_id=$1 \
+             AND traffic_class='human' \
+             AND occurred_at >= GREATEST($5, (day::date::timestamp AT TIME ZONE $4)) \
+             AND occurred_at < LEAST($6, ((day::date + 1)::timestamp AT TIME ZONE $4)) \
+         ) live ON true \
          ORDER BY day",
-    )
-    .bind(site)
-    .bind(q.from)
-    .bind(q.to)
-    .bind(timezone)
-    .bind(a)
-    .bind(b)
-    .fetch_all(&s.pool)
-    .await?;
+        )
+    } else {
+        std::borrow::Cow::Owned(format!(
+            "SELECT day::date date, COALESCE(t.visitors,0)::bigint visitors, \
+             COALESCE(t.page_views,0)::bigint page_views \
+             FROM generate_series($2::date,$3::date,interval '1 day') day \
+             LEFT JOIN ( \
+               SELECT (occurred_at AT TIME ZONE $4)::date local_day, \
+                 count(DISTINCT visitor_id) visitors, \
+                 count(*) FILTER(WHERE event_name='pageview') page_views \
+               FROM events WHERE site_id=$1 AND occurred_at >= $5 AND occurred_at < $6 \
+                 AND {} GROUP BY 1 \
+             ) t ON t.local_day=day::date \
+             ORDER BY day",
+            view.predicate()
+        ))
+    };
+    let c_fut = counts(&s.pool, site, a, b, view);
+    let old_fut = counts(&s.pool, site, pa, pb, view);
+    let online_fut = async {
+        sqlx::query_scalar::<_, i64>(&current_online_sql)
+            .bind(site)
+            .fetch_one(&s.pool)
+            .await
+            .map_err(ApiError::from)
+    };
+    let session_fut = async {
+        sqlx::query_as::<_, (f64, f64)>(&session_stats_sql)
+            .bind(site)
+            .bind(a)
+            .bind(b)
+            .fetch_one(&s.pool)
+            .await
+            .map_err(ApiError::from)
+    };
+    let trend_fut = async {
+        sqlx::query_as::<_, TrendPoint>(&trend_sql)
+            .bind(site)
+            .bind(q.from)
+            .bind(q.to)
+            .bind(&timezone)
+            .bind(a)
+            .bind(b)
+            .fetch_all(&s.pool)
+            .await
+            .map_err(ApiError::from)
+    };
+    let hourly_fut = async {
+        if q.from == q.to {
+            let shift = compare_shift(q.from, q.to, q.compare);
+            Ok(Some(
+                hourly_trend(&s.pool, site, &timezone, shift, (a, b), view).await?,
+            ))
+        } else {
+            Ok(None)
+        }
+    };
+    let (c, old, current_online, (bounce_rate, avg_duration_seconds), trend, hourly) = tokio::try_join!(
+        c_fut,
+        old_fut,
+        online_fut,
+        session_fut,
+        trend_fut,
+        hourly_fut
+    )?;
     Ok(Json(Overview {
         views: metric(c.0, old.0),
         visitors: metric(c.1, old.1),
@@ -1946,7 +2354,387 @@ async fn overview(
         bounce_rate,
         avg_duration_seconds,
         trend,
+        hourly,
     }))
+}
+/// Visitors and page views per hour of a day, beside the hour starting at the same local
+/// clock time on its comparison day (see `hour_slots`).
+async fn hourly_trend(
+    pool: &PgPool,
+    site: Uuid,
+    timezone: &str,
+    shift: chrono::Days,
+    (a, b): (DateTime<Utc>, DateTime<Utc>),
+    view: TrafficView,
+) -> Result<Vec<HourPoint>, ApiError> {
+    let slots = hour_slots(timezone, a, b, shift)
+        .map_err(|message| ApiError::BadRequest(message.into()))?;
+    if slots.is_empty() {
+        return Ok(vec![]);
+    }
+    let hours: Vec<i32> = slots.iter().map(|slot| slot.hour).collect();
+    let starts: Vec<_> = slots.iter().map(|slot| slot.start).collect();
+    let ends: Vec<_> = slots.iter().map(|slot| slot.end).collect();
+    let prior_starts: Vec<_> = slots.iter().map(|slot| slot.prior_start).collect();
+    let prior_ends: Vec<_> = slots.iter().map(|slot| slot.prior_end).collect();
+    let min_a = *starts.iter().min().unwrap();
+    let max_b = *ends.iter().max().unwrap();
+    let min_pa = *prior_starts.iter().min().unwrap();
+    let max_pb = *prior_ends.iter().max().unwrap();
+    let mut points: Vec<HourPoint> = sqlx::query_as(&view.apply(
+        "WITH slots AS ( \
+           SELECT hour,a,b,pa,pb,n \
+           FROM unnest($2::int[],$3::timestamptz[],$4::timestamptz[],$5::timestamptz[],$6::timestamptz[]) \
+             WITH ORDINALITY s(hour,a,b,pa,pb,n) \
+         ), cur AS ( \
+           SELECT s.n, \
+             count(DISTINCT e.visitor_id) AS visitors, \
+             count(*) FILTER (WHERE e.event_name='pageview') AS page_views \
+           FROM slots s \
+           JOIN events e ON e.site_id=$1 AND traffic_class='human' \
+             AND e.occurred_at >= $7 AND e.occurred_at < $8 \
+             AND e.occurred_at >= s.a AND e.occurred_at < s.b \
+           GROUP BY s.n \
+         ), prev AS ( \
+           SELECT s.n, \
+             count(DISTINCT e.visitor_id) AS visitors, \
+             count(*) FILTER (WHERE e.event_name='pageview') AS page_views \
+           FROM slots s \
+           JOIN events e ON e.site_id=$1 AND traffic_class='human' \
+             AND e.occurred_at >= $9 AND e.occurred_at < $10 \
+             AND e.occurred_at >= s.pa AND e.occurred_at < s.pb \
+           GROUP BY s.n \
+         ) \
+         SELECT s.hour, \
+           COALESCE(cur.visitors,0)::bigint AS visitors, \
+           COALESCE(cur.page_views,0)::bigint AS page_views, \
+           COALESCE(prev.visitors,0)::bigint AS previous_visitors, \
+           COALESCE(prev.page_views,0)::bigint AS previous_page_views \
+         FROM slots s \
+         LEFT JOIN cur ON cur.n=s.n \
+         LEFT JOIN prev ON prev.n=s.n \
+         ORDER BY s.n",
+    ))
+    .bind(site)
+    .bind(&hours)
+    .bind(&starts)
+    .bind(&ends)
+    .bind(&prior_starts)
+    .bind(&prior_ends)
+    .bind(min_a)
+    .bind(max_b)
+    .bind(min_pa)
+    .bind(max_pb)
+    .fetch_all(pool)
+    .await?;
+    // Hours that have not started yet have no counts of their own.
+    let now = Utc::now();
+    for (point, start) in points.iter_mut().zip(&starts) {
+        if *start > now {
+            point.visitors = None;
+            point.page_views = None;
+        }
+    }
+    Ok(points)
+}
+/// How long a previous-period visitor count is reused. Matches the hourly rollup refresh so
+/// late-arriving events and retention pruning are picked up on the same cadence.
+const PREVIOUS_VISITORS_TTL: Duration = Duration::from_secs(3600);
+/// Prune expired previous-period entries once the cache grows past this many.
+const PREVIOUS_VISITORS_PRUNE_AT: usize = 4096;
+
+type SummaryRow = (Uuid, i64, i64, i64);
+/// A site and its previous period's start and end.
+type PreviousPeriodKey = (Uuid, DateTime<Utc>, DateTime<Utc>, TrafficView);
+type SessionRow = (Uuid, f64, f64);
+type SummaryTrendRow = (Uuid, chrono::NaiveDate, i64, i64);
+
+/// Overview cards for every site the user belongs to, in a handful of set-based queries
+/// rather than one overview request (and several raw scans) per site.
+async fn site_summaries(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Query(q): Query<RangeQuery>,
+) -> Result<Json<Vec<SiteSummary>>, ApiError> {
+    // Range checks do not depend on any site's timezone, so reject bad ranges up front.
+    date_bounds(q.from, q.to, "UTC").map_err(|message| ApiError::BadRequest(message.into()))?;
+    let sites: Vec<(Uuid, String)> = sqlx::query_as(
+        "SELECT s.id,s.timezone FROM sites s JOIN site_memberships m ON m.site_id=s.id \
+         WHERE m.user_id=$1 ORDER BY s.created_at",
+    )
+    .bind(u)
+    .fetch_all(&s.pool)
+    .await?;
+    let now = Instant::now();
+    let wall_now = Utc::now();
+    let view = q.traffic;
+    let (mut ids, mut starts, mut ends, mut zones) = (vec![], vec![], vec![], vec![]);
+    // Each site's comparison window: where its scan starts, where it ends, and the cache key.
+    let (mut prior_starts, mut prior_ends, mut prior_keys) = (vec![], vec![], vec![]);
+    let mut cached = std::collections::HashMap::new();
+    // A single day is also drawn hour by hour, in each site's own zone (as the overview does).
+    let single_day = q.from == q.to;
+    let mut day_hours: Vec<Vec<HourSlot>> = vec![];
+    for (id, timezone) in sites {
+        // Each site's range is its own local calendar days. A site whose timezone cannot place
+        // them (an unknown timezone) is left out, so its card alone shows unavailable.
+        let Ok((a, b, _)) = date_bounds(q.from, q.to, &timezone) else {
+            continue;
+        };
+        let Ok((pa, pb, _)) = compare_bounds(q.from, q.to, &timezone, q.compare, wall_now) else {
+            continue;
+        };
+        let hours = if single_day {
+            // Cards show no comparison day, so no shift: a clock gap on that day cannot matter.
+            let Ok(hours) = hour_slots(&timezone, a, b, chrono::Days::new(0)) else {
+                continue;
+            };
+            hours
+        } else {
+            vec![]
+        };
+        // Only a period that has fully ended is cached; a future range's "previous" can be live.
+        let cacheable = pb <= wall_now;
+        let prior_start = match s
+            .previous_visitors
+            .get(&(id, pa, pb, view))
+            .filter(|_| cacheable)
+        {
+            Some(entry) if now.duration_since(entry.0) < PREVIOUS_VISITORS_TTL => {
+                cached.insert(id, entry.1);
+                // An empty previous window, so the query skips rescanning that period.
+                pb
+            }
+            _ => pa,
+        };
+        ids.push(id);
+        starts.push(a);
+        ends.push(b);
+        prior_starts.push(prior_start);
+        prior_ends.push(pb);
+        prior_keys.push((pa, pb));
+        zones.push(timezone);
+        day_hours.push(hours);
+    }
+    if ids.is_empty() {
+        return Ok(Json(vec![]));
+    }
+    // Per-site DISTINCT subqueries hash-aggregate each site separately, several times faster
+    // than count(DISTINCT ...) FILTER over every site's rows at once.
+    let visitors_sql = view.apply(
+        "SELECT r.site_id, \
+           (SELECT count(*) FROM (SELECT DISTINCT visitor_id FROM events \
+             WHERE site_id=r.site_id AND traffic_class='human' \
+             AND occurred_at >= r.a AND occurred_at < r.b) v), \
+           (SELECT count(*) FROM (SELECT DISTINCT visitor_id FROM events \
+             WHERE site_id=r.site_id AND traffic_class='human' \
+             AND occurred_at >= r.pa AND occurred_at < r.pb) v), \
+           (SELECT count(*) FROM events WHERE site_id=r.site_id AND traffic_class='human' \
+             AND event_name='pageview' AND occurred_at >= r.a AND occurred_at < r.b) \
+         FROM unnest($1::uuid[],$2::timestamptz[],$3::timestamptz[],$4::timestamptz[],$5::timestamptz[]) \
+           r(site_id,a,b,pa,pb)",
+    );
+    let visitors = sqlx::query_as::<_, SummaryRow>(&visitors_sql)
+        .bind(&ids)
+        .bind(&starts)
+        .bind(&ends)
+        .bind(&prior_starts)
+        .bind(&prior_ends)
+        .fetch_all(&s.pool);
+    let sessions_sql = view.apply(
+        "SELECT r.site_id, \
+           COALESCE(100.0 * count(*) FILTER (WHERE page_views=1) / NULLIF(count(page_views),0),0)::float8, \
+           COALESCE(avg(duration_seconds),0)::float8 \
+         FROM unnest($1::uuid[],$2::timestamptz[],$3::timestamptz[]) r(site_id,a,b) \
+         LEFT JOIN LATERAL ( \
+           SELECT count(*) FILTER (WHERE event_name='pageview') page_views, \
+             EXTRACT(EPOCH FROM max(occurred_at)-min(occurred_at)) duration_seconds \
+           FROM events WHERE site_id=r.site_id AND traffic_class='human' \
+             AND occurred_at >= r.a AND occurred_at < r.b \
+           GROUP BY session_id \
+         ) sessions ON page_views > 0 \
+         GROUP BY r.site_id",
+    );
+    let sessions = sqlx::query_as::<_, SessionRow>(&sessions_sql)
+        .bind(&ids)
+        .bind(&starts)
+        .bind(&ends)
+        .fetch_all(&s.pool);
+    // Completed days come from daily_site_rollups; only days without a rollup row (today,
+    // or days the hourly refresh has not reached) read raw events. The rollup check sits
+    // inside the lateral so PostgreSQL skips the raw scan instead of discarding its result.
+    let trend_sql = if view == TrafficView::Human {
+        std::borrow::Cow::Borrowed(
+            "SELECT r.site_id, day::date, \
+           COALESCE(ru.visitors,live.visitors,0)::bigint, \
+           COALESCE(ru.page_views,live.page_views,0)::bigint \
+         FROM unnest($1::uuid[],$2::timestamptz[],$3::timestamptz[],$4::text[]) r(site_id,a,b,tz) \
+         CROSS JOIN generate_series($5::date,$6::date,interval '1 day') day \
+         LEFT JOIN daily_site_rollups ru ON ru.site_id=r.site_id AND ru.metric_date=day::date \
+         LEFT JOIN LATERAL ( \
+           SELECT count(DISTINCT visitor_id) visitors, \
+             count(*) FILTER(WHERE event_name='pageview') page_views \
+           FROM events WHERE ru.site_id IS NULL AND site_id=r.site_id \
+             AND traffic_class='human' \
+             AND occurred_at >= GREATEST(r.a, (day::date::timestamp AT TIME ZONE r.tz)) \
+             AND occurred_at < LEAST(r.b, ((day::date + 1)::timestamp AT TIME ZONE r.tz)) \
+         ) live ON true \
+         ORDER BY r.site_id, day",
+        )
+    } else {
+        // Rollups hold human counts only: group each site's raw events by its local day.
+        std::borrow::Cow::Owned(format!(
+            "SELECT r.site_id, day::date, COALESCE(t.visitors,0)::bigint, \
+               COALESCE(t.page_views,0)::bigint \
+             FROM unnest($1::uuid[],$2::timestamptz[],$3::timestamptz[],$4::text[]) r(site_id,a,b,tz) \
+             CROSS JOIN generate_series($5::date,$6::date,interval '1 day') day \
+             LEFT JOIN LATERAL ( \
+               SELECT count(DISTINCT visitor_id) visitors, \
+                 count(*) FILTER(WHERE event_name='pageview') page_views \
+               FROM events WHERE site_id=r.site_id AND {} \
+                 AND occurred_at >= GREATEST(r.a, (day::date::timestamp AT TIME ZONE r.tz)) \
+                 AND occurred_at < LEAST(r.b, ((day::date + 1)::timestamp AT TIME ZONE r.tz)) \
+             ) t ON true \
+             ORDER BY r.site_id, day",
+            view.predicate()
+        ))
+    };
+    let trend = sqlx::query_as::<_, SummaryTrendRow>(&trend_sql)
+        .bind(&ids)
+        .bind(&starts)
+        .bind(&ends)
+        .bind(&zones)
+        .bind(q.from)
+        .bind(q.to)
+        .fetch_all(&s.pool);
+    let online_sql = view.apply(
+        "SELECT site_id, count(DISTINCT visitor_id) FROM events \
+         WHERE site_id=ANY($1) AND traffic_class='human' \
+         AND occurred_at > now() - interval '5 minutes' GROUP BY site_id",
+    );
+    let online = sqlx::query_as::<_, (Uuid, i64)>(&online_sql)
+        .bind(&ids)
+        .fetch_all(&s.pool);
+    // Every site's hours that have started, in one query; later hours stay null.
+    let (mut hour_ids, mut hour_starts, mut hour_ends, mut hour_refs) =
+        (vec![], vec![], vec![], vec![]);
+    for (site_index, (&id, slots)) in ids.iter().zip(&day_hours).enumerate() {
+        for (slot_index, slot) in slots.iter().enumerate() {
+            if slot.start <= wall_now {
+                hour_ids.push(id);
+                hour_starts.push(slot.start);
+                hour_ends.push(slot.end);
+                hour_refs.push((site_index, slot_index));
+            }
+        }
+    }
+    let hourly_sql = view.apply(
+        "SELECT s.n, \
+           (SELECT count(*) FROM (SELECT DISTINCT visitor_id FROM events \
+             WHERE site_id=s.site_id AND traffic_class='human' \
+             AND occurred_at >= s.a AND occurred_at < s.b) v), \
+           (SELECT count(*) FROM events WHERE site_id=s.site_id AND traffic_class='human' \
+             AND event_name='pageview' AND occurred_at >= s.a AND occurred_at < s.b) \
+         FROM unnest($1::uuid[],$2::timestamptz[],$3::timestamptz[]) \
+           WITH ORDINALITY s(site_id,a,b,n)",
+    );
+    let hourly = async {
+        if hour_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        sqlx::query_as::<_, (i64, i64, i64)>(&hourly_sql)
+            .bind(&hour_ids)
+            .bind(&hour_starts)
+            .bind(&hour_ends)
+            .fetch_all(&s.pool)
+            .await
+    };
+    let (visitors, sessions, trend, online, hourly) =
+        tokio::try_join!(visitors, sessions, trend, online, hourly)?;
+
+    let mut visitors: std::collections::HashMap<_, _> = visitors
+        .into_iter()
+        .map(|(id, current, previous, views)| (id, (current, previous, views)))
+        .collect();
+    let mut sessions: std::collections::HashMap<_, _> = sessions
+        .into_iter()
+        .map(|(id, bounce, duration)| (id, (bounce, duration)))
+        .collect();
+    let online: std::collections::HashMap<_, _> = online.into_iter().collect();
+    let mut hours: Vec<Option<Vec<HourTotal>>> = day_hours
+        .iter()
+        .map(|slots| {
+            single_day.then(|| {
+                slots
+                    .iter()
+                    .map(|slot| HourTotal {
+                        hour: slot.hour,
+                        visitors: None,
+                        page_views: None,
+                    })
+                    .collect()
+            })
+        })
+        .collect();
+    for (ordinal, visitors, page_views) in hourly {
+        let Some(&(site_index, slot_index)) = usize::try_from(ordinal - 1)
+            .ok()
+            .and_then(|index| hour_refs.get(index))
+        else {
+            continue;
+        };
+        if let Some(point) = hours[site_index]
+            .as_mut()
+            .and_then(|points| points.get_mut(slot_index))
+        {
+            point.visitors = Some(visitors);
+            point.page_views = Some(page_views);
+        }
+    }
+    let mut trends: std::collections::HashMap<Uuid, Vec<TrendPoint>> =
+        std::collections::HashMap::new();
+    for (id, date, visitors, page_views) in trend {
+        trends.entry(id).or_default().push(TrendPoint {
+            date,
+            visitors,
+            page_views,
+        });
+    }
+    if s.previous_visitors.len() >= PREVIOUS_VISITORS_PRUNE_AT {
+        s.previous_visitors
+            .retain(|_, entry| now.duration_since(entry.0) < PREVIOUS_VISITORS_TTL);
+    }
+    let summaries = ids
+        .iter()
+        .zip(&prior_keys)
+        .zip(hours)
+        .map(|((&id, &(pa, pb)), hourly)| {
+            // Raw counts, like the single-site overview, so late events show up immediately.
+            let (current, scanned_previous, views) = visitors.remove(&id).unwrap_or_default();
+            let previous = match cached.get(&id) {
+                Some(&previous) => previous,
+                None if pb <= wall_now => {
+                    s.previous_visitors
+                        .insert((id, pa, pb, view), (now, scanned_previous));
+                    scanned_previous
+                }
+                None => scanned_previous,
+            };
+            let trend = trends.remove(&id).unwrap_or_default();
+            let (bounce_rate, avg_duration_seconds) = sessions.remove(&id).unwrap_or_default();
+            SiteSummary {
+                site_id: id,
+                views,
+                visitors: metric(current, previous),
+                current_online: online.get(&id).copied().unwrap_or_default(),
+                bounce_rate,
+                avg_duration_seconds,
+                trend,
+                hourly,
+            }
+        })
+        .collect();
+    Ok(Json(summaries))
 }
 async fn report(
     State(s): State<AppState>,
@@ -1974,7 +2762,7 @@ async fn report(
              FROM ranked WHERE rank=1 GROUP BY path ORDER BY views DESC LIMIT $4"
         );
         return Ok(Json(
-            sqlx::query_as(&sql)
+            sqlx::query_as(&q.traffic.apply(&sql))
                 .bind(site)
                 .bind(a)
                 .bind(b)
@@ -2028,7 +2816,7 @@ async fn report(
     };
     let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' {extra_filter} GROUP BY 1 ORDER BY views DESC LIMIT $4");
     Ok(Json(
-        sqlx::query_as(&sql)
+        sqlx::query_as(&q.traffic.apply(&sql))
             .bind(site)
             .bind(a)
             .bind(b)
@@ -2036,6 +2824,36 @@ async fn report(
             .fetch_all(&s.pool)
             .await?,
     ))
+}
+
+/// Events in a range that bot heuristics removed from visitor reports, by reason. Served by
+/// the small `bot_reason IS NOT NULL` partial index, so it is cheap beside the overview.
+async fn excluded_traffic(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, false).await?;
+    let ((a, b, _), _) = bounds(&s.pool, site, q.from, q.to).await?;
+    let rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT bot_reason,count(*)::bigint FROM events
+         WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND bot_reason IS NOT NULL
+         GROUP BY 1 ORDER BY 2 DESC,1",
+    )
+    .bind(site)
+    .bind(a)
+    .bind(b)
+    .fetch_all(&s.pool)
+    .await?;
+    let total: i64 = rows.iter().map(|(_, events)| events).sum();
+    Ok(Json(json!({
+        "total": total,
+        "byReason": rows
+            .into_iter()
+            .map(|(reason, events)| json!({"reason": reason, "events": events}))
+            .collect::<Vec<_>>(),
+    })))
 }
 
 async fn common_journeys(
@@ -2090,10 +2908,10 @@ async fn attribution(
              AND traffic_class='human'
            ORDER BY visitor_id,occurred_at
         ), conversions AS (
-           SELECT e.visitor_id,count(DISTINCT gc.id)::bigint conversions
+           SELECT gc.visitor_id,count(DISTINCT gc.id)::bigint conversions
            FROM goal_completions gc JOIN events e ON e.id=gc.event_id
-           WHERE e.site_id=$1 AND e.occurred_at >= $2 AND e.occurred_at < $3
-             AND e.traffic_class='human' GROUP BY e.visitor_id
+           WHERE gc.site_id=$1 AND gc.occurred_at >= $2 AND gc.occurred_at < $3
+             AND e.traffic_class='human' GROUP BY gc.visitor_id
         ), revenue AS (
            SELECT visitor_id,COALESCE(sum(revenue_amount),0)::float8 revenue
            FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
@@ -2135,12 +2953,18 @@ async fn anomalies(
     require_site(&s.pool, u, site, false).await?;
     let ((a, b, _), timezone) = bounds(&s.pool, site, q.from, q.to).await?;
     let rows: Vec<(chrono::NaiveDate, i64)> = sqlx::query_as(
-        "SELECT day::date,count(events.id)::bigint
+        "SELECT day::date, COALESCE(r.page_views, live.page_views, 0)::bigint
          FROM generate_series($5::date,$6::date,interval '1 day') day
-         LEFT JOIN events ON site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-           AND (occurred_at AT TIME ZONE $4)::date=day::date
-           AND traffic_class='human' AND event_name='pageview'
-         GROUP BY day ORDER BY day",
+         LEFT JOIN daily_site_rollups r ON r.site_id=$1 AND r.metric_date=day::date
+         LEFT JOIN LATERAL (
+           SELECT count(*) AS page_views
+           FROM events
+           WHERE r.site_id IS NULL AND site_id=$1
+             AND traffic_class='human' AND event_name='pageview'
+             AND occurred_at >= GREATEST($2, (day::date::timestamp AT TIME ZONE $4))
+             AND occurred_at < LEAST($3, ((day::date + 1)::timestamp AT TIME ZONE $4))
+         ) live ON true
+         ORDER BY day",
     )
     .bind(site)
     .bind(a)
@@ -2685,6 +3509,8 @@ async fn connect_search_console(
 struct GoogleTokenResponse {
     access_token: String,
     refresh_token: Option<String>,
+    #[serde(default)]
+    scope: String,
 }
 
 #[derive(Deserialize)]
@@ -2698,6 +3524,8 @@ struct GoogleSitesResponse {
 #[serde(rename_all = "camelCase")]
 struct GoogleSiteEntry {
     site_url: String,
+    #[serde(default)]
+    permission_level: String,
 }
 
 async fn google_token_request(
@@ -2744,7 +3572,7 @@ async fn search_console_callback(
 ) -> Result<Redirect, ApiError> {
     let config = search_console_config(&s)?;
     let state_row: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "DELETE FROM oauth_states WHERE state_hash=$1 AND expires_at>now()
+        "DELETE FROM oauth_states WHERE state_hash=$1 AND expires_at>now() AND provider='google'
          RETURNING user_id,site_id",
     )
     .bind(state_hash(&q.state))
@@ -2762,6 +3590,13 @@ async fn search_console_callback(
         ],
     )
     .await?;
+    let missing = missing_scopes(&tokens.scope);
+    if !missing.is_empty() {
+        tracing::warn!(?missing, "Search Console connect lacks requested scopes");
+        return Err(ApiError::BadRequest(
+            "Google did not grant every requested permission. Connect Search Console again and allow all permissions so Slimlytics can add and verify properties.".into(),
+        ));
+    }
     let refresh_token = tokens
         .refresh_token
         .ok_or_else(|| ApiError::BadRequest("Google did not return an offline token".into()))?;
@@ -2787,11 +3622,12 @@ async fn search_console_callback(
         .bind(site)
         .fetch_one(&s.pool)
         .await?;
-    let property_urls: Vec<String> = sites
-        .site_entry
-        .into_iter()
-        .map(|entry| entry.site_url)
-        .collect();
+    let property_urls = verified_property_urls(
+        sites
+            .site_entry
+            .into_iter()
+            .map(|entry| (entry.site_url, entry.permission_level)),
+    );
     let property = preferred_property(&domain, &property_urls);
     let encrypted =
         encrypt_token(&config.encryption_key, &refresh_token).map_err(|_| ApiError::Internal)?;
@@ -2827,6 +3663,95 @@ async fn search_console_callback(
         )
         .append_pair("site", &site.to_string());
     Ok(Redirect::to(return_url.as_str()))
+}
+
+pub async fn refresh_connected_search_console(state: &AppState) -> (usize, usize) {
+    if state.search_console.is_none() {
+        return (0, 0);
+    }
+    let (from, to) = refresh_date_range(Utc::now());
+    let integrations: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT site_id,connected_by FROM search_console_integrations WHERE property_url IS NOT NULL",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, "could not list connected Search Console integrations");
+        Vec::new()
+    });
+    let mut succeeded = 0;
+    let mut failed = 0;
+    for (site, user) in integrations {
+        match sync_search_console(
+            State(state.clone()),
+            CurrentUser(user),
+            Path(site),
+            Query(RangeQuery {
+                from,
+                to,
+                compare: Default::default(),
+                traffic: Default::default(),
+            }),
+        )
+        .await
+        {
+            Ok(_) => succeeded += 1,
+            Err(error) => {
+                failed += 1;
+                tracing::warn!(%site, %error, "scheduled Search Console refresh failed");
+                if let Err(update_error) = sqlx::query(
+                    "UPDATE search_console_integrations
+                     SET last_error=$2,updated_at=now() WHERE site_id=$1",
+                )
+                .bind(site)
+                .bind("Scheduled refresh failed; reconnect the integration if this persists")
+                .execute(&state.pool)
+                .await
+                {
+                    tracing::error!(%site, %update_error, "could not persist Search Console refresh failure");
+                }
+            }
+        }
+    }
+    (succeeded, failed)
+}
+
+pub async fn refresh_connected_bing(state: &AppState) -> (usize, usize) {
+    if state.bing.is_none() {
+        return (0, 0);
+    }
+    let integrations: Vec<(Uuid, Uuid)> = sqlx::query_as(
+        "SELECT site_id,connected_by FROM bing_webmaster_integrations WHERE site_url IS NOT NULL",
+    )
+    .fetch_all(&state.pool)
+    .await
+    .unwrap_or_else(|error| {
+        tracing::error!(%error, "could not list connected Bing Webmaster integrations");
+        Vec::new()
+    });
+    let mut succeeded = 0;
+    let mut failed = 0;
+    for (site, user) in integrations {
+        match sync_bing(State(state.clone()), CurrentUser(user), Path(site)).await {
+            Ok(_) => succeeded += 1,
+            Err(error) => {
+                failed += 1;
+                tracing::warn!(%site, %error, "scheduled Bing Webmaster refresh failed");
+                if let Err(update_error) = sqlx::query(
+                    "UPDATE bing_webmaster_integrations
+                     SET last_error=$2,updated_at=now() WHERE site_id=$1",
+                )
+                .bind(site)
+                .bind("Scheduled refresh failed; reconnect the integration if this persists")
+                .execute(&state.pool)
+                .await
+                {
+                    tracing::error!(%site, %update_error, "could not persist Bing refresh failure");
+                }
+            }
+        }
+    }
+    (succeeded, failed)
 }
 
 async fn search_console_status(
@@ -2888,6 +3813,177 @@ async fn refresh_google_access_token(
     )
     .await?
     .access_token)
+}
+
+/// The site's domain, a fresh Google access token for its Search Console connection, and the
+/// stored token ciphertext, which identifies that connection (each connect re-encrypts it).
+async fn search_console_access(
+    state: &AppState,
+    site: Uuid,
+) -> Result<(String, String, String), ApiError> {
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT s.domain,i.refresh_token_encrypted
+         FROM search_console_integrations i JOIN sites s ON s.id=i.site_id WHERE i.site_id=$1",
+    )
+    .bind(site)
+    .fetch_optional(&state.pool)
+    .await?;
+    let (domain, encrypted) =
+        row.ok_or_else(|| ApiError::BadRequest("Connect Search Console first".into()))?;
+    let access_token = refresh_google_access_token(state, &encrypted).await?;
+    Ok((domain, access_token, encrypted))
+}
+
+/// Maps a rejected Google API call to a message the user can act on. A 403 can mean a missing
+/// grant (e.g. a read-only connection from before Slimlytics added properties) or a disabled API.
+async fn google_api_response(
+    result: Result<reqwest::Response, reqwest::Error>,
+    action: &str,
+    rejected: &str,
+) -> Result<reqwest::Response, ApiError> {
+    let response = result.map_err(|error| {
+        tracing::warn!(%error, action, "Google API request failed");
+        ApiError::Internal
+    })?;
+    let status = response.status();
+    if status.is_success() {
+        return Ok(response);
+    }
+    let body = response.text().await.unwrap_or_default();
+    tracing::warn!(%status, action, body, "Google API request rejected");
+    Err(ApiError::BadRequest(if status == StatusCode::FORBIDDEN {
+        forbidden_message(&body)
+    } else {
+        rejected.into()
+    }))
+}
+
+#[derive(Deserialize)]
+struct GoogleVerificationToken {
+    token: String,
+}
+
+#[axum::debug_handler]
+async fn add_search_console_property(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, true).await?;
+    let (domain, access_token, connection) = search_console_access(&s, site).await?;
+    let property = domain_property(&domain);
+    google_api_response(
+        s.http
+            .put(site_resource_url(&property))
+            .bearer_auth(&access_token)
+            .header(header::CONTENT_LENGTH, "0")
+            .send()
+            .await,
+        "add property",
+        "Google Search Console did not accept the property",
+    )
+    .await?;
+    let verification: GoogleVerificationToken = google_api_response(
+        s.http
+            .post("https://www.googleapis.com/siteVerification/v1/token")
+            .bearer_auth(&access_token)
+            .json(&verification_request(&domain))
+            .send()
+            .await,
+        "verification token",
+        "Google did not issue a verification token",
+    )
+    .await?
+    .json()
+    .await
+    .map_err(|_| ApiError::Internal)?;
+    sqlx::query(
+        "UPDATE search_console_integrations
+         SET last_error='Add the DNS TXT record, then verify the property',updated_at=now()
+         WHERE site_id=$1 AND property_url IS NULL",
+    )
+    .bind(site)
+    .execute(&s.pool)
+    .await?;
+    // Publish under the site and connection locks (the order connect, sync, and domain changes
+    // use): a disconnect, reconnect, or domain change waits until the record is written, and
+    // one that came first means the old account's token must not reach DNS.
+    let mut tx = s.pool.begin().await?;
+    let current_domain: Option<String> =
+        sqlx::query_scalar("SELECT domain FROM sites WHERE id=$1 FOR SHARE")
+            .bind(site)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let current_connection: Option<String> = sqlx::query_scalar(
+        "SELECT refresh_token_encrypted FROM search_console_integrations
+         WHERE site_id=$1 FOR UPDATE",
+    )
+    .bind(site)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if current_domain.as_deref() != Some(domain.as_str())
+        || current_connection.as_deref() != Some(connection.as_str())
+    {
+        return Err(ApiError::BadRequest(
+            "Search Console was reconnected or the site changed while adding the property; try again"
+                .into(),
+        ));
+    }
+    let automation =
+        porkbun_add_record(&s, &mut tx, u, &domain, &domain, "TXT", &verification.token).await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "propertyUrl":property,
+        "verificationMethod":"DNS_TXT",
+        "dnsRecord":{"type":"TXT","name":domain,"value":verification.token},
+        "dnsAutomation":automation
+    })))
+}
+
+#[axum::debug_handler]
+async fn verify_search_console_property(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, true).await?;
+    let (domain, access_token, connection) = search_console_access(&s, site).await?;
+    let request = verification_request(&domain);
+    google_api_response(
+        s.http
+            .post("https://www.googleapis.com/siteVerification/v1/webResource")
+            .query(&[("verificationMethod", "DNS_TXT")])
+            .bearer_auth(&access_token)
+            .json(&json!({"site":request["site"]}))
+            .send()
+            .await,
+        "verify property",
+        "Google could not find the DNS TXT record yet. DNS changes can take a while to appear; try again shortly.",
+    )
+    .await?;
+    let property = domain_property(&domain);
+    // Only the connection that was verified may take the property: a disconnect, reconnect, or
+    // domain change while Google was checking leaves it untouched.
+    let updated = sqlx::query(
+        "UPDATE search_console_integrations i
+         SET property_url=$2,last_error=NULL,updated_at=now()
+         FROM sites s
+         WHERE i.site_id=$1 AND s.id=i.site_id AND i.refresh_token_encrypted=$3 AND s.domain=$4",
+    )
+    .bind(site)
+    .bind(&property)
+    .bind(&connection)
+    .bind(&domain)
+    .execute(&s.pool)
+    .await?
+    .rows_affected();
+    if updated == 0 {
+        return Err(ApiError::BadRequest(
+            "Search Console was reconnected or the site changed during verification; verify again"
+                .into(),
+        ));
+    }
+    Ok(Json(json!({"propertyUrl":property,"verified":true})))
 }
 
 #[derive(Deserialize)]
@@ -3052,6 +4148,1291 @@ async fn search_console_report(
     ))
 }
 
+fn porkbun_config(state: &AppState) -> Result<&PorkbunConfig, ApiError> {
+    state.porkbun.as_deref().ok_or_else(|| {
+        ApiError::BadRequest("Porkbun DNS automation is not configured on this deployment".into())
+    })
+}
+
+/// A Porkbun API call's outcome: the parsed body on success, or Porkbun's error code and a
+/// message safe to show (both keys redacted). Response bodies are never logged.
+async fn porkbun_call(
+    state: &AppState,
+    config: &PorkbunConfig,
+    path: &str,
+    keys: (&str, &str),
+    mut body: Value,
+) -> Result<Value, (String, String)> {
+    body["apikey"] = json!(keys.0);
+    body["secretapikey"] = json!(keys.1);
+    let response = state
+        .http
+        .post(format!("{}/{path}", config.api_base.trim_end_matches('/')))
+        .json(&body)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|error| {
+            tracing::warn!(error = %error.without_url(), path, "Porkbun request failed");
+            (
+                "UNREACHABLE".to_string(),
+                "Porkbun could not be reached".to_string(),
+            )
+        })?;
+    let status = response.status();
+    let value: Value = response.json().await.unwrap_or(Value::Null);
+    if status.is_success() && value["status"] == "SUCCESS" {
+        return Ok(value);
+    }
+    let code = value["code"].as_str().unwrap_or("ERROR").to_string();
+    tracing::warn!(%status, path, code, "Porkbun request rejected");
+    let message = value["message"]
+        .as_str()
+        .unwrap_or("Porkbun rejected the request")
+        .replace(keys.0, "[redacted]")
+        .replace(keys.1, "[redacted]");
+    Err((code, message))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PorkbunKeysInput {
+    api_key: String,
+    secret_api_key: String,
+}
+
+async fn porkbun_status(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+) -> Result<Json<Value>, ApiError> {
+    let hint: Option<String> =
+        sqlx::query_scalar("SELECT api_key_hint FROM porkbun_credentials WHERE user_id=$1")
+            .bind(u)
+            .fetch_optional(&s.pool)
+            .await?;
+    Ok(Json(json!({
+        "configured":s.porkbun.is_some(),"connected":hint.is_some(),"apiKeyHint":hint
+    })))
+}
+
+/// Checks the keys with Porkbun's ping and stores them encrypted for this user.
+async fn save_porkbun(
+    State(s): State<AppState>,
+    SessionUser(u): SessionUser,
+    Json(input): Json<PorkbunKeysInput>,
+) -> Result<Json<Value>, ApiError> {
+    let config = porkbun_config(&s)?;
+    let (api_key, secret) = (input.api_key.trim(), input.secret_api_key.trim());
+    if api_key.is_empty() || secret.is_empty() || api_key.len() > 200 || secret.len() > 200 {
+        return Err(ApiError::BadRequest(
+            "Enter your Porkbun API key and secret key".into(),
+        ));
+    }
+    porkbun_call(&s, config, "ping", (api_key, secret), json!({}))
+        .await
+        .map_err(|(_, message)| ApiError::BadRequest(format!("Porkbun: {message}")))?;
+    let encrypt =
+        |value: &str| encrypt_token(&config.encryption_key, value).map_err(|_| ApiError::Internal);
+    let hint = key_hint(api_key);
+    sqlx::query(
+        "INSERT INTO porkbun_credentials(user_id,api_key_encrypted,secret_key_encrypted,api_key_hint)
+         VALUES($1,$2,$3,$4)
+         ON CONFLICT(user_id) DO UPDATE SET api_key_encrypted=EXCLUDED.api_key_encrypted,
+           secret_key_encrypted=EXCLUDED.secret_key_encrypted,
+           api_key_hint=EXCLUDED.api_key_hint,updated_at=now()",
+    )
+    .bind(u)
+    .bind(encrypt(api_key)?)
+    .bind(encrypt(secret)?)
+    .bind(&hint)
+    .execute(&s.pool)
+    .await?;
+    Ok(Json(
+        json!({"configured":true,"connected":true,"apiKeyHint":hint}),
+    ))
+}
+
+async fn delete_porkbun(
+    State(s): State<AppState>,
+    SessionUser(u): SessionUser,
+) -> Result<StatusCode, ApiError> {
+    sqlx::query("DELETE FROM porkbun_credentials WHERE user_id=$1")
+        .bind(u)
+        .execute(&s.pool)
+        .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Creates a verification record with the requesting user's Porkbun keys, in the longest zone of
+/// theirs that holds `fqdn`. Returns `None` when the user has not connected Porkbun, else
+/// `{provider, status: created|exists|failed, message?}`. Never fails the caller: a failure is
+/// reported so the user can add the record by hand.
+async fn porkbun_add_record(
+    state: &AppState,
+    // The caller's transaction, which holds the site and connection locks: the keys are read
+    // (and share-locked) on it, so disconnecting or replacing them waits for this write, and
+    // no second pooled connection is needed while those locks are held.
+    conn: &mut sqlx::PgConnection,
+    user: Uuid,
+    site_domain: &str,
+    fqdn: &str,
+    record_type: &str,
+    content: &str,
+) -> Result<Option<Value>, ApiError> {
+    let Some(config) = state.porkbun.as_deref() else {
+        return Ok(None);
+    };
+    let row: Option<(String, String)> = sqlx::query_as(
+        "SELECT api_key_encrypted,secret_key_encrypted FROM porkbun_credentials
+         WHERE user_id=$1 FOR SHARE",
+    )
+    .bind(user)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((key, secret)) = row else {
+        return Ok(None);
+    };
+    let failed = |message: String| {
+        Ok(Some(
+            json!({"provider":"porkbun","status":"failed","message":message}),
+        ))
+    };
+    // Unreadable keys (e.g. a rotated integration key) must not cost the user the manual record.
+    let (key, secret) = match (
+        decrypt_token(&config.encryption_key, &key),
+        decrypt_token(&config.encryption_key, &secret),
+    ) {
+        (Ok(key), Ok(secret)) => (key, secret),
+        _ => {
+            tracing::error!("stored Porkbun keys could not be decrypted");
+            return failed(
+                "Your saved Porkbun keys can't be read. Enter them again in your account.".into(),
+            );
+        }
+    };
+    let keys = (key.as_str(), secret.as_str());
+    // The zone is the longest of the site domain's parents that this Porkbun account holds; a
+    // record name never sits above the site's own domain. The account is listed once, page by
+    // page (Porkbun returns up to 1000 domains per page).
+    let mut held = std::collections::HashSet::new();
+    let mut start = 0_usize;
+    loop {
+        let page = match porkbun_call(
+            state,
+            config,
+            "domain/listAll",
+            keys,
+            json!({"start":start}),
+        )
+        .await
+        {
+            Ok(value) => value["domains"].as_array().cloned().unwrap_or_default(),
+            Err((_, message)) => return failed(message),
+        };
+        held.extend(
+            page.iter()
+                .filter_map(|entry| entry["domain"].as_str())
+                .map(str::to_ascii_lowercase),
+        );
+        // A short page is the last; the cap bounds a misbehaving API.
+        if page.len() < 1000 || start >= 50_000 {
+            break;
+        }
+        start += page.len();
+    }
+    let zone = zone_candidates(site_domain)
+        .into_iter()
+        .find(|candidate| held.contains(candidate));
+    let Some(zone) = zone else {
+        return failed(format!("{site_domain} is not in your Porkbun account"));
+    };
+    // A record in Porkbun's zone is only public if Porkbun serves the domain's DNS; if that
+    // can't be confirmed, nothing is created and the user gets the manual record.
+    let servers: Vec<String> = match porkbun_call(
+        state,
+        config,
+        &format!("domain/getNs/{zone}"),
+        keys,
+        json!({}),
+    )
+    .await
+    {
+        Ok(value) => value["ns"]
+            .as_array()
+            .map(|list| {
+                list.iter()
+                    .filter_map(Value::as_str)
+                    .map(|ns| ns.trim_end_matches('.').to_ascii_lowercase())
+                    .collect()
+            })
+            .unwrap_or_default(),
+        Err((_, message)) => {
+            return failed(format!(
+                "Couldn't check which DNS provider serves {zone}: {message}"
+            ))
+        }
+    };
+    if servers.is_empty() {
+        return failed(format!("Couldn't check which DNS provider serves {zone}"));
+    }
+    if !servers.iter().all(|ns| ns.ends_with(".porkbun.com")) {
+        return failed(format!(
+            "{zone} uses nameservers outside Porkbun ({}), so add the record with that DNS provider",
+            servers.join(", ")
+        ));
+    }
+    let Some(name) = relative_name(fqdn, &zone) else {
+        return failed(format!("{fqdn} is outside {zone}"));
+    };
+    // A subdomain delegated elsewhere (NS records in this zone at or above the record name)
+    // is answered by that other provider, so a record written here would never be seen.
+    let labels: Vec<&str> = name.split('.').filter(|label| !label.is_empty()).collect();
+    for start in 0..labels.len() {
+        let delegated_name = labels[start..].join(".");
+        match porkbun_call(
+            state,
+            config,
+            &format!("dns/retrieveByNameType/{zone}/NS/{delegated_name}"),
+            keys,
+            json!({}),
+        )
+        .await
+        {
+            Ok(value)
+                if value["records"]
+                    .as_array()
+                    .is_some_and(|list| !list.is_empty()) =>
+            {
+                return failed(format!(
+                    "{delegated_name}.{zone} is delegated to other nameservers, so add the record with that DNS provider"
+                ));
+            }
+            Ok(_) => {}
+            Err((_, message)) => {
+                return failed(format!(
+                    "Couldn't check DNS delegation in {zone}: {message}"
+                ))
+            }
+        }
+    }
+    // Look before creating, so a record already in place counts as done.
+    let records = match porkbun_call(
+        state,
+        config,
+        &format!("dns/retrieveByNameType/{zone}/{record_type}/{name}"),
+        keys,
+        json!({}),
+    )
+    .await
+    {
+        Ok(value) => value["records"].as_array().cloned().unwrap_or_default(),
+        Err((code, message)) => {
+            return failed(if code == "API_ACCESS_DISABLED" {
+                format!("API access is off for {zone} in Porkbun. Turn it on in Porkbun's domain management, then try again.")
+            } else {
+                message
+            })
+        }
+    };
+    let same = |record: &Value| {
+        record["content"]
+            .as_str()
+            // TXT values may come back quoted and are case-sensitive (Google's tokens are);
+            // CNAME targets are host names, compared without case or a trailing dot.
+            .is_some_and(|value| {
+                if record_type == "TXT" {
+                    value.trim_matches('"') == content
+                } else {
+                    value.trim_end_matches('.').eq_ignore_ascii_case(content)
+                }
+            })
+    };
+    if records.iter().any(same) {
+        return Ok(Some(
+            json!({"provider":"porkbun","status":"exists","zone":zone}),
+        ));
+    }
+    match porkbun_call(
+        state,
+        config,
+        &format!("dns/create/{zone}"),
+        keys,
+        json!({"name":name,"type":record_type,"content":content,"ttl":600}),
+    )
+    .await
+    {
+        Ok(_) => Ok(Some(
+            json!({"provider":"porkbun","status":"created","zone":zone}),
+        )),
+        Err((code, _)) if code == "DUPLICATE_RECORD" => Ok(Some(
+            json!({"provider":"porkbun","status":"exists","zone":zone}),
+        )),
+        Err((code, message)) => failed(if code == "API_ACCESS_DISABLED" {
+            format!("API access is off for {zone} in Porkbun. Turn it on in Porkbun's domain management, then try again.")
+        } else {
+            message
+        }),
+    }
+}
+
+fn bing_config(state: &AppState) -> Result<&BingConfig, ApiError> {
+    state.bing.as_deref().ok_or_else(|| {
+        ApiError::BadRequest("Bing Webmaster Tools integration is not configured".into())
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BingConnectRequest {
+    api_key: String,
+}
+
+#[derive(Deserialize)]
+struct BingResponse<T> {
+    // Required: a success without `d` is malformed and must not wipe the cache as "no data".
+    // (AddSite answers `{"d":null}`, which a `Value` accepts.)
+    d: T,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct BingSite {
+    url: String,
+    #[serde(default)]
+    is_verified: bool,
+    #[serde(default)]
+    authentication_code: Option<String>,
+    #[serde(default)]
+    dns_verification_code: Option<String>,
+}
+
+/// A row of GetQueryStats or GetPageStats; for pages, `query` holds the page URL.
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct BingStatsRow {
+    query: String,
+    date: String,
+    clicks: f64,
+    impressions: f64,
+    #[serde(default)]
+    avg_impression_position: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct BingTrafficRow {
+    date: String,
+    clicks: f64,
+    impressions: f64,
+}
+
+/// Calls a Bing Webmaster API method, turning a rejection into a message the user can act on.
+/// With a `body` the call is a JSON POST; otherwise a GET with the site as a query parameter.
+async fn bing_request<T: serde::de::DeserializeOwned>(
+    state: &AppState,
+    config: &BingConfig,
+    method: &str,
+    credential: &BingCredential<'_>,
+    site_url: Option<&str>,
+    body: Option<Value>,
+) -> Result<T, ApiError> {
+    let url = match credential {
+        BingCredential::ApiKey(key) => api_url(&config.api_base, method, key, site_url),
+        BingCredential::Bearer(_) => method_url(&config.api_base, method, site_url).into(),
+    };
+    let mut request = match &body {
+        Some(body) => state.http.post(url).json(body),
+        None => state.http.get(url),
+    };
+    if let BingCredential::Bearer(token) = credential {
+        request = request.bearer_auth(token);
+    }
+    let response = request
+        // Bound how long connect and sync can hang (and keep the site's controls disabled).
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|error| {
+            // The URL may carry the API key, so it must never reach the logs.
+            let error = error.without_url();
+            tracing::warn!(%error, method, "Bing Webmaster request failed");
+            ApiError::Internal
+        })?;
+    let status = response.status();
+    if !status.is_success() {
+        // The raw body may echo the request URL and its key in any encoding, so it is never
+        // logged; only Bing's decoded message, redacted, is logged and shown.
+        let body = response.text().await.unwrap_or_default();
+        let message = bing_error_message(&body, credential.secret());
+        tracing::warn!(%status, method, message, "Bing Webmaster request rejected");
+        return Err(ApiError::BadRequest(match message {
+            Some(message) => format!("Bing Webmaster Tools rejected the request: {message}"),
+            None => "Bing Webmaster Tools rejected the request. Check the connection.".into(),
+        }));
+    }
+    Ok(response
+        .json::<BingResponse<T>>()
+        .await
+        .map_err(|error| {
+            let error = error.without_url();
+            tracing::warn!(%error, method, "invalid Bing Webmaster response");
+            ApiError::Internal
+        })?
+        .d)
+}
+
+#[derive(Deserialize)]
+struct BingTokenResponse {
+    access_token: String,
+    refresh_token: Option<String>,
+}
+
+/// Calls Bing's OAuth token endpoint (authorization code or refresh token grant).
+async fn bing_token_request(
+    state: &AppState,
+    oauth: &BingOAuthConfig,
+    parameters: &[(&str, &str)],
+) -> Result<BingTokenResponse, ApiError> {
+    let mut form = vec![
+        ("client_id", oauth.client_id.as_str()),
+        ("client_secret", oauth.client_secret.as_str()),
+    ];
+    form.extend_from_slice(parameters);
+    let response = state
+        .http
+        .post(bing_token_url(oauth))
+        .form(&form)
+        .timeout(Duration::from_secs(30))
+        .send()
+        .await
+        .map_err(|error| {
+            tracing::warn!(error = %error.without_url(), "Bing token request failed");
+            ApiError::Internal
+        })?;
+    if !response.status().is_success() {
+        // The body is not logged: it could echo the code or tokens.
+        tracing::warn!(status = %response.status(), "Bing token request rejected");
+        return Err(ApiError::BadRequest(
+            "Bing did not accept the sign-in. Connect Bing Webmaster Tools again.".into(),
+        ));
+    }
+    response.json().await.map_err(|_| {
+        tracing::warn!("invalid Bing token response");
+        ApiError::Internal
+    })
+}
+
+/// A Bing connection, ready to make API calls.
+struct BingConnection {
+    connection_id: Uuid,
+    site_url: Option<String>,
+    domain: String,
+    oauth: bool,
+    /// The API key, or a fresh OAuth access token.
+    secret: String,
+}
+
+impl BingConnection {
+    fn credential(&self) -> BingCredential<'_> {
+        if self.oauth {
+            BingCredential::Bearer(&self.secret)
+        } else {
+            BingCredential::ApiKey(&self.secret)
+        }
+    }
+}
+
+/// Exchanges a connection's stored refresh token for an access token, saving a rotated refresh
+/// token in the same transaction.
+async fn refresh_bing_token(
+    state: AppState,
+    encryption_key: [u8; 32],
+    client: BingOAuthConfig,
+    site: Uuid,
+    connection_id: Uuid,
+) -> Result<String, ApiError> {
+    // One refresh at a time per site: if Bing rotates refresh tokens, a concurrent exchange of
+    // the same token could invalidate the other or save an older token over a newer one. The
+    // token is re-read under the lock, so a waiting refresh uses the one just saved.
+    let mut tx = state.pool.begin().await?;
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtextextended('bing-refresh:' || $1::uuid::text, 0))",
+    )
+    .bind(site)
+    .execute(&mut *tx)
+    .await?;
+    let current: Option<String> = sqlx::query_scalar(
+        "SELECT api_key_encrypted FROM bing_webmaster_integrations
+         WHERE site_id=$1 AND connection_id=$2",
+    )
+    .bind(site)
+    .bind(connection_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let current = current.ok_or_else(|| {
+        ApiError::BadRequest(
+            "Bing Webmaster Tools was reconnected or disconnected; try again".into(),
+        )
+    })?;
+    let refresh = decrypt_token(&encryption_key, &current).map_err(|error| {
+        tracing::error!(
+            error,
+            "stored Bing Webmaster credential could not be decrypted"
+        );
+        ApiError::Internal
+    })?;
+    let tokens = bing_token_request(
+        &state,
+        &client,
+        &[("grant_type", "refresh_token"), ("refresh_token", &refresh)],
+    )
+    .await?;
+    if let Some(rotated) = tokens.refresh_token.filter(|token| *token != refresh) {
+        let encrypted = encrypt_token(&encryption_key, &rotated).map_err(|_| ApiError::Internal)?;
+        sqlx::query(
+            "UPDATE bing_webmaster_integrations SET api_key_encrypted=$3,updated_at=now()
+             WHERE site_id=$1 AND connection_id=$2",
+        )
+        .bind(site)
+        .bind(connection_id)
+        .bind(encrypted)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
+    Ok(tokens.access_token)
+}
+
+/// Loads a site's Bing connection, decrypting the API key or exchanging the stored refresh token
+/// for an access token (saving a rotated refresh token for this same connection).
+async fn bing_connection(
+    state: &AppState,
+    config: &BingConfig,
+    site: Uuid,
+) -> Result<BingConnection, ApiError> {
+    let row: Option<(Uuid, Option<String>, String, String, String)> = sqlx::query_as(
+        "SELECT i.connection_id,i.site_url,s.domain,i.auth_kind,i.api_key_encrypted
+         FROM bing_webmaster_integrations i JOIN sites s ON s.id=i.site_id WHERE i.site_id=$1",
+    )
+    .bind(site)
+    .fetch_optional(&state.pool)
+    .await?;
+    let (connection_id, site_url, domain, auth_kind, encrypted) =
+        row.ok_or_else(|| ApiError::BadRequest("Connect Bing Webmaster Tools first".into()))?;
+    let stored = decrypt_token(&config.encryption_key, &encrypted).map_err(|error| {
+        tracing::error!(
+            error,
+            "stored Bing Webmaster credential could not be decrypted"
+        );
+        ApiError::Internal
+    })?;
+    let oauth = auth_kind == "oauth";
+    let secret = if oauth {
+        let client = config.oauth.as_ref().ok_or_else(|| {
+            ApiError::BadRequest(
+                "Bing sign-in is no longer configured on this deployment; connect with an API key"
+                    .into(),
+            )
+        })?;
+        // Spawned, so a client that disconnects mid-refresh cannot cancel it between Bing
+        // rotating the refresh token and Slimlytics saving the new one.
+        tokio::spawn(refresh_bing_token(
+            state.clone(),
+            config.encryption_key,
+            client.clone(),
+            site,
+            connection_id,
+        ))
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "Bing token refresh task failed");
+            ApiError::Internal
+        })??
+    } else {
+        stored
+    };
+    Ok(BingConnection {
+        connection_id,
+        site_url,
+        domain,
+        oauth,
+        secret,
+    })
+}
+
+async fn bing_status(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, false).await?;
+    let configured = s.bing.is_some();
+    let oauth = s.bing.as_ref().is_some_and(|config| config.oauth.is_some());
+    type BingStatusRow = (
+        Option<String>,
+        Option<DateTime<Utc>>,
+        Option<String>,
+        String,
+    );
+    let row: Option<BingStatusRow> = sqlx::query_as(
+        "SELECT site_url,last_synced_at,last_error,auth_kind
+         FROM bing_webmaster_integrations WHERE site_id=$1",
+    )
+    .bind(site)
+    .fetch_optional(&s.pool)
+    .await?;
+    Ok(Json(match row {
+        Some(row) => json!({
+            "configured":configured,"oauthConfigured":oauth,"connected":true,"siteUrl":row.0,
+            "lastSyncedAt":row.1,"lastError":row.2,"authKind":row.3
+        }),
+        None => json!({"configured":configured,"oauthConfigured":oauth,"connected":false}),
+    }))
+}
+
+/// Checks the API key against Bing, stores it encrypted, and picks the verified Bing site that
+/// matches this site's domain.
+#[axum::debug_handler]
+async fn connect_bing(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+    Json(body): Json<BingConnectRequest>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, true).await?;
+    let config = bing_config(&s)?;
+    let api_key = body.api_key.trim();
+    if api_key.is_empty() || api_key.len() > 256 {
+        return Err(ApiError::BadRequest(
+            "Enter a Bing Webmaster API key".into(),
+        ));
+    }
+    let sites: Vec<BingSite> = bing_request(
+        &s,
+        config,
+        "GetUserSites",
+        &BingCredential::ApiKey(api_key),
+        None,
+        None,
+    )
+    .await?;
+    save_bing_connection(&s, config, site, u, "api_key", api_key, sites).await
+}
+
+/// Stores a checked Bing credential (an API key or OAuth refresh token) as the site's connection,
+/// matched to the verified Bing site for its domain. Every connect starts a new connection.
+async fn save_bing_connection(
+    s: &AppState,
+    config: &BingConfig,
+    site: Uuid,
+    user: Uuid,
+    auth_kind: &str,
+    credential: &str,
+    sites: Vec<BingSite>,
+) -> Result<Json<Value>, ApiError> {
+    let domain: String = sqlx::query_scalar("SELECT domain FROM sites WHERE id=$1")
+        .bind(site)
+        .fetch_one(&s.pool)
+        .await?;
+    let sites: Vec<(String, bool)> = sites
+        .into_iter()
+        .map(|entry| (entry.url, entry.is_verified))
+        .collect();
+    let site_url = matching_site_url(&domain, &sites);
+    let error = site_url.is_none().then(|| {
+        format!("No verified Bing Webmaster site matches {domain}. Add it to Bing below, or add and verify it in Bing Webmaster Tools and connect again.")
+    });
+    let encrypted =
+        encrypt_token(&config.encryption_key, credential).map_err(|_| ApiError::Internal)?;
+    // The integration row is written first so its lock orders this against a running sync.
+    let mut tx = s.pool.begin().await?;
+    // The match is only valid for the domain it was made against.
+    let current_domain: String =
+        sqlx::query_scalar("SELECT domain FROM sites WHERE id=$1 FOR SHARE")
+            .bind(site)
+            .fetch_one(&mut *tx)
+            .await?;
+    if current_domain != domain {
+        return Err(ApiError::BadRequest(
+            "The site domain changed while connecting; connect again".into(),
+        ));
+    }
+    sqlx::query(
+        "INSERT INTO bing_webmaster_integrations(
+           site_id,site_url,api_key_encrypted,connected_by,last_error,auth_kind
+         ) VALUES($1,$2,$3,$4,$5,$6)
+         ON CONFLICT(site_id) DO UPDATE SET
+           site_url=EXCLUDED.site_url,api_key_encrypted=EXCLUDED.api_key_encrypted,
+           connected_by=EXCLUDED.connected_by,last_error=EXCLUDED.last_error,
+           auth_kind=EXCLUDED.auth_kind,connection_id=gen_random_uuid(),
+           last_synced_at=NULL,updated_at=now()",
+    )
+    .bind(site)
+    .bind(&site_url)
+    .bind(encrypted)
+    .bind(user)
+    .bind(error.as_deref())
+    .bind(auth_kind)
+    .execute(&mut *tx)
+    .await?;
+    // A different credential or site makes earlier cached metrics another account's data.
+    sqlx::query("DELETE FROM bing_webmaster_metrics WHERE site_id=$1")
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "configured":true,"oauthConfigured":config.oauth.is_some(),"connected":true,
+        "siteUrl":site_url,"lastSyncedAt":null,"lastError":error,"authKind":auth_kind
+    })))
+}
+
+/// Starts a Bing sign-in for the site. Bing does not document returning `state`, so the browser
+/// keeps it and hands it back with the code to `complete_bing_oauth`, which checks it.
+async fn start_bing_oauth(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, true).await?;
+    let oauth = bing_config(&s)?
+        .oauth
+        .as_ref()
+        .ok_or_else(|| ApiError::BadRequest("Bing sign-in is not configured".into()))?;
+    let state = oauth_state();
+    // Kept server-side: the browser never sees the verifier, so a code issued for this attempt
+    // can only be redeemed by it.
+    let verifier = oauth_state();
+    sqlx::query(
+        "INSERT INTO oauth_states(state_hash,user_id,site_id,expires_at,provider,code_verifier)
+         VALUES($1,$2,$3,now()+interval '10 minutes','bing',$4)",
+    )
+    .bind(state_hash(&state))
+    .bind(u)
+    .bind(site)
+    .bind(&verifier)
+    .execute(&s.pool)
+    .await?;
+    Ok(Json(json!({
+        "authorizationUrl":bing_authorization_url(oauth,&state,&pkce_challenge(&verifier)),
+        "state":state
+    })))
+}
+
+#[derive(Deserialize)]
+struct BingOAuthComplete {
+    code: String,
+    state: String,
+}
+
+/// Finishes a Bing sign-in: the state must be one this user started for this site, and the
+/// code is exchanged for a refresh token that becomes the site's connection.
+#[axum::debug_handler]
+async fn complete_bing_oauth(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+    Json(body): Json<BingOAuthComplete>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, true).await?;
+    let config = bing_config(&s)?;
+    let oauth = config
+        .oauth
+        .as_ref()
+        .ok_or_else(|| ApiError::BadRequest("Bing sign-in is not configured".into()))?;
+    let verifier: Option<String> = sqlx::query_scalar(
+        "DELETE FROM oauth_states WHERE state_hash=$1 AND user_id=$2 AND site_id=$3
+           AND provider='bing' AND expires_at>now() AND code_verifier IS NOT NULL
+         RETURNING code_verifier",
+    )
+    .bind(state_hash(&body.state))
+    .bind(u)
+    .bind(site)
+    .fetch_optional(&s.pool)
+    .await?;
+    let verifier = verifier.ok_or_else(|| {
+        ApiError::BadRequest("This Bing sign-in expired or was already used. Connect again.".into())
+    })?;
+    let tokens = bing_token_request(
+        &s,
+        oauth,
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &body.code),
+            ("redirect_uri", &oauth.redirect_uri),
+            ("code_verifier", &verifier),
+        ],
+    )
+    .await?;
+    let refresh_token = tokens.refresh_token.ok_or_else(|| {
+        ApiError::BadRequest("Bing did not grant ongoing access. Connect again.".into())
+    })?;
+    let sites: Vec<BingSite> = bing_request(
+        &s,
+        config,
+        "GetUserSites",
+        &BingCredential::Bearer(&tokens.access_token),
+        None,
+        None,
+    )
+    .await?;
+    save_bing_connection(&s, config, site, u, "oauth", &refresh_token, sites).await
+}
+
+/// Adds the site's domain to the connected Bing account and returns what to publish to verify it.
+#[axum::debug_handler]
+async fn add_bing_site(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, true).await?;
+    let config = bing_config(&s)?;
+    let connection = bing_connection(&s, config, site).await?;
+    let site_url = site_url_for(&connection.domain);
+    let credential = connection.credential();
+    // AddSite is a no-op for a site already in the account.
+    bing_request::<Value>(
+        &s,
+        config,
+        "AddSite",
+        &credential,
+        None,
+        Some(json!({"siteUrl":site_url})),
+    )
+    .await?;
+    let sites: Vec<BingSite> =
+        bing_request(&s, config, "GetUserSites", &credential, None, None).await?;
+    let entry = sites
+        .iter()
+        .find(|entry| same_site_url(&entry.url, &site_url))
+        .ok_or_else(|| {
+            ApiError::BadRequest("Bing added the site but did not list it; try again".into())
+        })?;
+    // A site Bing already has verified needs no records; it is attached below.
+    let codes = match (&entry.authentication_code, &entry.dns_verification_code) {
+        _ if entry.is_verified => None,
+        (Some(code), Some(dns_code)) => Some((code, dns_code)),
+        _ => {
+            return Err(ApiError::BadRequest(
+                "Bing did not provide verification codes for the site".into(),
+            ))
+        }
+    };
+    // The records are only good for the connection and domain they were issued for; site, then
+    // connection, the lock order connect, sync, and domain changes use.
+    let mut tx = s.pool.begin().await?;
+    let domain: String = sqlx::query_scalar("SELECT domain FROM sites WHERE id=$1 FOR SHARE")
+        .bind(site)
+        .fetch_one(&mut *tx)
+        .await?;
+    let current: Option<Uuid> = sqlx::query_scalar(
+        "SELECT connection_id FROM bing_webmaster_integrations WHERE site_id=$1 FOR UPDATE",
+    )
+    .bind(site)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if domain != connection.domain || current != Some(connection.connection_id) {
+        return Err(ApiError::BadRequest(
+            "Bing Webmaster Tools was reconnected or the site changed while adding it; try again"
+                .into(),
+        ));
+    }
+    let Some((code, dns_code)) = codes else {
+        sqlx::query(
+            "UPDATE bing_webmaster_integrations
+             SET site_url=$2,last_error=NULL,last_synced_at=NULL,updated_at=now()
+             WHERE site_id=$1",
+        )
+        .bind(site)
+        .bind(&entry.url)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query("DELETE FROM bing_webmaster_metrics WHERE site_id=$1")
+            .bind(site)
+            .execute(&mut *tx)
+            .await?;
+        tx.commit().await?;
+        return Ok(Json(json!({"siteUrl":entry.url,"verified":true})));
+    };
+    sqlx::query(
+        "UPDATE bing_webmaster_integrations
+         SET last_error='Publish one of the verification records, then verify the site',
+             updated_at=now()
+         WHERE site_id=$1 AND site_url IS NULL",
+    )
+    .bind(site)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let mut response = verification_methods(&connection.domain, code, dns_code);
+    let label = response["dnsRecord"]["name"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    // Publish under the site and connection locks (the order connect, sync, and domain changes
+    // use): a disconnect, reconnect, or domain change waits until the record is written, and
+    // one that came first means this connection's record must not reach DNS.
+    let mut tx = s.pool.begin().await?;
+    let current_domain: Option<String> =
+        sqlx::query_scalar("SELECT domain FROM sites WHERE id=$1 FOR SHARE")
+            .bind(site)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let current_connection: Option<Uuid> = sqlx::query_scalar(
+        "SELECT connection_id FROM bing_webmaster_integrations WHERE site_id=$1 FOR UPDATE",
+    )
+    .bind(site)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if current_domain.as_deref() != Some(connection.domain.as_str())
+        || current_connection != Some(connection.connection_id)
+    {
+        return Err(ApiError::BadRequest(
+            "Bing Webmaster Tools was reconnected or the site changed while adding it; try again"
+                .into(),
+        ));
+    }
+    // Bing's code becomes a host name, so it must be a plain label.
+    response["dnsAutomation"] = if is_dns_label(&label) {
+        json!(
+            porkbun_add_record(
+                &s,
+                &mut tx,
+                u,
+                &connection.domain,
+                &format!("{label}.{}", connection.domain),
+                "CNAME",
+                "verify.bing.com",
+            )
+            .await?
+        )
+    } else {
+        Value::Null
+    };
+    tx.commit().await?;
+    response["siteUrl"] = json!(entry.url);
+    response["verified"] = json!(false);
+    Ok(Json(response))
+}
+
+/// Asks Bing to verify the added site, then matches the connection to it.
+#[axum::debug_handler]
+async fn verify_bing_site(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, true).await?;
+    let config = bing_config(&s)?;
+    let connection = bing_connection(&s, config, site).await?;
+    let credential = connection.credential();
+    let site_url = site_url_for(&connection.domain);
+    let verified: bool = bing_request(
+        &s,
+        config,
+        "VerifySite",
+        &credential,
+        None,
+        Some(json!({"siteUrl":site_url})),
+    )
+    .await?;
+    if !verified {
+        return Err(ApiError::BadRequest(
+            "Bing could not find the verification record yet. DNS changes can take a while to appear; try again shortly.".into(),
+        ));
+    }
+    let sites: Vec<BingSite> =
+        bing_request(&s, config, "GetUserSites", &credential, None, None).await?;
+    // Save the property that was just verified, not some other verified variant of the domain.
+    let matched = sites
+        .into_iter()
+        .find(|entry| entry.is_verified && same_site_url(&entry.url, &site_url))
+        .map(|entry| entry.url)
+        .ok_or_else(|| {
+            ApiError::BadRequest(
+                "Bing verified the site but does not list it as verified yet; try again shortly"
+                    .into(),
+            )
+        })?;
+    // Site, then connection: the lock order connect, sync, and domain changes use. Only the
+    // connection that was verified, for the domain it was verified against, takes the match.
+    let mut tx = s.pool.begin().await?;
+    let domain: String = sqlx::query_scalar("SELECT domain FROM sites WHERE id=$1 FOR SHARE")
+        .bind(site)
+        .fetch_one(&mut *tx)
+        .await?;
+    let updated = sqlx::query(
+        "UPDATE bing_webmaster_integrations
+         SET site_url=$3,last_error=NULL,last_synced_at=NULL,updated_at=now()
+         WHERE site_id=$1 AND connection_id=$2",
+    )
+    .bind(site)
+    .bind(connection.connection_id)
+    .bind(&matched)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    if domain != connection.domain || updated == 0 {
+        return Err(ApiError::BadRequest(
+            "Bing Webmaster Tools was reconnected or the site changed during verification; verify again".into(),
+        ));
+    }
+    sqlx::query("DELETE FROM bing_webmaster_metrics WHERE site_id=$1")
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"siteUrl":matched,"verified":true})))
+}
+
+async fn disconnect_bing(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+) -> Result<StatusCode, ApiError> {
+    require_site(&s.pool, u, site, true).await?;
+    let mut tx = s.pool.begin().await?;
+    sqlx::query("DELETE FROM bing_webmaster_integrations WHERE site_id=$1")
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM bing_webmaster_metrics WHERE site_id=$1")
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Replaces the site's cached Bing metrics with everything Bing currently reports (Bing returns
+/// its whole retained history, about six months, and takes no date range).
+#[axum::debug_handler]
+async fn sync_bing(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, true).await?;
+    let config = bing_config(&s)?;
+    // Claim a sync generation up front so an older sync that finishes last cannot replace the
+    // results of a newer one.
+    let claimed: Option<(i64, Uuid)> = sqlx::query_as(
+        "UPDATE bing_webmaster_integrations SET sync_generation=sync_generation+1
+         WHERE site_id=$1 RETURNING sync_generation,connection_id",
+    )
+    .bind(site)
+    .fetch_optional(&s.pool)
+    .await?;
+    let (generation, claimed_connection) = claimed.ok_or(ApiError::NotFound)?;
+    let connection = bing_connection(&s, config, site).await?;
+    // The generation belongs to the connection that claimed it; a reconnect since then starts
+    // its own count, so this sync must not run against (or save into) the new connection.
+    if connection.connection_id != claimed_connection {
+        return Err(ApiError::BadRequest(
+            "Bing Webmaster Tools was reconnected during sync; sync again".into(),
+        ));
+    }
+    let site_url = connection
+        .site_url
+        .clone()
+        .ok_or_else(|| ApiError::BadRequest("No matching Bing Webmaster site".into()))?;
+    let credential = connection.credential();
+    let key = &credential;
+    let url = Some(site_url.as_str());
+    let (queries, pages, traffic) = tokio::try_join!(
+        bing_request::<Vec<BingStatsRow>>(&s, config, "GetQueryStats", key, url, None),
+        bing_request::<Vec<BingStatsRow>>(&s, config, "GetPageStats", key, url, None),
+        bing_request::<Vec<BingTrafficRow>>(&s, config, "GetRankAndTrafficStats", key, url, None),
+    )?;
+    // An unreadable date means Bing's format changed; fail rather than replace the cache with less.
+    let bucket = |value: &str| {
+        parse_date(value).ok_or_else(|| {
+            tracing::warn!(value, "unreadable Bing Webmaster date");
+            ApiError::BadRequest(
+                "Bing Webmaster Tools returned a date Slimlytics can't read".into(),
+            )
+        })
+    };
+    let mut rows = Vec::new();
+    for (kind, stats) in [("query", &queries), ("page", &pages)] {
+        for row in stats {
+            let date = bucket(&row.date)?;
+            // A page that is not an http(s) URL is skipped: it would be rendered as a link.
+            let Some(value) = report_value(kind, &row.query) else {
+                continue;
+            };
+            rows.push(BingMetric {
+                kind,
+                date,
+                value,
+                clicks: row.clicks,
+                impressions: row.impressions,
+                position: position(row.avg_impression_position),
+                ranked_impressions: 0.0,
+            });
+        }
+    }
+    for row in &traffic {
+        let date = bucket(&row.date)?;
+        rows.push(BingMetric {
+            kind: "total",
+            date,
+            value: String::new(),
+            clicks: row.clicks,
+            impressions: row.impressions,
+            position: None,
+            ranked_impressions: 0.0,
+        });
+    }
+    let rows = merge_metrics(rows);
+    let mut tx = s.pool.begin().await?;
+    // Lock the site before the connection, the order connect and domain changes use, so the
+    // metric inserts' foreign-key locks cannot deadlock with a domain change.
+    sqlx::query("SELECT 1 FROM sites WHERE id=$1 FOR SHARE")
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
+    // Locking the connection orders this against connect and disconnect, and a key that changed
+    // (or a disconnect) while Bing was answering means these results belong to no connection.
+    let current: Option<(Uuid, Option<String>, i64)> = sqlx::query_as(
+        "SELECT connection_id,site_url,sync_generation FROM bing_webmaster_integrations
+         WHERE site_id=$1 FOR UPDATE",
+    )
+    .bind(site)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((current_connection, current_url, current_generation)) = current else {
+        return Err(ApiError::BadRequest(
+            "Bing Webmaster Tools was disconnected during sync".into(),
+        ));
+    };
+    if current_connection != connection.connection_id
+        || current_url.as_deref() != Some(site_url.as_str())
+    {
+        return Err(ApiError::BadRequest(
+            "Bing Webmaster Tools was reconnected or the site domain changed during sync; sync again".into(),
+        ));
+    }
+    if current_generation != generation {
+        return Err(ApiError::BadRequest(
+            "A newer Bing Webmaster sync started for this site; its results will be kept".into(),
+        ));
+    }
+    sqlx::query("DELETE FROM bing_webmaster_metrics WHERE site_id=$1")
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
+    for row in &rows {
+        sqlx::query(
+            "INSERT INTO bing_webmaster_metrics(
+               site_id,metric_date,kind,value,clicks,impressions,position,ranked_impressions
+             ) VALUES($1,$2,$3,$4,$5,$6,$7,$8)",
+        )
+        .bind(site)
+        .bind(row.date)
+        .bind(row.kind)
+        .bind(&row.value)
+        .bind(row.clicks)
+        .bind(row.impressions)
+        .bind(row.position)
+        .bind(row.ranked_impressions)
+        .execute(&mut *tx)
+        .await?;
+    }
+    sqlx::query(
+        "UPDATE bing_webmaster_integrations
+         SET last_synced_at=now(),last_error=NULL,updated_at=now() WHERE site_id=$1",
+    )
+    .bind(site)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({"status":"ok","rows":rows.len()})))
+}
+
+/// Ranked Bing rows for a dimension: `query` and `page` from their own series, `date` from the
+/// daily site totals. Position is weighted by the impressions of rows that have one.
+async fn bing_rows(
+    pool: &PgPool,
+    site: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+    dimension: &str,
+    limit: i64,
+) -> Result<Vec<Value>, ApiError> {
+    // Shared by REST and MCP, so both get the same range check (and never a negative LIMIT).
+    if to < from || (to - from).num_days() > 366 {
+        return Err(ApiError::BadRequest("invalid date range".into()));
+    }
+    let (kind, column, order) = match dimension {
+        "query" => ("query", "value", "sum(clicks) DESC, sum(impressions) DESC"),
+        "page" => ("page", "value", "sum(clicks) DESC, sum(impressions) DESC"),
+        "date" => ("total", "metric_date::text", "1"),
+        _ => return Err(ApiError::BadRequest("invalid dimension".into())),
+    };
+    // Daily totals have one row per day, so return the whole range rather than truncating it.
+    let limit = if kind == "total" {
+        (to - from).num_days() + 1
+    } else {
+        limit
+    };
+    let sql = format!(
+        "SELECT {column},sum(clicks)::float8,sum(impressions)::float8,
+         CASE WHEN sum(impressions)=0 THEN 0 ELSE sum(clicks)/sum(impressions) END::float8,
+         COALESCE(sum(position*ranked_impressions) FILTER (WHERE position IS NOT NULL)
+           / NULLIF(sum(ranked_impressions) FILTER (WHERE position IS NOT NULL),0),0)::float8,
+         sum(ranked_impressions)::float8
+         FROM bing_webmaster_metrics
+         WHERE site_id=$1 AND kind=$2 AND metric_date BETWEEN $3 AND $4
+         GROUP BY 1 ORDER BY {order} LIMIT $5"
+    );
+    let rows: Vec<(String, f64, f64, f64, f64, f64)> = sqlx::query_as(&sql)
+        .bind(site)
+        .bind(kind)
+        .bind(from)
+        .bind(to)
+        .bind(limit)
+        .fetch_all(pool)
+        .await?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            json!({
+                "value":row.0,"clicks":row.1,"impressions":row.2,"ctr":row.3,"position":row.4,
+                "rankedImpressions":row.5
+            })
+        })
+        .collect())
+}
+
+async fn bing_report(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+    Query(q): Query<SearchConsoleReportQuery>,
+) -> Result<Json<Vec<Value>>, ApiError> {
+    require_site(&s.pool, u, site, false).await?;
+    if q.to < q.from || (q.to - q.from).num_days() > 366 {
+        return Err(ApiError::BadRequest("invalid date range".into()));
+    }
+    let limit = q.limit.unwrap_or(100).clamp(1, 500);
+    Ok(Json(
+        bing_rows(&s.pool, site, q.from, q.to, &q.dimension, limit).await?,
+    ))
+}
+
+#[cfg(test)]
+mod instrumentation_tests {
+    #[test]
+    fn event_names_cannot_close_an_inline_script() {
+        let literal = super::js_string_literal("signup</script><b>&");
+        assert_eq!(literal, r#""signup\u003c/script\u003e\u003cb\u003e\u0026""#);
+        assert!(!literal.contains('<'));
+        assert_eq!(super::js_string_literal("signup"), r#""signup""#);
+    }
+}
+
 #[derive(Deserialize)]
 struct McpRequest {
     jsonrpc: String,
@@ -3080,8 +5461,8 @@ fn mcp_tool_result(data: Value, is_error: bool) -> Value {
 
 fn mcp_tools() -> Value {
     json!([
-      {"name":"setup_site","description":"Create or reuse a site by domain and return first-party tracker installation configuration. Install the returned proxy routes and script in the website, preserving consent and DNT.","inputSchema":{"type":"object","required":["name","domain"],"additionalProperties":false,"properties":{"name":{"type":"string"},"domain":{"type":"string"},"timezone":{"type":"string","default":"UTC"},"allowedOrigins":{"type":"array","items":{"type":"string"}},"retentionDays":{"type":"integer","default":365},"serverType":{"type":"string","enum":["caddy","nginx","apache"]}}},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}},
-      {"name":"tracking_setup","description":"Get first-party script, reverse proxy configuration and verification URLs for an existing site.","inputSchema":{"type":"object","required":["siteId"],"additionalProperties":false,"properties":{"siteId":{"type":"string","format":"uuid"}}},"annotations":{"readOnlyHint":true}},
+      {"name":"setup_site","description":"Create or reuse a site by domain and return first-party tracker installation configuration. Install the returned proxy routes and script in the website, preserving consent and DNT. The proxy configuration reads the proxy key from the SLIMLYTICS_PROXY_KEY environment variable; proxyKey is returned only when the site is newly created, so store it in private deployment config, never in the repository.","inputSchema":{"type":"object","required":["name","domain"],"additionalProperties":false,"properties":{"name":{"type":"string"},"domain":{"type":"string"},"timezone":{"type":"string","default":"UTC"},"allowedOrigins":{"type":"array","items":{"type":"string"}},"retentionDays":{"type":"integer","default":365},"serverType":{"type":"string","enum":["caddy","nginx","apache"]}}},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}},
+      {"name":"tracking_setup","description":"Get first-party script, reverse proxy configuration and verification URLs for an existing site. The proxy configuration reads the proxy key from the SLIMLYTICS_PROXY_KEY environment variable; the key itself is not returned (only its last four characters), so ask the site owner to copy it from the dashboard.","inputSchema":{"type":"object","required":["siteId"],"additionalProperties":false,"properties":{"siteId":{"type":"string","format":"uuid"}}},"annotations":{"readOnlyHint":true}},
       {
         "name":"list_sites",
         "description":"List analytics sites available to this account. Does not expose collection write keys.",
@@ -3136,6 +5517,76 @@ fn mcp_tools() -> Value {
         "annotations":{"readOnlyHint":true,"idempotentHint":true}
       },
       {
+        "name":"bing_webmaster_report",
+        "description":"Get cached Bing Webmaster Tools clicks, impressions, CTR, and weighted position with explicit dates. Bing data also covers search engines built on Bing's index, such as DuckDuckGo, Yahoo, and Ecosia. Query and page rows come in roughly weekly buckets, so date ranges shorter than a week can be uneven; date rows are daily site totals.",
+        "inputSchema":{
+          "type":"object","required":["siteId","from","to"],"additionalProperties":false,
+          "properties":{
+            "siteId":{"type":"string","format":"uuid"},
+            "from":{"type":"string","format":"date"},
+            "to":{"type":"string","format":"date"},
+            "dimension":{"type":"string","enum":["query","page","date"],"default":"query"},
+            "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}
+          }
+        },
+        "outputSchema":{"type":"object"},
+        "annotations":{"readOnlyHint":true,"idempotentHint":true}
+      },
+      {
+        "name":"list_goals",
+        "description":"List a site's goals (what counts as a conversion) with all-time conversions. Each goal matches one event name (a custom event such as signup, or pageview) and an optional SQL LIKE path pattern.",
+        "inputSchema":{
+          "type":"object","required":["siteId"],"additionalProperties":false,
+          "properties":{"siteId":{"type":"string","format":"uuid"}}
+        },
+        "outputSchema":{"type":"object","required":["goals"],"properties":{"goals":{"type":"array"}}},
+        "annotations":{"readOnlyHint":true,"idempotentHint":true}
+      },
+      {
+        "name":"create_goal",
+        "description":"Create a conversion goal, or return the existing goal with the same name and definition (safe to repeat). For a signup, purchase or other action, use a custom event name the website sends with window.Slimlytics.event(name) (for example eventName signup). To count visits to a page instead, use eventName pageview with pathPattern, a SQL LIKE pattern such as /welcome%. Matching events already collected are counted too. Returns how to send the event from the website.",
+        "inputSchema":{
+          "type":"object","required":["siteId","name","eventName"],"additionalProperties":false,
+          "properties":{
+            "siteId":{"type":"string","format":"uuid"},
+            "name":{"type":"string","minLength":1,"maxLength":120,"description":"Display name, unique per site, such as Signup."},
+            "eventName":{"type":"string","minLength":1,"maxLength":120,"description":"Exact event name to match, such as signup or pageview."},
+            "pathPattern":{"type":"string","maxLength":512,"description":"Optional SQL LIKE pattern on the page path, starting with / or %."}
+          }
+        },
+        "outputSchema":{"type":"object"},
+        "annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}
+      },
+      {
+        "name":"delete_goal",
+        "description":"Delete a goal and its recorded conversions. The underlying events are kept, so creating the goal again restores its history.",
+        "inputSchema":{
+          "type":"object","required":["siteId","goalId"],"additionalProperties":false,
+          "properties":{
+            "siteId":{"type":"string","format":"uuid"},
+            "goalId":{"type":"string","format":"uuid"}
+          }
+        },
+        "outputSchema":{"type":"object"},
+        "annotations":{"readOnlyHint":false,"destructiveHint":true,"idempotentHint":true}
+      },
+      {
+        "name":"conversions_report",
+        "description":"Conversions for each goal (signups, purchases, key pages) over explicit inclusive site-local dates: conversions, unique converters and conversion rate against the preceding period, daily rows, top first-touch sources and campaigns, and the most recent conversions with their page, source, country, device and event properties.",
+        "inputSchema":{
+          "type":"object","required":["siteId","from","to"],"additionalProperties":false,
+          "properties":{
+            "siteId":{"type":"string","format":"uuid"},
+            "from":{"type":"string","format":"date"},
+            "to":{"type":"string","format":"date"},
+            "goalId":{"type":"string","format":"uuid","description":"Only this goal."},
+            "limit":{"type":"integer","minimum":0,"maximum":500,"default":50,"description":"Most recent conversions to list."}
+          }
+        },
+        "outputSchema":{"type":"object"},
+        "annotations":{"readOnlyHint":true,"idempotentHint":true}
+      },
+      {
         "name":"marketing_brief",
         "description":"Generate the same evidence-rich completed-day marketing brief used by scheduled webhook delivery.",
         "inputSchema":{
@@ -3158,6 +5609,87 @@ fn mcp_argument<'a>(arguments: &'a Value, name: &str) -> Result<&'a str, ApiErro
         .ok_or_else(|| ApiError::BadRequest(format!("{name} is required")))
 }
 
+fn mcp_site(arguments: &Value) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(mcp_argument(arguments, "siteId")?)
+        .map_err(|_| ApiError::BadRequest("invalid siteId".into()))
+}
+
+/// How a website sends the events a goal counts, returned by `create_goal` so an agent can
+/// instrument the site. Never includes the server write key.
+/// A JavaScript string literal that is also safe inside an inline `<script>` element.
+fn js_string_literal(value: &str) -> String {
+    serde_json::to_string(value)
+        .unwrap_or_default()
+        .replace('<', "\\u003c")
+        .replace('>', "\\u003e")
+        .replace('&', "\\u0026")
+}
+
+fn goal_instrumentation(goal: &Goal, analytics_origin: &str) -> Value {
+    let name = serde_json::to_string(&goal.event_name).unwrap_or_default();
+    let js_name = js_string_literal(&goal.event_name);
+    if goal.event_name == "pageview" {
+        return json!({
+            "kind":"pageview",
+            "notes":[
+                "The installed tracker already sends page views; no code change is needed.",
+                format!("Completions count page views whose path matches {}.", goal.path_pattern.as_deref().unwrap_or("any path"))
+            ]
+        });
+    }
+    // A custom-event goal with a path pattern only counts events sent from matching pages.
+    let path_note = goal.path_pattern.as_deref().map(|pattern| {
+        format!("This goal only counts {name} events whose page path matches the SQL LIKE pattern {pattern} (% matches any characters), so send it from such a page URL.")
+    });
+    let with_path =
+        |notes: Vec<String>| -> Vec<String> { path_note.iter().cloned().chain(notes).collect() };
+    let server = if valid_server_event_name(&goal.event_name) {
+        json!({
+            "url":format!("{analytics_origin}/api/ingest"),
+            "method":"POST",
+            "headers":{"Content-Type":"application/json","X-Slimlytics-Server-Key":"${SLIMLYTICS_SERVER_KEY}"},
+            "body":{"events":[{
+                "eventName":goal.event_name,
+                "url":"https://<site domain>/<page where it happened>",
+                "clientIp":"<visitor IP from the request>",
+                "userAgent":"<visitor User-Agent from the request>",
+                "idempotencyKey":"<unique id, for example signup:<account id>>",
+                "confirmed":true,
+                "properties":{"plan":"pro"}
+            }]},
+            "notes":with_path(vec![
+                "Use this when the action is confirmed on the server, so ad blockers cannot drop it.",
+                "SLIMLYTICS_SERVER_KEY is the site's server key from the Slimlytics dashboard; keep it in private server config, never in the repository or browser code.",
+                "url must be on the site's exact domain. Forward the visitor's real IP and User-Agent: they tie the conversion to the visitor's source.",
+                "confirmed: true says your server confirmed the action, so it is counted even when the User-Agent looks automated (an app's HTTP client, a link preview). Without it, a bot-like User-Agent excludes the event from goals. It is refused on pageview events, which keep bot filtering.",
+                "properties is optional and works like browser event properties: an object of flat values up to 16 KB serialized; never send names, emails or other personal data. A numeric revenue, with an optional three-letter currency (for example {\"plan\":\"pro\",\"revenue\":9.99,\"currency\":\"USD\"}), is recorded as revenue; a revenue string is not.",
+                "Honor the same privacy choices as the browser tracker: do not send the event when the visitor has not given analytics consent, or when the request carries DNT: 1 or Sec-GPC: 1."
+            ].into_iter().map(String::from).collect())
+        })
+    } else {
+        json!({
+            "available":false,
+            "notes":["Server ingestion accepts event names of at most 64 letters, digits, '_', '-' or '.'. Use such a name for this goal to send it from the server."]
+        })
+    };
+    json!({
+        "kind":"customEvent",
+        "browser":{
+            "code":format!(
+                "// Sends a Slimlytics event once the tracker has loaded.\nfunction slimlyticsEvent(name, properties) {{\n  if (window.Slimlytics) return window.Slimlytics.event(name, properties);\n  // The snippet is async; the page load event fires after it runs.\n  if (document.readyState !== 'complete') {{\n    window.addEventListener('load', () => window.Slimlytics?.event(name, properties), {{ once: true }});\n  }}\n}}\nslimlyticsEvent({js_name});"
+            ),
+            "withProperties":format!("slimlyticsEvent({js_name}, {{ plan: 'free' }});"),
+            "notes":with_path(vec![
+                "Call it once the action succeeds (for example after the signup request returns), on a page that loads the site's Slimlytics snippet.",
+                "The snippet loads asynchronously, so the helper waits for the page load event when the tracker is not ready yet. A deferred call records the page the visitor is on when it runs: in a single-page app, a path-restricted goal only counts it if the visitor is still on a matching route.",
+                "Browser delivery is best effort: an event can be lost if the page unloads before it is sent, and consent, Do Not Track, Global Privacy Control and ad blockers can prevent it. For conversions that must be counted, such as signups and purchases, prefer server ingestion.",
+                "Properties are optional flat values; never send names, emails or other personal data."
+            ].into_iter().map(String::from).collect())
+        },
+        "server":server
+    })
+}
+
 fn mcp_site_and_range(
     arguments: &Value,
 ) -> Result<(Uuid, chrono::NaiveDate, chrono::NaiveDate), ApiError> {
@@ -3178,8 +5710,8 @@ async fn mcp_analytics_summary(
     let (site, from, to) = mcp_site_and_range(arguments)?;
     require_site(&state.pool, user, site, false).await?;
     let ((start, end, prior), timezone) = bounds(&state.pool, site, from, to).await?;
-    let current = counts(&state.pool, site, start, end).await?;
-    let previous = counts(&state.pool, site, prior, start).await?;
+    let current = counts(&state.pool, site, start, end, TrafficView::Human).await?;
+    let previous = counts(&state.pool, site, prior, start, TrafficView::Human).await?;
     let engagement: (f64, f64) = sqlx::query_as(
         "SELECT
            COALESCE(100.0*count(*) FILTER(WHERE page_views=1)/NULLIF(count(*),0),0)::float8,
@@ -3353,6 +5885,40 @@ async fn mcp_search_console_report(
     ))
 }
 
+async fn mcp_bing_webmaster_report(
+    state: &AppState,
+    user: Uuid,
+    arguments: &Value,
+) -> Result<(Uuid, Value), ApiError> {
+    let (site, from, to) = mcp_site_and_range(arguments)?;
+    require_site(&state.pool, user, site, false).await?;
+    let dimension = arguments
+        .get("dimension")
+        .and_then(Value::as_str)
+        .unwrap_or("query");
+    let limit = arguments
+        .get("limit")
+        .and_then(Value::as_i64)
+        .unwrap_or(100)
+        .clamp(1, 500);
+    let rows = bing_rows(&state.pool, site, from, to, dimension, limit).await?;
+    let last_synced_at: Option<DateTime<Utc>> = sqlx::query_scalar(
+        "SELECT last_synced_at FROM bing_webmaster_integrations WHERE site_id=$1",
+    )
+    .bind(site)
+    .fetch_optional(&state.pool)
+    .await?
+    .flatten();
+    Ok((
+        site,
+        json!({
+          "siteId":site,"from":from,"to":to,"dimension":dimension,
+          "generatedAt":Utc::now(),"dataThrough":last_synced_at,"rows":rows,
+          "evidence":{"source":"Bing Webmaster Tools cached sync","freshnessField":"dataThrough"}
+        }),
+    ))
+}
+
 async fn record_agent_audit(
     state: &AppState,
     principal: &AgentUser,
@@ -3436,7 +6002,7 @@ async fn mcp(
                 "name":"slimlytics","title":"Slimlytics Analytics","version":"1.0.0",
                 "description":"Deterministic privacy-minded web and marketing analytics."
               },
-              "instructions":"For website installation call setup_site with name, domain and optional serverType (caddy, nginx, apache). Install returned first-party proxy routes and snippet in the website, then verify both URLs and a page view. Preserve consent, DNT and GPC. Repeated setup reuses the domain. Use explicit site IDs and inclusive date ranges for analytics; report dataThrough and evidence."
+              "instructions":"For website installation call setup_site with name, domain and optional serverType (caddy, nginx, apache). Install returned first-party proxy routes and snippet in the website, then verify both URLs and that a page view arrived (dataThrough advances; a visit from an automated browser such as Playwright is recorded as bot traffic and is left out of visitor counts, so check from a normal browser). Preserve consent, DNT and GPC. Repeated setup reuses the domain. To track signups, purchases or other conversions call create_goal with an event name, send that event from the website as the returned instrumentation shows, then read conversions_report. Use explicit site IDs and inclusive date ranges for analytics; report dataThrough and evidence."
             }),
         )).into_response());
     }
@@ -3470,6 +6036,7 @@ async fn mcp(
     let scope = match name {
         "setup_site" => "sites:write",
         "tracking_setup" | "list_sites" => SITES_READ,
+        "create_goal" | "delete_goal" => ANALYTICS_WRITE,
         _ => ANALYTICS_READ,
     };
     principal.require(scope)?;
@@ -3505,7 +6072,14 @@ async fn mcp(
                     .await?;
                     site = updated;
                 }
-                let setup = tracking_setup::tracking_setup(&site, &state.public_url)
+                // The proxy key is only returned for a site this call just created; a reused
+                // site's key stays in the dashboard.
+                let reveal = if ensured.created {
+                    tracking_setup::ProxyKey::Include
+                } else {
+                    tracking_setup::ProxyKey::Redact
+                };
+                let setup = tracking_setup::tracking_setup(&site, &state.public_url, reveal)
                     .map_err(|_| ApiError::Internal)?;
                 Ok((
                     Some(site.id),
@@ -3520,8 +6094,12 @@ async fn mcp(
                 Ok((
                     Some(id),
                     serde_json::to_value(
-                        tracking_setup::tracking_setup(&site, &state.public_url)
-                            .map_err(|_| ApiError::Internal)?,
+                        tracking_setup::tracking_setup(
+                            &site,
+                            &state.public_url,
+                            tracking_setup::ProxyKey::Redact,
+                        )
+                        .map_err(|_| ApiError::Internal)?,
                     )
                     .map_err(|_| ApiError::Internal)?,
                 ))
@@ -3554,6 +6132,74 @@ async fn mcp(
                 mcp_search_console_report(&state, principal.user_id, &arguments)
                     .await
                     .map(|(site, value)| (Some(site), value))
+            }
+            "bing_webmaster_report" => {
+                principal.require("integrations:read")?;
+                mcp_bing_webmaster_report(&state, principal.user_id, &arguments)
+                    .await
+                    .map(|(site, value)| (Some(site), value))
+            }
+            "list_goals" => {
+                let site = mcp_site(&arguments)?;
+                require_site(&state.pool, principal.user_id, site, false).await?;
+                let goals = goal_stats(&state.pool, site, None).await?;
+                Ok((
+                    Some(site),
+                    json!({"siteId":site,"goals":goals,"generatedAt":Utc::now()}),
+                ))
+            }
+            "create_goal" => {
+                let site = mcp_site(&arguments)?;
+                require_site(&state.pool, principal.user_id, site, true).await?;
+                let input: GoalInput = serde_json::from_value(json!({
+                    "name":arguments.get("name").cloned().unwrap_or(Value::Null),
+                    "eventName":arguments.get("eventName").cloned().unwrap_or(Value::Null),
+                    "pathPattern":arguments.get("pathPattern").cloned().unwrap_or(Value::Null)
+                }))
+                .map_err(|_| ApiError::BadRequest("name and eventName are required".into()))?;
+                let definition =
+                    validate_goal(input).map_err(|message| ApiError::BadRequest(message.into()))?;
+                let (goal, created) = ensure_goal(&state.pool, site, definition).await?;
+                let instrumentation = goal_instrumentation(&goal, &state.public_url);
+                Ok((
+                    Some(site),
+                    json!({"created":created,"goal":goal,"instrumentation":instrumentation}),
+                ))
+            }
+            "delete_goal" => {
+                let site = mcp_site(&arguments)?;
+                let goal = Uuid::parse_str(mcp_argument(&arguments, "goalId")?)
+                    .map_err(|_| ApiError::BadRequest("invalid goalId".into()))?;
+                require_site(&state.pool, principal.user_id, site, true).await?;
+                let deleted = remove_goal(&state.pool, site, goal).await?;
+                Ok((Some(site), json!({"deleted":deleted,"goalId":goal})))
+            }
+            "conversions_report" => {
+                let (site, from, to) = mcp_site_and_range(&arguments)?;
+                require_site(&state.pool, principal.user_id, site, false).await?;
+                // A supplied filter must be well formed: silently ignoring it would report
+                // every goal as if it were the requested one.
+                let goal = match arguments.get("goalId") {
+                    None => None,
+                    Some(value) => Some(
+                        value
+                            .as_str()
+                            .and_then(|id| Uuid::parse_str(id).ok())
+                            .ok_or_else(|| ApiError::BadRequest("invalid goalId".into()))?,
+                    ),
+                };
+                let limit = match arguments.get("limit") {
+                    None => 50,
+                    Some(value) => value
+                        .as_i64()
+                        .filter(|limit| (0..=500).contains(limit))
+                        .ok_or_else(|| {
+                            ApiError::BadRequest("limit must be an integer from 0 to 500".into())
+                        })?,
+                };
+                conversions_report(&state.pool, site, from, to, goal, limit)
+                    .await
+                    .map(|value| (Some(site), value))
             }
             "marketing_brief" => {
                 let site = Uuid::parse_str(mcp_argument(&arguments, "siteId")?)
@@ -3624,12 +6270,23 @@ async fn list_visitors(
         i64,
     );
     let rows: Vec<VisitorRow> = sqlx::query_as(
-        "SELECT visitor_id, max(country_code)::text, max(region), max(city), max(device_type), \
-         max(browser), \
-         (array_agg(path ORDER BY occurred_at DESC))[1], max(occurred_at), \
-         count(DISTINCT session_id) \
-         FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 \
-         AND traffic_class='human' GROUP BY visitor_id ORDER BY max(occurred_at) DESC LIMIT 500",
+        "WITH top_visitors AS ( \
+           SELECT visitor_id, max(occurred_at) last_seen \
+           FROM events \
+           WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' \
+           GROUP BY visitor_id \
+           ORDER BY last_seen DESC \
+           LIMIT 500 \
+         ) \
+         SELECT e.visitor_id, max(e.country_code)::text, max(e.region), max(e.city), \
+           max(e.device_type), max(e.browser), \
+           (array_agg(e.path ORDER BY e.occurred_at DESC))[1], tv.last_seen, \
+           count(DISTINCT e.session_id) \
+         FROM top_visitors tv \
+         JOIN events e ON e.site_id=$1 AND e.visitor_id=tv.visitor_id \
+           AND e.occurred_at >= $2 AND e.occurred_at < $3 AND e.traffic_class='human' \
+         GROUP BY e.visitor_id, tv.last_seen \
+         ORDER BY tv.last_seen DESC",
     )
     .bind(site)
     .bind(a)
@@ -3658,7 +6315,7 @@ async fn custom_events(
     State(s): State<AppState>,
     CurrentUser(u): CurrentUser,
     Path(site): Path<Uuid>,
-    Query(q): Query<RangeQuery>,
+    Query(q): Query<EventsQuery>,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     require_site(&s.pool, u, site, false).await?;
     let ((a, b, _), _) = bounds(&s.pool, site, q.from, q.to).await?;
@@ -3674,11 +6331,13 @@ async fn custom_events(
     let rows: Vec<EventRow> = sqlx::query_as(
         "SELECT id,occurred_at,event_name,path,visitor_id,country_code::text,referrer_host \
          FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 \
+           AND ($4::text IS NULL OR event_name=$4) \
          ORDER BY occurred_at DESC LIMIT 500",
     )
     .bind(site)
     .bind(a)
     .bind(b)
+    .bind(q.name.as_deref().filter(|name| !name.is_empty()))
     .fetch_all(&s.pool)
     .await?;
     Ok(Json(
@@ -3701,25 +6360,59 @@ async fn list_goals(
     State(s): State<AppState>,
     CurrentUser(u): CurrentUser,
     Path(site): Path<Uuid>,
+    Query(q): Query<GoalsQuery>,
 ) -> Result<Json<Vec<GoalWithStats>>, ApiError> {
     require_site(&s.pool, u, site, false).await?;
-    Ok(Json(
-        sqlx::query_as(
-            "SELECT g.id,g.site_id,g.name,g.event_name,g.path_pattern,g.created_at, \
-             (SELECT count(*) FROM goal_completions gc JOIN events e ON e.id=gc.event_id \
-              WHERE gc.goal_id=g.id AND e.traffic_class='human')::bigint conversions, \
-             COALESCE(100.0 * \
-               (SELECT count(DISTINCT gc.visitor_id) FROM goal_completions gc \
-                JOIN events e ON e.id=gc.event_id WHERE gc.goal_id=g.id AND e.traffic_class='human') / \
-               NULLIF((SELECT count(DISTINCT visitor_id) FROM events \
-                       WHERE site_id=g.site_id AND traffic_class='human'),0),0)::float8 conversion_rate \
-             FROM goals g WHERE g.site_id=$1 ORDER BY g.created_at",
-        )
-        .bind(site)
-        .fetch_all(&s.pool)
-        .await?,
-    ))
+    let range = match (q.from, q.to) {
+        (Some(from), Some(to)) => {
+            let ((a, b, _), _) = bounds(&s.pool, site, from, to).await?;
+            Some((a, b))
+        }
+        (None, None) => None,
+        _ => {
+            return Err(ApiError::BadRequest(
+                "from and to must be given together".into(),
+            ))
+        }
+    };
+    Ok(Json(goal_stats(&s.pool, site, range).await?))
 }
+
+/// Goals with conversions and conversion rate (percent of human visitors who converted),
+/// within `range` or over all retained events.
+async fn goal_stats(
+    pool: &PgPool,
+    site: Uuid,
+    range: Option<(DateTime<Utc>, DateTime<Utc>)>,
+) -> Result<Vec<GoalWithStats>, ApiError> {
+    Ok(sqlx::query_as(
+        "SELECT g.id,g.site_id,g.name,g.event_name,g.path_pattern,g.created_at, \
+           COALESCE(c.conversions,0)::bigint conversions, \
+           COALESCE(100.0*c.converters/NULLIF(v.visitors,0),0)::float8 conversion_rate \
+         FROM goals g \
+         LEFT JOIN ( \
+           SELECT gc.goal_id,count(*) conversions,count(DISTINCT gc.visitor_id) converters \
+           FROM goal_completions gc JOIN events e ON e.id=gc.event_id \
+           WHERE gc.site_id=$1 AND e.traffic_class='human' \
+             AND ($2::timestamptz IS NULL OR gc.occurred_at >= $2) \
+             AND ($3::timestamptz IS NULL OR gc.occurred_at < $3) \
+           GROUP BY gc.goal_id \
+         ) c ON c.goal_id=g.id \
+         CROSS JOIN ( \
+           SELECT count(DISTINCT visitor_id) visitors FROM events \
+           WHERE site_id=$1 AND traffic_class='human' \
+             AND ($2::timestamptz IS NULL OR occurred_at >= $2) \
+             AND ($3::timestamptz IS NULL OR occurred_at < $3) \
+         ) v \
+         WHERE g.site_id=$1 ORDER BY g.created_at",
+    )
+    .bind(site)
+    .bind(range.map(|r| r.0))
+    .bind(range.map(|r| r.1))
+    .fetch_all(pool)
+    .await?)
+}
+
 async fn create_goal(
     State(s): State<AppState>,
     CurrentUser(u): CurrentUser,
@@ -3727,24 +6420,375 @@ async fn create_goal(
     Json(i): Json<GoalInput>,
 ) -> Result<impl IntoResponse, ApiError> {
     require_site(&s.pool, u, site, true).await?;
-    if i.name.is_empty() || i.event_name.is_empty() {
-        return Err(ApiError::BadRequest("name and event_name required".into()));
-    }
-    let goal:Goal=sqlx::query_as("INSERT INTO goals(site_id,name,event_name,path_pattern) VALUES($1,$2,$3,$4) RETURNING id,site_id,name,event_name,path_pattern,created_at").bind(site).bind(i.name).bind(i.event_name).bind(i.path_pattern).fetch_one(&s.pool).await.map_err(map_conflict)?;
+    let goal = validate_goal(i).map_err(|message| ApiError::BadRequest(message.into()))?;
+    let mut tx = s.pool.begin().await?;
+    lock_site_goals(&mut tx, site, false).await?;
+    let goal:Goal=sqlx::query_as("INSERT INTO goals(site_id,name,event_name,path_pattern) VALUES($1,$2,$3,$4) RETURNING id,site_id,name,event_name,path_pattern,created_at").bind(site).bind(goal.name).bind(goal.event_name).bind(goal.path_pattern).fetch_one(&mut *tx).await.map_err(map_conflict)?;
+    backfill_goal(&mut tx, &goal).await?;
+    tx.commit().await?;
     Ok((StatusCode::CREATED, Json(goal)))
 }
+
+/// Creates the goal, or returns the site's goal with the same name when its definition
+/// matches, so an agent can safely repeat the call. The boolean is true when it was created.
+async fn ensure_goal(
+    pool: &PgPool,
+    site: Uuid,
+    goal: GoalDefinition,
+) -> Result<(Goal, bool), ApiError> {
+    let mut tx = pool.begin().await?;
+    // Exclusive per-site lock: concurrent creates, deletes and ingestion wait, so the insert,
+    // the backfill, and the existence check below all see a stable set of goals and events.
+    lock_site_goals(&mut tx, site, false).await?;
+    let created: Option<Goal> = sqlx::query_as(
+        "INSERT INTO goals(site_id,name,event_name,path_pattern) VALUES($1,$2,$3,$4) \
+         ON CONFLICT (site_id,name) DO NOTHING \
+         RETURNING id,site_id,name,event_name,path_pattern,created_at",
+    )
+    .bind(site)
+    .bind(&goal.name)
+    .bind(&goal.event_name)
+    .bind(&goal.path_pattern)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let (existing, created) = match created {
+        Some(goal) => (goal, true),
+        None => (
+            sqlx::query_as(
+                "SELECT id,site_id,name,event_name,path_pattern,created_at FROM goals \
+                 WHERE site_id=$1 AND name=$2",
+            )
+            .bind(site)
+            .bind(&goal.name)
+            .fetch_optional(&mut *tx)
+            .await?
+            // Deleted between the insert and this read; the caller can retry.
+            .ok_or_else(|| ApiError::BadRequest("goal changed concurrently; retry".into()))?,
+            false,
+        ),
+    };
+    if existing.event_name != goal.event_name || existing.path_pattern != goal.path_pattern {
+        return Err(ApiError::BadRequest(format!(
+            "a goal named \"{}\" already exists for event \"{}\"{}; delete it or choose another name",
+            existing.name,
+            existing.event_name,
+            existing
+                .path_pattern
+                .as_deref()
+                .map(|pattern| format!(" on paths like \"{pattern}\""))
+                .unwrap_or_default()
+        )));
+    }
+    if created {
+        backfill_goal(&mut tx, &existing).await?;
+    }
+    tx.commit().await?;
+    Ok((existing, created))
+}
+
+/// Records completions for retained events that already match a goal. Collection only
+/// completes goals that exist when an event arrives, so without this a goal on an existing
+/// event or page would start at zero. Safe to repeat: completions are unique per event.
+async fn backfill_goal(tx: &mut Transaction<'_, Postgres>, goal: &Goal) -> Result<u64, ApiError> {
+    Ok(sqlx::query(
+        "INSERT INTO goal_completions(goal_id,event_id,site_id,visitor_id,occurred_at) \
+         SELECT $1,e.id,e.site_id,e.visitor_id,e.occurred_at FROM events e \
+         WHERE e.site_id=$2 AND e.event_name=$3 AND ($4::text IS NULL OR e.path LIKE $4) \
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(goal.id)
+    .bind(goal.site_id)
+    .bind(&goal.event_name)
+    .bind(&goal.path_pattern)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected())
+}
+
+async fn conversions(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+    Query(q): Query<ConversionsQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, false).await?;
+    Ok(Json(
+        conversions_report(
+            &s.pool,
+            site,
+            q.from,
+            q.to,
+            q.goal_id,
+            q.limit.unwrap_or(50),
+        )
+        .await?,
+    ))
+}
+
+/// Conversions for each goal over site-local inclusive dates: totals with the preceding
+/// period, daily rows, first-touch sources, and the most recent conversions.
+async fn conversions_report(
+    pool: &PgPool,
+    site: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+    goal: Option<Uuid>,
+    limit: i64,
+) -> Result<Value, ApiError> {
+    let ((start, end, prior), timezone) = bounds(pool, site, from, to).await?;
+    let limit = limit.clamp(0, 500);
+    let goals: Vec<Goal> = sqlx::query_as(
+        "SELECT id,site_id,name,event_name,path_pattern,created_at FROM goals \
+         WHERE site_id=$1 AND ($2::uuid IS NULL OR id=$2) ORDER BY created_at",
+    )
+    .bind(site)
+    .bind(goal)
+    .fetch_all(pool)
+    .await?;
+    if goal.is_some() && goals.is_empty() {
+        return Err(ApiError::NotFound);
+    }
+    let visitors = |a: DateTime<Utc>, b: DateTime<Utc>| {
+        sqlx::query_scalar::<_, i64>(
+            "SELECT count(DISTINCT visitor_id) FROM events \
+             WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human'",
+        )
+        .bind(site)
+        .bind(a)
+        .bind(b)
+        .fetch_one(pool)
+    };
+    let totals = |a: DateTime<Utc>, b: DateTime<Utc>| {
+        sqlx::query_as::<_, (Uuid, i64, i64)>(
+            "SELECT gc.goal_id,count(*)::bigint,count(DISTINCT gc.visitor_id)::bigint \
+             FROM goal_completions gc JOIN events e ON e.id=gc.event_id \
+             WHERE gc.site_id=$1 AND gc.occurred_at >= $2 AND gc.occurred_at < $3 \
+               AND e.traffic_class='human' GROUP BY gc.goal_id",
+        )
+        .bind(site)
+        .bind(a)
+        .bind(b)
+        .fetch_all(pool)
+    };
+    let daily_fut = sqlx::query_as::<_, (Uuid, NaiveDate, i64, i64)>(
+        "SELECT gc.goal_id,(gc.occurred_at AT TIME ZONE $4)::date local_day, \
+           count(*)::bigint,count(DISTINCT gc.visitor_id)::bigint \
+         FROM goal_completions gc JOIN events e ON e.id=gc.event_id \
+         WHERE gc.site_id=$1 AND gc.occurred_at >= $2 AND gc.occurred_at < $3 \
+           AND e.traffic_class='human' GROUP BY 1,2",
+    )
+    .bind(site)
+    .bind(start)
+    .bind(end)
+    .bind(&timezone)
+    .fetch_all(pool);
+    // A converter's source is their earliest retained human event (first touch): a signup
+    // event itself rarely carries the original referrer. It is not limited to the range, so
+    // a visit that began before local midnight keeps its source.
+    const FIRST_TOUCH: &str = "first_touch AS ( \
+           SELECT DISTINCT ON(visitor_id) visitor_id, \
+             COALESCE(utm_source,referrer_host,'(direct)') source, \
+             COALESCE(utm_medium,'(none)') medium, \
+             COALESCE(utm_campaign,'(none)') campaign \
+           FROM events WHERE site_id=$1 AND occurred_at < $3 \
+             AND traffic_class='human' \
+             AND visitor_id IN (SELECT visitor_id FROM conv) \
+           ORDER BY visitor_id,occurred_at)";
+    let sources_sql = format!(
+        "WITH conv AS ( \
+           SELECT gc.goal_id,gc.visitor_id,count(*) n \
+           FROM goal_completions gc JOIN events e ON e.id=gc.event_id \
+           WHERE gc.site_id=$1 AND gc.occurred_at >= $2 AND gc.occurred_at < $3 \
+             AND e.traffic_class='human' GROUP BY 1,2 \
+         ), {FIRST_TOUCH} \
+         SELECT conv.goal_id,ft.source,ft.medium,ft.campaign, \
+           sum(conv.n)::bigint conversions,count(*)::bigint converters \
+         FROM conv JOIN first_touch ft USING(visitor_id) \
+         GROUP BY 1,2,3,4 ORDER BY conversions DESC,converters DESC,2,3,4"
+    );
+    let sources_fut = sqlx::query_as::<_, (Uuid, String, String, String, i64, i64)>(&sources_sql)
+        .bind(site)
+        .bind(start)
+        .bind(end)
+        .fetch_all(pool);
+    type RecentRow = (
+        Uuid,
+        DateTime<Utc>,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Value,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
+    let recent_sql = format!(
+        "WITH recent AS ( \
+           SELECT gc.goal_id,gc.occurred_at,e.visitor_id,e.path,e.country_code::text country, \
+             e.device_type,e.properties \
+           FROM goal_completions gc JOIN events e ON e.id=gc.event_id \
+           WHERE gc.site_id=$1 AND gc.occurred_at >= $2 AND gc.occurred_at < $3 \
+             AND e.traffic_class='human' AND ($4::uuid IS NULL OR gc.goal_id=$4) \
+           ORDER BY gc.occurred_at DESC,gc.id LIMIT $5 \
+         ), conv AS (SELECT DISTINCT visitor_id FROM recent), {FIRST_TOUCH} \
+         SELECT r.goal_id,r.occurred_at,r.visitor_id,r.path,r.country,r.device_type,r.properties, \
+           ft.source,ft.medium,ft.campaign \
+         FROM recent r LEFT JOIN first_touch ft USING(visitor_id) \
+         ORDER BY r.occurred_at DESC"
+    );
+    let recent_fut = sqlx::query_as::<_, RecentRow>(&recent_sql)
+        .bind(site)
+        .bind(start)
+        .bind(end)
+        .bind(goal)
+        .bind(limit)
+        .fetch_all(pool);
+    // O(1) lookup via collection_health PK, falling back to indexed max(occurred_at) when
+    // events were inserted directly without updating collection_health.
+    let data_through_fut = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+        "SELECT COALESCE( \
+           (SELECT last_accepted_at FROM collection_health WHERE site_id=$1), \
+           (SELECT max(occurred_at) FROM events WHERE site_id=$1) \
+         )",
+    )
+    .bind(site)
+    .fetch_one(pool);
+    let (
+        current_visitors,
+        previous_visitors,
+        current,
+        previous,
+        daily,
+        sources,
+        recent,
+        data_through,
+    ) = tokio::try_join!(
+        visitors(start, end),
+        visitors(prior, start),
+        totals(start, end),
+        totals(prior, start),
+        daily_fut,
+        sources_fut,
+        recent_fut,
+        data_through_fut
+    )?;
+    let daily_map: std::collections::HashMap<(Uuid, NaiveDate), (i64, i64)> = daily
+        .into_iter()
+        .map(|(goal_id, day, convs, uniq)| ((goal_id, day), (convs, uniq)))
+        .collect();
+    let rate = |converters: i64, visitors: i64| {
+        if visitors == 0 {
+            0.0
+        } else {
+            converters as f64 * 100.0 / visitors as f64
+        }
+    };
+    let find = |rows: &[(Uuid, i64, i64)], id: Uuid| {
+        rows.iter()
+            .find(|row| row.0 == id)
+            .map_or((0, 0), |row| (row.1, row.2))
+    };
+    let names: std::collections::HashMap<Uuid, &str> =
+        goals.iter().map(|g| (g.id, g.name.as_str())).collect();
+    let goal_rows: Vec<Value> = goals
+        .iter()
+        .map(|g| {
+            let now = find(&current, g.id);
+            let before = find(&previous, g.id);
+            let days: Vec<Value> = from
+                .iter_days()
+                .take_while(|day| *day <= to)
+                .map(|day| {
+                    let (convs, uniq) = daily_map.get(&(g.id, day)).copied().unwrap_or((0, 0));
+                    json!({
+                        "date":day,
+                        "conversions":convs,
+                        "uniqueConverters":uniq
+                    })
+                })
+                .collect();
+            let top_sources: Vec<Value> = sources
+                .iter()
+                .filter(|row| row.0 == g.id)
+                .take(10)
+                .map(|row| {
+                    json!({
+                        "source":row.1,"medium":row.2,"campaign":row.3,
+                        "conversions":row.4,"uniqueConverters":row.5
+                    })
+                })
+                .collect();
+            json!({
+                "goalId":g.id,"name":g.name,"eventName":g.event_name,
+                "pathPattern":g.path_pattern,"createdAt":g.created_at,
+                "conversions":metric(now.0,before.0),
+                "uniqueConverters":metric(now.1,before.1),
+                "conversionRate":rate(now.1,current_visitors),
+                "previousConversionRate":rate(before.1,previous_visitors),
+                "daily":days,
+                "topSources":top_sources
+            })
+        })
+        .collect();
+    let recent: Vec<Value> = recent
+        .into_iter()
+        .map(|row| {
+            json!({
+                "goalId":row.0,"goalName":names.get(&row.0).copied().unwrap_or_default(),
+                "occurredAt":row.1,"visitorId":row.2,"page":row.3,"country":row.4,
+                "device":row.5,"properties":row.6,
+                "source":row.7.unwrap_or_else(|| "(direct)".into()),
+                "medium":row.8.unwrap_or_else(|| "(none)".into()),
+                "campaign":row.9.unwrap_or_else(|| "(none)".into())
+            })
+        })
+        .collect();
+    Ok(json!({
+      "siteId":site,"from":from,"to":to,"timezone":timezone,
+      "generatedAt":Utc::now(),"dataThrough":data_through,
+      "visitors":metric(current_visitors,previous_visitors),
+      "goals":goal_rows,
+      "recentConversions":recent,
+      "definitions":{
+        "conversion":"One human event that matched the goal's eventName and optional pathPattern.",
+        "uniqueConverters":"Distinct site-scoped rotating visitor identifiers with at least one conversion.",
+        "conversionRate":"uniqueConverters as a percent of distinct human visitors in the range.",
+        "source":"The converter's earliest retained human event, which can precede the range (a visit that started before local midnight): utm_source, else referrer host, else (direct).",
+        "comparison":"Immediately preceding date range with the same number of site-local calendar days."
+      },
+      "evidence":{
+        "source":"Slimlytics goal completions joined to the event store",
+        "trafficClass":"human",
+        "dateBoundary":"site-local inclusive dates",
+        "freshnessField":"dataThrough"
+      }
+    }))
+}
+
 async fn delete_goal(
     State(s): State<AppState>,
     CurrentUser(u): CurrentUser,
     Path((site, goal)): Path<(Uuid, Uuid)>,
 ) -> Result<StatusCode, ApiError> {
     require_site(&s.pool, u, site, true).await?;
-    sqlx::query("DELETE FROM goals WHERE id=$1 AND site_id=$2")
+    remove_goal(&s.pool, site, goal).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Deletes a goal under the site's goal lock, so it cannot vanish while `ensure_goal` is
+/// returning it as reused. True when the goal existed.
+async fn remove_goal(pool: &PgPool, site: Uuid, goal: Uuid) -> Result<bool, ApiError> {
+    let mut tx = pool.begin().await?;
+    lock_site_goals(&mut tx, site, false).await?;
+    let deleted = sqlx::query("DELETE FROM goals WHERE id=$1 AND site_id=$2")
         .bind(goal)
         .bind(site)
-        .execute(&s.pool)
-        .await?;
-    Ok(StatusCode::NO_CONTENT)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    tx.commit().await?;
+    Ok(deleted == 1)
 }
 async fn export_csv(
     State(s): State<AppState>,
@@ -3754,21 +6798,71 @@ async fn export_csv(
 ) -> Result<impl IntoResponse, ApiError> {
     require_site(&s.pool, u, site, false).await?;
     let ((a, b, _), _) = bounds(&s.pool, site, q.from, q.to).await?;
-    let rows: Vec<CsvRow> = sqlx::query_as("SELECT occurred_at,event_name,path,visitor_id,referrer_host,utm_campaign FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 ORDER BY occurred_at").bind(site).bind(a).bind(b).fetch_all(&s.pool).await?;
-    let mut w = csv::Writer::from_writer(vec![]);
-    w.write_record([
-        "occurred_at",
-        "event_name",
-        "path",
-        "visitor_id",
-        "referrer",
-        "campaign",
-    ])
-    .map_err(|_| ApiError::Internal)?;
-    for r in rows {
-        w.serialize(r).map_err(|_| ApiError::Internal)?
-    }
-    let data = w.into_inner().map_err(|_| ApiError::Internal)?;
+    let pool = s.pool.clone();
+    let stream = async_stream::stream! {
+        let mut header_writer = csv::Writer::from_writer(Vec::with_capacity(128));
+        if header_writer
+            .write_record([
+                "occurred_at",
+                "event_name",
+                "path",
+                "visitor_id",
+                "referrer",
+                "campaign",
+            ])
+            .is_err()
+        {
+            yield Err(std::io::Error::other("csv header error"));
+            return;
+        }
+        match header_writer.into_inner() {
+            Ok(header_bytes) => yield Ok::<Vec<u8>, std::io::Error>(header_bytes),
+            Err(_) => {
+                yield Err(std::io::Error::other("csv header flush error"));
+                return;
+            }
+        }
+
+        let mut rows = sqlx::query_as::<_, CsvRow>(
+            "SELECT occurred_at,event_name,path,visitor_id,referrer_host,utm_campaign \
+             FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 \
+             ORDER BY occurred_at",
+        )
+        .bind(site)
+        .bind(a)
+        .bind(b)
+        .fetch(&pool);
+
+        let mut buf = Vec::with_capacity(8192);
+        let mut buffered_rows = 0_usize;
+        while let Some(item) = rows.next().await {
+            let row = match item {
+                Ok(row) => row,
+                Err(err) => {
+                    yield Err(std::io::Error::other(err.to_string()));
+                    return;
+                }
+            };
+            let serialized = {
+                let mut w = csv::WriterBuilder::new()
+                    .has_headers(false)
+                    .from_writer(&mut buf);
+                w.serialize(row).and_then(|_| w.flush().map_err(csv::Error::from))
+            };
+            if serialized.is_err() {
+                yield Err(std::io::Error::other("csv serialize error"));
+                return;
+            }
+            buffered_rows += 1;
+            if buffered_rows >= 128 || buf.len() >= 16384 {
+                yield Ok(std::mem::take(&mut buf));
+                buffered_rows = 0;
+            }
+        }
+        if !buf.is_empty() {
+            yield Ok(buf);
+        }
+    };
     Ok((
         [
             (header::CONTENT_TYPE, "text/csv; charset=utf-8"),
@@ -3777,7 +6871,7 @@ async fn export_csv(
                 "attachment; filename=events.csv",
             ),
         ],
-        data,
+        Body::from_stream(stream),
     ))
 }
 async fn stream(
@@ -3789,13 +6883,23 @@ async fn stream(
     let token = q.token.as_deref().ok_or(ApiError::Unauthorized)?;
     // EventSource cannot set Authorization; accept session JWTs or personal API tokens.
     let u = if token.starts_with("slyt_") {
-        sqlx::query_scalar(
-            "UPDATE api_tokens SET last_used_at=now() WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND oauth_resource IS NULL RETURNING user_id",
+        let row: Option<(Uuid, Uuid, bool)> = sqlx::query_as(
+            "SELECT id,user_id,
+               (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
+             FROM api_tokens
+             WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND oauth_resource IS NULL",
         )
         .bind(hash_api_token(token))
         .fetch_optional(&s.pool)
-        .await?
-        .ok_or(ApiError::Unauthorized)?
+        .await?;
+        let (token_id, user_id, touch) = row.ok_or(ApiError::Unauthorized)?;
+        if touch {
+            let _ = sqlx::query("UPDATE api_tokens SET last_used_at=now() WHERE id=$1")
+                .bind(token_id)
+                .execute(&s.pool)
+                .await;
+        }
+        user_id
     } else {
         authenticate_jwt(&s, token).await?.user_id
     };
@@ -3819,7 +6923,7 @@ async fn stream(
     .await?;
     let resync = replay.len() > 1000;
     let replay = if resync { Vec::new() } else { replay };
-    let rx = s.stream_tx.subscribe();
+    let rx = s.subscribe_site(site);
     let initial = tokio_stream::iter(replay.into_iter().map(|(id, payload)| {
         Ok(Event::default()
             .id(id.to_string())

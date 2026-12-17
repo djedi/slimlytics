@@ -147,7 +147,9 @@ async fn password_matches(state: &AppState, user: Uuid, password: &str) -> Resul
         .bind(user)
         .fetch_one(&state.pool)
         .await?;
-    Ok(verify_password(password, &hash).unwrap_or(false))
+    Ok(verify_password_async(password.to_owned(), hash)
+        .await
+        .unwrap_or(false))
 }
 
 #[derive(Deserialize, Default)]

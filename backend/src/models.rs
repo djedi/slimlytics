@@ -184,7 +184,14 @@ pub struct CollectInput {
     pub screen_width: Option<u32>,
     pub privacy_control: Option<String>,
     pub tracker_version: Option<String>,
+    /// `navigator.webdriver` when true. Not kept as a field: the event is recorded as automated
+    /// traffic with `bot_reason='webdriver'`. Optional so trackers older than 1.2.0 keep ingesting.
+    #[serde(default)]
+    pub webdriver: bool,
 }
+/// Largest serialized `properties` object an event may carry, from the browser or a server.
+pub const MAX_EVENT_PROPERTIES_BYTES: usize = 16 * 1024;
+
 fn pageview() -> String {
     "pageview".into()
 }
@@ -192,16 +199,45 @@ fn empty_object() -> Value {
     Value::Object(Default::default())
 }
 
+/// Optional inclusive date range for goal statistics; both dates or neither.
+#[derive(Debug, Deserialize)]
+pub struct GoalsQuery {
+    pub from: Option<NaiveDate>,
+    pub to: Option<NaiveDate>,
+}
+#[derive(Debug, Deserialize)]
+pub struct EventsQuery {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    /// Only events with exactly this name (for example `signup`).
+    pub name: Option<String>,
+}
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ConversionsQuery {
+    pub from: NaiveDate,
+    pub to: NaiveDate,
+    pub goal_id: Option<Uuid>,
+    pub limit: Option<i64>,
+}
 #[derive(Debug, Deserialize)]
 pub struct RangeQuery {
     pub from: NaiveDate,
     pub to: NaiveDate,
+    #[serde(default)]
+    pub compare: crate::reporting::Compare,
+    /// Honoured by the overview and all-sites summary only; other range endpoints stay human.
+    #[serde(default)]
+    pub traffic: crate::reporting::TrafficView,
 }
 #[derive(Debug, Deserialize)]
 pub struct ReportQuery {
     pub from: NaiveDate,
     pub to: NaiveDate,
     pub limit: Option<i64>,
+    /// Honoured by dimension reports only; other report endpoints stay human.
+    #[serde(default)]
+    pub traffic: crate::reporting::TrafficView,
 }
 #[derive(Debug, Deserialize)]
 pub struct StreamQuery {
@@ -323,6 +359,50 @@ pub struct Overview {
     pub bounce_rate: f64,
     pub avg_duration_seconds: f64,
     pub trend: Vec<TrendPoint>,
+    /// Hour-by-hour traffic for single-day ranges, with the comparison day alongside.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hourly: Option<Vec<HourPoint>>,
+}
+
+/// One hour of a single-day range and the same local clock hour of its comparison day. A
+/// daylight saving day has 23 or 25 of them. The day's own counts are null for hours that
+/// have not started yet.
+#[derive(Debug, Serialize, sqlx::FromRow)]
+#[serde(rename_all = "camelCase")]
+pub struct HourPoint {
+    pub hour: i32,
+    pub visitors: Option<i64>,
+    pub page_views: Option<i64>,
+    pub previous_visitors: i64,
+    pub previous_page_views: i64,
+}
+
+/// One site's card on the all-sites dashboard: the overview metrics it shows, without the
+/// sessions and custom-event comparisons only the single-site overview needs.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteSummary {
+    pub site_id: Uuid,
+    pub views: i64,
+    pub visitors: Metric,
+    pub current_online: i64,
+    pub bounce_rate: f64,
+    pub avg_duration_seconds: f64,
+    pub trend: Vec<TrendPoint>,
+    /// Hour-by-hour traffic for single-day ranges, so a card draws the day's shape rather
+    /// than a single point.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hourly: Option<Vec<HourTotal>>,
+}
+
+/// One hour of a single-day range on an all-sites card, without the comparison day: see
+/// `HourPoint`. The counts are null for hours that have not started yet.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HourTotal {
+    pub hour: i32,
+    pub visitors: Option<i64>,
+    pub page_views: Option<i64>,
 }
 
 #[derive(Debug, Serialize, sqlx::FromRow)]

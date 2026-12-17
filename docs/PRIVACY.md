@@ -13,6 +13,7 @@ Slimlytics is cookieless by default and designed to answer site-analytics questi
 - Do Not Track stops collection by default
 - Global Privacy Control defaults to privacy-reduced collection: no title, custom properties, region, or city
 - Collection can be disabled until the host application grants consent
+- Automation detection uses no fingerprint: the tracker sends a single `navigator.webdriver` boolean, and only when it is true. The flag is not kept as a field or combined with other device characteristics; the event is recorded as automated traffic with the reason `webdriver`, excluded from visitor reports, and never used to identify or profile a visitor. A server-side job likewise records visitor-days that browse like crawlers as automated (reason `rapid`), using only the page-view timing, paths, and referrers already collected, and browser events whose user agent names no browser or operating system are recorded with the reason `unparseable-ua`
 - The optional "ignore my visits" flag lives only in the site owner's own browser `localStorage`, is written only when the owner opens a `#slimlytics-ignore` link, and is never sent anywhere
 
 ## Sensitive URL data
@@ -33,7 +34,7 @@ Site owners should avoid putting personal or secret data into URLs at all. Confi
 
 Raw addresses are used only transiently for abuse controls, crawler-network classification, and coarse location derivation when enabled. Persisted visitor identifiers must be one-way, site-scoped, and rotated. Application logs must not include raw authorization tokens, passwords, full IP addresses, or unredacted collector payloads.
 
-Server-side ingestion follows the same rule: a supplied access-log IP is used transiently for classification, optional GeoIP, and rotating HMAC identifiers, then discarded. Server ingestion is marked separately from browser collection and accepts only bounded request metadata for the configured site domain.
+Server-side ingestion follows the same rule: a supplied access-log IP is used transiently for classification, optional GeoIP, and rotating HMAC identifiers, then discarded. Server ingestion is marked separately from browser collection and accepts only bounded request metadata and the same flat, size-limited event properties as browser collection for the configured site domain. Callers must not send events for visitors who opted out through consent, DNT, or GPC.
 
 Trusted edge location headers or an optional local GeoIP database can populate country, continent, region, and city. Region and city are discarded when Global Privacy Control is active. Slimlytics never stores coordinates. The default database is DB-IP City Lite (CC BY 4.0, "IP Geolocation by DB-IP"), downloaded with `make geoip`; lookups run locally and never send visitor IPs to a third party.
 
@@ -47,6 +48,10 @@ Initialize the tracker with collection disabled when consent is legally or contr
 
 ## Connected services
 
-Google Search Console is optional and requests only the `webmasters.readonly` scope. Refresh tokens are encrypted with the deployment's integration key. Disconnecting deletes the token and all cached Search Console metrics for that site.
+Google Search Console is optional and requests the `webmasters` and `siteverification` scopes: Search Console access to read search performance and, when the user asks, add the site as a domain property; Site Verification access to verify that property after the user publishes the DNS TXT record Google issues. Slimlytics never adds or verifies a property on its own. Refresh tokens are encrypted with the deployment's integration key. Disconnecting deletes the token and all cached Search Console metrics for that site.
+
+Bing Webmaster Tools is optional. The site owner either signs in with Bing (when the deployment has registered a Bing OAuth client), which gives Slimlytics a refresh token with the `webmaster.manage` scope, or pastes an API key generated in Bing Webmaster Tools. Either credential is encrypted with the same integration key, sent only to Bing, and used only to read query, page, and traffic statistics for the matching site and, when the owner asks, to add the site's domain to their Bing account and verify it. Disconnecting deletes the credential and all cached Bing metrics for that site; revoke the key or the app's access in Bing Webmaster Tools to invalidate it there too.
+
+Porkbun DNS automation is optional and per user. The user's Porkbun API key and secret key are encrypted with the same integration key, checked once with Porkbun's ping, and then used only when that user adds a site to Google Search Console or Bing: Slimlytics looks up which of the user's Porkbun domains holds the site and creates that one verification record (a TXT for Google, a CNAME for Bing). It never edits or deletes records, and other members of a site never use someone else's keys. Disconnecting deletes both keys; revoke the key at porkbun.com to invalidate it there too.
 
 Scheduled-report webhook URLs and delivery outcomes are stored as site configuration. Payloads contain aggregate marketing evidence, not raw IP addresses or form values. Webhook bodies are signed, redirects are refused, and private network destinations are blocked.

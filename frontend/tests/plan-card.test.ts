@@ -33,6 +33,18 @@ describe('plan card', () => {
     expect(screen.queryByRole('button', { name: /Upgrade to Free/ })).toBeNull();
   });
 
+  it('never rounds the near-limit note up to 100% below the limit', () => {
+    render(PlanCard, { props: { status: status({ usage: { sites: 1, pageViewsToday: 2999 } }), onCheckout: vi.fn(), onPortal: vi.fn() } });
+    expect(document.body).toHaveTextContent('You’ve used 99% of today’s page views.');
+  });
+
+  it('fills the meter of a zero-view plan once a page view arrives', () => {
+    const none = { ...plans[0], dailyPageViews: 0 };
+    render(PlanCard, { props: { status: status({ plan: none, plans: [none], usage: { sites: 1, pageViewsToday: 1 } }), onCheckout: vi.fn(), onPortal: vi.fn() } });
+    expect(document.body).toHaveTextContent('You’re over today’s limit');
+    expect(document.querySelector('.meter.full i')).toHaveStyle('width: 100%');
+  });
+
   it('keeps Manage billing for a comped account that still has a Stripe customer', () => {
     render(PlanCard, { props: { status: status({ planSource: 'admin', hasBillingAccount: true }), onCheckout: vi.fn(), onPortal: vi.fn() } });
     expect(screen.getByRole('button', { name: /Manage billing/ })).toBeInTheDocument();

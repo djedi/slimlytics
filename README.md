@@ -30,7 +30,7 @@ Plan limits and current prices are on the [pricing page](https://slimlytics.com/
 - **Private by default.** No tracking cookies, no cross-site profiles, no form capture. Sensitive query parameters are redacted before storage, and Do Not Track and Global Privacy Control are respected.
 - **Real-time Spy.** Watch visitors arrive and move through your site as it happens.
 - **Reports that matter.** Pages, referrers, countries, devices, campaigns, visitors, and custom events, ranked and exportable to CSV.
-- **Goals and marketing insights.** Goals, UTM attribution, journeys, sequential funnels, revenue, anomalies, AI referrals and crawlers, and optional Google Search Console sync.
+- **Goals and marketing insights.** Goals, UTM attribution, journeys, sequential funnels, revenue, anomalies, AI referrals and crawlers, and optional Google Search Console sync with a dashboard view of queries, pages, countries, and devices. Slimlytics can add and DNS-verify a site's Search Console property for you. Bing Webmaster Tools (which also covers DuckDuckGo, Yahoo, and Ecosia) connects with a Bing sign-in or an API key, and Slimlytics can add and verify the site in Bing for you. Connect Porkbun once in your account and Slimlytics also creates the DNS verification records for Google and Bing, so the whole setup happens without leaving Slimlytics.
 - **First-party delivery.** Serve the tracker from your own domain with generated Caddy, Nginx, or Apache routes, so ad blockers break it less often.
 - **Agent-native.** A remote MCP server with browser OAuth lets Claude Code, Codex, Hermes, or any MCP client create your site, wire up tracking, and verify it.
 - **Fast and small.** A Rust API, PostgreSQL, and a Svelte dashboard with light, dark, and system themes.
@@ -64,7 +64,7 @@ Everything below is for running your own instance or contributing. If you just w
 - Standard UTM attribution and basic goals
 - CSV export
 - Cookieless tracking by default
-- Bot filtering by crawler product name and by published Google, Meta, and Bing crawler networks
+- Bot filtering by crawler product name, by published Google, Meta, and Bing crawler networks, and by heuristics that record automated browsers (`navigator.webdriver`, unrecognisable user agents, crawl-speed browsing) as bots with a stored reason
 - "Ignore my visits" opt-out link per browser, with no cookies
 - Sensitive query-parameter redaction and no form capture
 - First-party tracker delivery to reduce accidental blocking
@@ -181,7 +181,7 @@ The tracker never captures form values. Cookieless tracking, Do Not Track, and G
 Install the `slimlytics` binary with Rust's Cargo:
 
 ```bash
-curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/djedi/slimlytics/cli-v0.2.0/scripts/install-cli.sh | sh
+cargo install --locked --git https://github.com/djedi/slimlytics --tag cli-v0.2.0 slimlytics-cli
 slimlytics auth login --email you@example.com
 ```
 
@@ -233,7 +233,7 @@ scripts/admin-grant.sh you@example.com            # make an admin
 scripts/admin-grant.sh you@example.com --revoke   # remove admin access
 ```
 
-An admin must add a passkey under **Account security** (`/account`). The portal then requires a session that verified that passkey within the last 12 hours. If someone loses every passkey, confirm their identity and run `scripts/passkey-reset.sh EMAIL`; they can then sign in with their password and add a new one.
+An admin must add a passkey under **Account** (`/account`). The portal then requires a session that verified that passkey within the last 12 hours. If someone loses every passkey, confirm their identity and run `scripts/passkey-reset.sh EMAIL`; they can then sign in with their password and add a new one.
 
 ## Security
 

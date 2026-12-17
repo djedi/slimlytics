@@ -1,59 +1,98 @@
-name: CI
+name: Build and deploy
 
+# PRs: test and build release artifacts in the background (nothing is required to merge).
+# The artifacts are stored on the runner host under the tested tree's hash.
+# Merge to main: when main's tree matches a tested PR build, deploy those artifacts at once;
+# otherwise test, build, and deploy in this run.
 on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
-# Cancel superseded runs of the same PR/branch.
+# Never cancel a main run mid-deploy: a newer merge waits, and a newer pending run replaces an
+# older pending one (its deploy includes those commits). A PR update cancels its stale run.
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  group: build-and-deploy-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
+  # Release artifacts by git tree hash under the runner user's home, shared by every runner
+  # on the host (each step expands it as "$HOME/$RELEASE_STORE"). Keep it on the internal disk:
+  # macOS denies launchd services, which is how the runners run, access to external volumes,
+  # so a path under a home directory symlinked to one (such as ~/.cache) fails with
+  # "Operation not permitted".
+  RELEASE_STORE: .local/share/slimlytics-ci/releases
   JWT_SECRET: ci-only-jwt-secret-at-least-thirty-two-bytes
   VISITOR_HASH_SECRET: ci-only-visitor-secret-at-least-thirty-two-bytes
 
 jobs:
-  changes:
+  release:
     # Keep fork PR code off the persistent self-hosted machine.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    runs-on: ubuntu-latest
+    # On the runner host, so it can see whether this tree's release was already built and tested.
+    runs-on: [self-hosted, macOS, ARM64, slimlytics]
     outputs:
-      backend: ${{ steps.select.outputs.backend }}
-      web: ${{ steps.select.outputs.web }}
-      cli: ${{ steps.select.outputs.cli }}
-      container: ${{ steps.select.outputs.container }}
+      tree: ${{ steps.release.outputs.tree }}
+      prebuilt: ${{ steps.release.outputs.prebuilt }}
+      stored: ${{ steps.release.outputs.stored }}
     steps:
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-      - name: Test change selection
+      - name: Find a tested release for this tree
+        id: release
         run: |
-          node --test scripts/ci-changes.test.mjs
-          python3 .github/scripts/local_pr_review_test.py -v
-      - name: Select affected checks
-        id: select
-        env:
-          CI_BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          CI_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-        run: node scripts/ci-changes.mjs
+          tree="$(git rev-parse 'HEAD^{tree}')"
+          echo "tree=$tree" >> "$GITHUB_OUTPUT"
+          if [[ -d "$HOME/$RELEASE_STORE/$tree" ]]; then
+            touch "$HOME/$RELEASE_STORE/$tree"
+            echo "stored=true" >> "$GITHUB_OUTPUT"
+          fi
+          # Only main may skip the gates. PRs always smoke-test the immutable winner.
+          if [[ "$GITHUB_EVENT_NAME" != pull_request && -s "$HOME/$RELEASE_STORE/$tree/TESTED" ]]; then
+            echo "::notice::Deploying the release already built and tested for tree ${tree:0:12}."
+            # Mark it recently used so retention cleanup keeps it.
+            touch "$HOME/$RELEASE_STORE/$tree"
+            echo "prebuilt=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prebuilt=false" >> "$GITHUB_OUTPUT"
+          fi
 
   backend:
-    needs: changes
-    # Select only affected PR checks; pushes to main select all gates.
-    if: needs.changes.outputs.backend == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, macOS, ARM64, slimlytics]
+    needs: release
+    # Every gate runs, so a passing PR vouches for the whole tree; main skips them only when
+    # its tree is already tested.
+    if: needs.release.outputs.prebuilt != 'true'
+    runs-on: >-
+      ${{ fromJSON(github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'djedi' && github.actor == 'djedi' && github.base_ref == 'main' && '["rivet-backend-ci-01"]' || '["self-hosted", "macOS", "ARM64", "slimlytics"]') }}
+    timeout-minutes: 24
     env:
       # Persistent across runs on the self-hosted runner, so builds are incremental.
       CARGO_TARGET_DIR: ${{ github.workspace }}/../.cargo-target/backend
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust in disposable Linux guest
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --tlsv1.2 https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o rustup-init
+          echo 'b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  rustup-init' | sha256sum -c -
+          chmod +x rustup-init
+          ./rustup-init -y --profile minimal --default-toolchain 1.97.1 --component clippy,rustfmt --no-modify-path
+          cd "$GITHUB_WORKSPACE"
+          "$HOME/.cargo/bin/rustup" show active-toolchain
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          printf '%s\n' CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=3 CARGO_HTTP_MULTIPLEXING=false CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - name: Toolchain PATH
+        if: runner.os == 'macOS'
         run: |
           echo /opt/homebrew/opt/rustup/bin >> "$GITHUB_PATH"
           echo /opt/homebrew/opt/node@24/bin >> "$GITHUB_PATH"
@@ -85,13 +124,36 @@ jobs:
         run: if [ -n "${PG_CONTAINER:-}" ]; then docker rm -f "$PG_CONTAINER"; fi
 
   web:
-    needs: changes
-    # Select only affected PR checks; pushes to main select all gates.
-    if: needs.changes.outputs.web == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, macOS, ARM64, slimlytics]
+    needs: release
+    # Every gate runs, so a passing PR vouches for the whole tree; main skips them only when
+    # its tree is already tested.
+    if: needs.release.outputs.prebuilt != 'true'
+    # Same-repository owner PRs use a disposable guest. Main keeps the release toolchain.
+    runs-on: >-
+      ${{ fromJSON(github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'djedi' && github.actor == 'djedi' && github.base_ref == 'main' && '["rivet-web-ci-01"]' || '["self-hosted", "macOS", "ARM64", "slimlytics"]') }}
+    timeout-minutes: 16
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install verified npm in guest
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_tgz="$RUNNER_TEMP/npm.tgz"
+          npm_dir="$RUNNER_TEMP/npm"
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            https://registry.npmjs.org/npm/-/npm-10.9.2.tgz -o "$npm_tgz"
+          test "$(openssl dgst -sha512 -binary "$npm_tgz" | openssl base64 -A)" = \
+            'iriPEPIkoMYUy3F6f3wwSZAU93E0Eg6cHwIR6jzzOXWSy+SD/rOODEs74cVONHKSx2obXtuUoyidVEhISrisgQ=='
+          mkdir "$npm_dir"
+          tar xzf "$npm_tgz" -C "$npm_dir" --strip-components=1
+          chmod +x "$npm_dir/bin/npm-cli.js"
+          ln -sf "$npm_dir/bin/npm-cli.js" "$npm_dir/bin/npm"
+          echo "$npm_dir/bin" >> "$GITHUB_PATH"
       - name: Toolchain PATH
+        if: runner.os == 'macOS'
         run: |
           echo /opt/homebrew/opt/rustup/bin >> "$GITHUB_PATH"
           echo /opt/homebrew/opt/node@24/bin >> "$GITHUB_PATH"
@@ -113,15 +175,35 @@ jobs:
         run: npm --prefix frontend run check && npm --prefix frontend test -- --run && npm --prefix frontend run build
 
   cli:
-    needs: changes
-    # Select only affected PR checks; pushes to main select all gates.
-    if: needs.changes.outputs.cli == 'true' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
-    runs-on: [self-hosted, macOS, ARM64, slimlytics]
+    needs: release
+    # Every gate runs, so a passing PR vouches for the whole tree; main skips them only when
+    # its tree is already tested.
+    if: needs.release.outputs.prebuilt != 'true'
+    runs-on: >-
+      ${{ fromJSON(github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'djedi' && github.actor == 'djedi' && github.base_ref == 'main' && '["rivet-cli-ci-01"]' || '["self-hosted", "macOS", "ARM64", "slimlytics"]') }}
+    timeout-minutes: 24
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/../.cargo-target/cli
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust in disposable Linux guest
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --tlsv1.2 https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o rustup-init
+          echo 'b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  rustup-init' | sha256sum -c -
+          chmod +x rustup-init
+          ./rustup-init -y --profile minimal --default-toolchain 1.97.1 --component clippy,rustfmt --no-modify-path
+          cd "$GITHUB_WORKSPACE"
+          "$HOME/.cargo/bin/rustup" show active-toolchain
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          printf '%s\n' CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=3 CARGO_HTTP_MULTIPLEXING=false CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - name: Toolchain PATH
+        if: runner.os == 'macOS'
         run: |
           echo /opt/homebrew/opt/rustup/bin >> "$GITHUB_PATH"
           echo /opt/homebrew/opt/node@24/bin >> "$GITHUB_PATH"
@@ -135,43 +217,255 @@ jobs:
         run: cargo test --manifest-path cli/Cargo.toml --all-targets
       - name: Locked release build and installer syntax
         run: cargo build --manifest-path cli/Cargo.toml --release --locked && sh -n scripts/install-cli.sh
+      # The fastest gate also carries the repository tooling tests.
+      - name: Local AI reviewer contract tests
+        run: python3 .github/scripts/local_pr_review_test.py -v
 
-  container:
-    # Self-hosted runner on a public repo: never run fork PR code on it.
-    # Allow unrelated jobs to be skipped, but never build after a failure/cancellation.
-    if: >-
-      ${{ !failure() && !cancelled() && needs.changes.result == 'success' &&
-          needs.changes.outputs.container == 'true' &&
-          (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+  artifacts:
+    # The production release: x86-64 backend binary and frontend build, packaged into images
+    # on the server at deploy time instead of compiled there.
+    needs: release
+    if: needs.release.outputs.prebuilt != 'true'
+    runs-on: >-
+      ${{ fromJSON(github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'djedi' && github.actor == 'djedi' && github.base_ref == 'main' && '["rivet-artifacts-ci-01"]' || '["self-hosted", "macOS", "ARM64", "slimlytics"]') }}
+    timeout-minutes: 24
+    outputs:
+      payload: ${{ steps.package.outputs.payload }}
+      bundle: ${{ steps.upload.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust in disposable Linux guest
+        if: runner.os == 'Linux' && needs.release.outputs.stored != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --tlsv1.2 https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o rustup-init
+          echo 'b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  rustup-init' | sha256sum -c -
+          chmod +x rustup-init
+          ./rustup-init -y --profile minimal --default-toolchain 1.97.1 --component clippy,rustfmt --no-modify-path
+          cd "$GITHUB_WORKSPACE"
+          "$HOME/.cargo/bin/rustup" show active-toolchain
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          printf '%s\n' CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=3 CARGO_HTTP_MULTIPLEXING=false CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
+      - name: Install verified npm in guest
+        if: runner.os == 'Linux' && needs.release.outputs.stored != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_tgz="$RUNNER_TEMP/npm.tgz"
+          npm_dir="$RUNNER_TEMP/npm"
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            https://registry.npmjs.org/npm/-/npm-10.9.2.tgz -o "$npm_tgz"
+          test "$(openssl dgst -sha512 -binary "$npm_tgz" | openssl base64 -A)" = \
+            'iriPEPIkoMYUy3F6f3wwSZAU93E0Eg6cHwIR6jzzOXWSy+SD/rOODEs74cVONHKSx2obXtuUoyidVEhISrisgQ=='
+          mkdir "$npm_dir"
+          tar xzf "$npm_tgz" -C "$npm_dir" --strip-components=1
+          chmod +x "$npm_dir/bin/npm-cli.js"
+          ln -sf "$npm_dir/bin/npm-cli.js" "$npm_dir/bin/npm"
+          echo "$npm_dir/bin" >> "$GITHUB_PATH"
+      - name: Compile and package native AMD64 release
+        id: package
+        if: runner.os == 'Linux' && needs.release.outputs.stored != 'true'
+        env:
+          TREE: ${{ needs.release.outputs.tree }}
+          NATIVE_AMD64: '1'
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          ./scripts/build-prebuilt.sh "$RUNNER_TEMP/payload"
+          payload=$(python3 .github/scripts/release_digest.py "$RUNNER_TEMP/payload" "$TREE")
+          echo "payload=$payload" >> "$GITHUB_OUTPUT"
+      - name: Transfer only the public prebuilt payload
+        id: upload
+        if: runner.os == 'Linux' && needs.release.outputs.stored != 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ needs.release.outputs.tree }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/payload/
+          include-hidden-files: true
+          if-no-files-found: error
+          retention-days: 1
+      - name: Toolchain PATH
+        if: runner.os == 'macOS'
+        run: |
+          echo /opt/homebrew/opt/node@24/bin >> "$GITHUB_PATH"
+          echo /opt/homebrew/bin >> "$GITHUB_PATH"
+          echo /usr/local/bin >> "$GITHUB_PATH"
+      - name: Build release artifacts
+        if: runner.os == 'macOS'
+        env:
+          TREE: ${{ needs.release.outputs.tree }}
+        run: |
+          store="$HOME/$RELEASE_STORE"
+          mkdir -p "$store"
+          # Releases are immutable: a complete one for this tree is reused, never replaced.
+          if [[ -d "$store/$TREE" ]]; then
+            echo "Reusing the release already built for tree ${TREE:0:12}."
+            touch "$store/$TREE"
+            exit 0
+          fi
+          staging="$store/.staging-${{ github.run_id }}-${{ github.run_attempt }}"
+          ./scripts/build-prebuilt.sh "$staging"
+          # Atomic publish: rename(2) fails if a concurrent run already published this tree,
+          # in which case that release is kept and this copy is discarded.
+          python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$staging" "$store/$TREE" \
+            || echo "Tree ${TREE:0:12} was published concurrently; keeping that release."
+          rm -rf "$staging"
+
+  smoke:
+    # Run the exact production images (amd64, emulated) as a composed stack before the release
+    # can be marked deployable or shipped.
+    needs: [release, artifacts]
+    outputs:
+      identity: ${{ steps.snapshot.outputs.identity }}
     runs-on: [self-hosted, macOS, ARM64, slimlytics]
-    needs: [changes, backend, web, cli]
     env:
-      COMPOSE_PROJECT_NAME: slimlytics-ci-${{ github.run_id }}-${{ github.run_attempt }}
-      HTTP_PORT: "18080"
-      COMPOSE_FILE: compose.yaml:compose.ci.yaml
-      CI_RUN_WEB_CHECKS: ${{ needs.web.result == 'success' && 'false' || 'true' }}
+      COMPOSE_PROJECT_NAME: slimlytics-smoke-${{ github.run_id }}-${{ github.run_attempt }}
+      COMPOSE_FILE: compose.yaml:compose.ci.yaml:compose.prebuilt.yaml
+      # Any free loopback port, so concurrent runs do not collide.
+      HTTP_PORT: "0"
     steps:
       - uses: actions/checkout@v7
       - name: Toolchain PATH
         run: |
           echo /opt/homebrew/bin >> "$GITHUB_PATH"
           echo /usr/local/bin >> "$GITHUB_PATH"
+      - name: Download the exact Linux artifact from this run
+        if: needs.artifacts.outputs.bundle != ''
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.artifacts.outputs.bundle }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/incoming-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: Verify and snapshot the immutable winner for smoke testing
+        id: snapshot
+        env:
+          TREE: ${{ needs.release.outputs.tree }}
+          EXPECTED: ${{ needs.artifacts.outputs.payload }}
+          BUNDLE: ${{ needs.artifacts.outputs.bundle }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
+          python3 -B .github/scripts/release_digest_test.py
+          python3 -B .github/scripts/release_store.py "$RUNNER_TEMP/incoming-${{ github.run_id }}-${{ github.run_attempt }}"
       - name: Generate disposable Compose environment
         run: ./scripts/generate-env.sh
-      - name: Validate Compose
-        run: docker compose config --quiet
-      - name: Build images
-        run: docker compose build
-      - name: Start and smoke-test Compose
+      - name: Build images and smoke-test the stack
         run: |
-          docker compose up -d
-          for i in {1..30}; do
-            curl --fail --silent http://127.0.0.1:18080/health && curl --fail --silent http://127.0.0.1:18080/ready && exit 0
-            sleep 2
-          done
-          docker compose ps
-          docker compose logs
-          exit 1
+          docker compose config --quiet
+          docker compose up -d --build --wait --wait-timeout 180
+          port="$(docker compose port caddy 80 | sed 's/.*://')"
+          curl --fail --silent "http://127.0.0.1:$port/health"
+          curl --fail --silent "http://127.0.0.1:$port/ready"
+          curl --fail --silent --output /dev/null "http://127.0.0.1:$port/"
+      - name: Show logs on failure
+        if: failure()
+        run: docker compose ps; docker compose logs --tail 100
       - name: Stop Compose
         if: always()
         run: docker compose down -v
+
+  mark-tested:
+    # Every gate and the smoke test passed: main may deploy this release as-is if it ends up
+    # with the same tree.
+    needs: [release, backend, web, cli, artifacts, smoke]
+    if: github.event_name == 'pull_request'
+    runs-on: [self-hosted, macOS, ARM64, slimlytics]
+    steps:
+      - name: Mark release tested
+        env:
+          TREE: ${{ needs.release.outputs.tree }}
+          IDENTITY: ${{ needs.smoke.outputs.identity }}
+        run: |
+          [[ "$IDENTITY" =~ ^[0-9a-f]{64}$ ]]
+          marker="$HOME/$RELEASE_STORE/$TREE/TESTED"
+          temporary=$(mktemp "$HOME/$RELEASE_STORE/.tested.XXXXXXXX")
+          trap 'rm -f "$temporary"' EXIT
+          printf '%s\n' "$IDENTITY" > "$temporary"
+          mv "$temporary" "$marker"
+
+  deploy:
+    # Deploy main with either the tested PR release for this tree (gates skipped) or the release
+    # this run built, tested, and smoke-tested.
+    needs: [release, backend, web, cli, artifacts, smoke]
+    if: >-
+      ${{ !failure() && !cancelled() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' &&
+          (needs.release.outputs.prebuilt == 'true' || needs.smoke.result == 'success') }}
+    runs-on: [self-hosted, macOS, ARM64, slimlytics]
+    environment: production
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Toolchain PATH
+        run: |
+          echo /opt/homebrew/opt/node@24/bin >> "$GITHUB_PATH"
+          echo /opt/homebrew/bin >> "$GITHUB_PATH"
+          echo /usr/local/bin >> "$GITHUB_PATH"
+
+      - name: Skip if main has moved past the tested commit
+        id: current
+        env:
+          TESTED_SHA: ${{ github.sha }}
+        run: |
+          if [[ "$(git rev-parse HEAD)" == "$TESTED_SHA" ]]; then
+            echo "deploy=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::main is now $(git rev-parse --short HEAD); skipping $TESTED_SHA in favor of the newer run."
+            echo "deploy=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install SSH deploy key
+        if: steps.current.outputs.deploy == 'true'
+        env:
+          DEPLOY_SSH_KEY: ${{ secrets.SLIMLYTICS_DEPLOY_SSH_KEY }}
+        run: |
+          [[ -n "$DEPLOY_SSH_KEY" ]] || { echo 'SLIMLYTICS_DEPLOY_SSH_KEY secret is not set.' >&2; exit 1; }
+          ssh_dir="$RUNNER_TEMP/deploy-ssh"
+          mkdir -m 700 -p "$ssh_dir/bin"
+          printf '%s\n' "$DEPLOY_SSH_KEY" > "$ssh_dir/key"
+          chmod 600 "$ssh_dir/key"
+          # Pinned production host key (verified against cheap.redseam.com).
+          echo 'cheap.redseam.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDxaqcHT6cPkz93XZf1cbqPuKCkTrJT3/RoJ629PVIOy' > "$ssh_dir/known_hosts"
+          # Wrapper so the deploy script's ssh and rsync use only this key and host key,
+          # without touching the persistent runner's ~/.ssh.
+          cat > "$ssh_dir/bin/ssh" <<EOF
+          #!/bin/sh
+          exec /usr/bin/ssh -i "$ssh_dir/key" -o IdentitiesOnly=yes -o IdentityAgent=none \
+            -o UserKnownHostsFile="$ssh_dir/known_hosts" -o StrictHostKeyChecking=yes "\$@"
+          EOF
+          chmod 700 "$ssh_dir/bin/ssh"
+          echo "$ssh_dir/bin" >> "$GITHUB_PATH"
+
+      - name: Deploy
+        if: steps.current.outputs.deploy == 'true'
+        env:
+          SMOKE_IDENTITY: ${{ needs.smoke.outputs.identity }}
+          TREE: ${{ needs.release.outputs.tree }}
+        run: |
+          # Deploy a private copy, so retention cleanup cannot remove it mid-deploy.
+          release="$RUNNER_TEMP/release"
+          rm -rf "$release"
+          cp -R "$HOME/$RELEASE_STORE/$TREE" "$release"
+          if [[ -s "$release/TESTED" ]]; then
+            expected=$(cat "$release/TESTED")
+          else
+            expected="$SMOKE_IDENTITY"
+          fi
+          rm -f "$release/TESTED"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          test "$(python3 -B .github/scripts/release_digest.py "$release" "$TREE")" = "$expected"
+          echo "Verified deployment payload $expected for $TREE"
+          ./scripts/deploy-production.sh --skip-checks --prebuilt "$release"
+
+      - name: Remove SSH deploy key
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/deploy-ssh"

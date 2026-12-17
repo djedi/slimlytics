@@ -18,8 +18,7 @@
     <h1>Every feature. Every plan.</h1>
     <p class="mkt-lead">
       Self-host the open-source product for free, or let us run it for you. Plans differ only in
-      sites, page views, and support — nothing is held back. Creating an account never requires a
-      card today.
+      sites, page views, and support — nothing is held back. The Free plan never requires a card.
     </p>
   </header>
 
@@ -108,7 +107,7 @@
       <h2>Ready when you are</h2>
       <p>Spin up a free account and install the tracker in a few minutes.</p>
       <div class="mkt-hero-actions">
-        <a class="primary" href="/register">Create free account</a>
+        <a class="primary" href="/register">Start free in the cloud</a>
         <a class="secondary" href="/docs">Self-host docs</a>
       </div>
     </div>

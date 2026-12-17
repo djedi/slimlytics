@@ -31,7 +31,8 @@
               (option.dailyPageViews ?? Infinity) > (plan.dailyPageViews ?? Infinity))
         )
   );
-  const ratio = (used: number, limit: number | null) => (limit ? used / limit : 0);
+  // null is unlimited; a zero allowance is full as soon as anything is used.
+  const ratio = (used: number, limit: number | null) => (limit === null ? 0 : limit === 0 ? (used > 0 ? 1 : 0) : used / limit);
   const viewsRatio = $derived(ratio(usage.pageViewsToday, plan.dailyPageViews));
   const sitesRatio = $derived(ratio(usage.sites, plan.sites));
   const fmt = (value: number) => value.toLocaleString();
@@ -78,7 +79,7 @@
   {#if viewsRatio >= 1}
     <p class="limit-note" role="status">You’re over today’s limit. Page views are still being collected — upgrade to keep within your plan.</p>
   {:else if viewsRatio >= 0.8}
-    <p class="limit-note near" role="status">You’ve used {Math.round(viewsRatio * 100)}% of today’s page views.</p>
+    <p class="limit-note near" role="status">You’ve used {Math.floor(viewsRatio * 100)}% of today’s page views.</p>
   {/if}
 
   {#if upgrades.length}
