@@ -1,0 +1,48 @@
+name: Isolated web PR validation
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    # Never route forks or non-djedi authors to the disposable Rivet guest.
+    if: >-
+      github.event.pull_request.draft == false &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login == 'djedi'
+    runs-on: rivet-web-ci-01
+    timeout-minutes: 16
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Test tracker and frontend without release artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_tgz="$RUNNER_TEMP/npm.tgz"
+          npm_dir="$RUNNER_TEMP/npm"
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            https://registry.npmjs.org/npm/-/npm-10.9.2.tgz -o "$npm_tgz"
+          test "$(openssl dgst -sha512 -binary "$npm_tgz" | openssl base64 -A)" = \
+            'iriPEPIkoMYUy3F6f3wwSZAU93E0Eg6cHwIR6jzzOXWSy+SD/rOODEs74cVONHKSx2obXtuUoyidVEhISrisgQ=='
+          mkdir "$npm_dir"
+          tar xzf "$npm_tgz" -C "$npm_dir" --strip-components=1
+          npm() { node "$npm_dir/bin/npm-cli.js" "$@"; }
+          npm --prefix tracker ci --no-audit --no-fund
+          npm --prefix tracker test -- --run
+          npm --prefix tracker run check
+          npm --prefix tracker run build
+          npm --prefix frontend ci --no-audit --no-fund
+          cp tracker/dist/slimlytics.js frontend/static/tracker.js
+          cp tracker/dist/slimlytics.js frontend/static/s.js
+          mkdir -p frontend/src/lib/server/generated
+          cp tracker/dist/slimlytics.js frontend/src/lib/server/generated/tracker.iife.txt
+          npm --prefix frontend run check
+          npm --prefix frontend test -- --run
+          npm --prefix frontend run build
