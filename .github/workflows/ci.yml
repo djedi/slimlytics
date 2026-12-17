@@ -33,7 +33,7 @@ env:
 jobs:
   release:
     # Keep fork PR code off the persistent self-hosted machine.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
     # On the runner host, so it can see whether this tree's release was already built and tested.
     runs-on: [self-hosted, macOS, ARM64, slimlytics]
     outputs:
@@ -103,10 +103,32 @@ jobs:
     # Every gate runs, so a passing PR vouches for the whole tree; main skips them only when
     # its tree is already tested.
     if: needs.release.outputs.prebuilt != 'true'
-    runs-on: [self-hosted, macOS, ARM64, slimlytics]
+    # Same-repository owner PRs use a disposable guest. Main keeps the release toolchain.
+    runs-on: >-
+      ${{ fromJSON(github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'djedi' && github.actor == 'djedi' && github.base_ref == 'main' && '["rivet-web-ci-01"]' || '["self-hosted", "macOS", "ARM64", "slimlytics"]') }}
+    timeout-minutes: 16
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install verified npm in guest
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm_tgz="$RUNNER_TEMP/npm.tgz"
+          npm_dir="$RUNNER_TEMP/npm"
+          curl --fail --location --proto '=https' --tlsv1.2 \
+            https://registry.npmjs.org/npm/-/npm-10.9.2.tgz -o "$npm_tgz"
+          test "$(openssl dgst -sha512 -binary "$npm_tgz" | openssl base64 -A)" = \
+            'iriPEPIkoMYUy3F6f3wwSZAU93E0Eg6cHwIR6jzzOXWSy+SD/rOODEs74cVONHKSx2obXtuUoyidVEhISrisgQ=='
+          mkdir "$npm_dir"
+          tar xzf "$npm_tgz" -C "$npm_dir" --strip-components=1
+          chmod +x "$npm_dir/bin/npm-cli.js"
+          ln -sf "$npm_dir/bin/npm-cli.js" "$npm_dir/bin/npm"
+          echo "$npm_dir/bin" >> "$GITHUB_PATH"
       - name: Toolchain PATH
+        if: runner.os == 'macOS'
         run: |
           echo /opt/homebrew/opt/rustup/bin >> "$GITHUB_PATH"
           echo /opt/homebrew/opt/node@24/bin >> "$GITHUB_PATH"
