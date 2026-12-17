@@ -383,8 +383,10 @@ jobs:
         run: |
           [[ "$IDENTITY" =~ ^[0-9a-f]{64}$ ]]
           marker="$HOME/$RELEASE_STORE/$TREE/TESTED"
-          printf '%s\n' "$IDENTITY" > "$marker.$GITHUB_RUN_ID"
-          mv "$marker.$GITHUB_RUN_ID" "$marker"
+          temporary=$(mktemp "$HOME/$RELEASE_STORE/.tested.XXXXXXXX")
+          trap 'rm -f "$temporary"' EXIT
+          printf '%s\n' "$IDENTITY" > "$temporary"
+          mv "$temporary" "$marker"
 
   deploy:
     # Deploy main with either the tested PR release for this tree (gates skipped) or the release
