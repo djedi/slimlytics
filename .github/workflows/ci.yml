@@ -48,9 +48,12 @@ jobs:
         run: |
           tree="$(git rev-parse 'HEAD^{tree}')"
           echo "tree=$tree" >> "$GITHUB_OUTPUT"
-          if [[ -d "$HOME/$RELEASE_STORE/$tree" ]]; then echo "stored=true" >> "$GITHUB_OUTPUT"; fi
-          # Only main reuses a release; a PR always tests and builds its own.
-          if [[ "$GITHUB_EVENT_NAME" != pull_request && -f "$HOME/$RELEASE_STORE/$tree/TESTED" ]]; then
+          if [[ -d "$HOME/$RELEASE_STORE/$tree" ]]; then
+            touch "$HOME/$RELEASE_STORE/$tree"
+            echo "stored=true" >> "$GITHUB_OUTPUT"
+          fi
+          # Only main may skip the gates. PRs always smoke-test the immutable winner.
+          if [[ "$GITHUB_EVENT_NAME" != pull_request && -s "$HOME/$RELEASE_STORE/$tree/TESTED" ]]; then
             echo "::notice::Deploying the release already built and tested for tree ${tree:0:12}."
             # Mark it recently used so retention cleanup keeps it.
             touch "$HOME/$RELEASE_STORE/$tree"
@@ -316,6 +319,8 @@ jobs:
     # Run the exact production images (amd64, emulated) as a composed stack before the release
     # can be marked deployable or shipped.
     needs: [release, artifacts]
+    outputs:
+      identity: ${{ steps.snapshot.outputs.identity }}
     runs-on: [self-hosted, macOS, ARM64, slimlytics]
     env:
       COMPOSE_PROJECT_NAME: slimlytics-smoke-${{ github.run_id }}-${{ github.run_attempt }}
@@ -336,49 +341,17 @@ jobs:
           merge-multiple: true
           digest-mismatch: error
           path: ${{ runner.temp }}/incoming-${{ github.run_id }}-${{ github.run_attempt }}
-      - name: Verify payload before atomic publication
-        if: needs.artifacts.outputs.bundle != '' || needs.artifacts.outputs.payload != ''
+      - name: Verify and snapshot the immutable winner for smoke testing
+        id: snapshot
         env:
           TREE: ${{ needs.release.outputs.tree }}
           EXPECTED: ${{ needs.artifacts.outputs.payload }}
           BUNDLE: ${{ needs.artifacts.outputs.bundle }}
         run: |
           set -euo pipefail
-          [[ "$BUNDLE" =~ ^[0-9]+$ && "$EXPECTED" =~ ^[0-9a-f]{64}$ ]]
           test "$(git rev-parse 'HEAD^{tree}')" = "$TREE"
-          incoming="$RUNNER_TEMP/incoming-${{ github.run_id }}-${{ github.run_attempt }}"
-          store="$HOME/$RELEASE_STORE"
-          mkdir -p "$store"
-          staging=$(mktemp -d "$store/.incoming.XXXXXXXX")
-          trap 'rm -rf "$staging"' EXIT
-          cp -R "$incoming/." "$staging/"
-          test "$(python3 .github/scripts/release_digest.py "$staging" "$TREE")" = "$EXPECTED"
-          chmod 755 "$staging/backend/slimlytics-backend"
-          if [[ ! -d "$store/$TREE" ]]; then
-            python3 -c 'import os, sys; os.rename(sys.argv[1], sys.argv[2])' "$staging" "$store/$TREE"
-          fi
-          echo "Verified payload $EXPECTED for $TREE"
-      - name: Copy release into the workspace
-        env:
-          TREE: ${{ needs.release.outputs.tree }}
-          EXPECTED: ${{ needs.artifacts.outputs.payload }}
-        run: |
-          cp -R "$HOME/$RELEASE_STORE/$TREE" .prebuilt
-          rm -f .prebuilt/TESTED
-          if [[ -n "$EXPECTED" ]]; then
-            test "$(python3 .github/scripts/release_digest.py .prebuilt "$TREE")" = "$EXPECTED"
-          fi
-      - name: Retain recent and active releases on the shared Mac store
-        run: |
-          touch "$HOME/$RELEASE_STORE/${{ needs.release.outputs.tree }}"
-          python3 - <<'PY'
-          import os, pathlib, re, shutil, time
-          store = pathlib.Path.home() / os.environ['RELEASE_STORE']
-          entries = [d for d in store.iterdir() if re.fullmatch('[0-9a-f]{40}', d.name) and d.is_dir() and not d.is_symlink()]
-          for old in sorted(entries, key=lambda d: d.stat().st_mtime, reverse=True)[20:]:
-              if old.stat().st_mtime < time.time() - 172800:
-                  shutil.rmtree(old)
-          PY
+          python3 -B .github/scripts/release_digest_test.py
+          python3 -B .github/scripts/release_store.py "$RUNNER_TEMP/incoming-${{ github.run_id }}-${{ github.run_attempt }}"
       - name: Generate disposable Compose environment
         run: ./scripts/generate-env.sh
       - name: Build images and smoke-test the stack
@@ -406,7 +379,12 @@ jobs:
       - name: Mark release tested
         env:
           TREE: ${{ needs.release.outputs.tree }}
-        run: touch "$HOME/$RELEASE_STORE/$TREE/TESTED"
+          IDENTITY: ${{ needs.smoke.outputs.identity }}
+        run: |
+          [[ "$IDENTITY" =~ ^[0-9a-f]{64}$ ]]
+          marker="$HOME/$RELEASE_STORE/$TREE/TESTED"
+          printf '%s\n' "$IDENTITY" > "$marker.$GITHUB_RUN_ID"
+          mv "$marker.$GITHUB_RUN_ID" "$marker"
 
   deploy:
     # Deploy main with either the tested PR release for this tree (gates skipped) or the release
@@ -468,12 +446,22 @@ jobs:
       - name: Deploy
         if: steps.current.outputs.deploy == 'true'
         env:
+          SMOKE_IDENTITY: ${{ needs.smoke.outputs.identity }}
           TREE: ${{ needs.release.outputs.tree }}
         run: |
           # Deploy a private copy, so retention cleanup cannot remove it mid-deploy.
           release="$RUNNER_TEMP/release"
           rm -rf "$release"
           cp -R "$HOME/$RELEASE_STORE/$TREE" "$release"
+          if [[ -s "$release/TESTED" ]]; then
+            expected=$(cat "$release/TESTED")
+          else
+            expected="$SMOKE_IDENTITY"
+          fi
+          rm -f "$release/TESTED"
+          [[ "$expected" =~ ^[0-9a-f]{64}$ ]]
+          test "$(python3 -B .github/scripts/release_digest.py "$release" "$TREE")" = "$expected"
+          echo "Verified deployment payload $expected for $TREE"
           ./scripts/deploy-production.sh --skip-checks --prebuilt "$release"
 
       - name: Remove SSH deploy key

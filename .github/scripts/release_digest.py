@@ -6,12 +6,14 @@ import re
 import sys
 
 
-def digest(root: Path, tree: str) -> str:
+def digest(root: Path, tree: str, *, stored=False) -> str:
     if not re.fullmatch('[0-9a-f]{40}', tree) or root.is_symlink():
         raise ValueError('invalid release root or tree')
     hashes = {}
     for path in root.rglob('*'):
         name = path.relative_to(root).as_posix()
+        if stored and name == 'TESTED' and path.is_file() and not path.is_symlink():
+            continue
         if path.is_symlink() or name.split('/')[0] not in ('frontend', 'backend', 'scalar-assets.json'):
             raise ValueError(f'unexpected release member: {name}')
         if path.is_dir():
