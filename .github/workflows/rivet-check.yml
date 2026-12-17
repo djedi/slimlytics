@@ -1,0 +1,27 @@
+name: Isolated tracker validation
+on:
+  push:
+    branches: [pilot/rivet-tracker-01]
+permissions: {}
+jobs:
+  tracker:
+    if: github.repository == 'djedi/slimlytics' && github.actor == 'djedi'
+    runs-on: rivet-tracker-pilot-01
+    timeout-minutes: 7
+    steps:
+      - name: Compile, test and bundle tracker without publishing
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="/opt/actions/externals/node24/bin:$PATH"
+          node --version
+          curl -fsSL --max-time 60 "https://codeload.github.com/djedi/slimlytics/tar.gz/$GITHUB_SHA" | tar xz --strip-components=1 "slimlytics-$GITHUB_SHA/tracker"
+          curl -fsSL --max-time 45 https://registry.npmjs.org/npm/-/npm-10.9.2.tgz -o npm.tgz
+          test "$(openssl dgst -sha512 -binary npm.tgz | openssl base64 -A)" = 'iriPEPIkoMYUy3F6f3wwSZAU93E0Eg6cHwIR6jzzOXWSy+SD/rOODEs74cVONHKSx2obXtuUoyidVEhISrisgQ=='
+          tar xzf npm.tgz
+          cd tracker
+          node ../package/bin/npm-cli.js ci --no-audit --no-fund --fetch-retries=1 --ignore-scripts
+          node_modules/.bin/tsc --noEmit
+          node_modules/.bin/vitest run
+          node_modules/.bin/vite build
+          test -s dist/slimlytics.js
