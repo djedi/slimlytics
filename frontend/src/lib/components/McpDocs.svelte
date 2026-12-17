@@ -229,10 +229,14 @@ hermes mcp test slimlytics`;
           routes. Forward to the fixed Slimlytics origin, preserve the method, body, content type,
           Origin, Referer, and User-Agent, strip Cookie and Authorization, and remove upstream
           Set-Cookie. On the collection route, send the visitor’s IP as
-          <code>X-Slimlytics-Client-IP</code> and the setup’s <code>proxyKey</code> as
+          <code>X-Slimlytics-Client-IP</code> and the site’s proxy key as
           <code>X-Slimlytics-Proxy-Key</code>, or locations and visitor counts will reflect your web
-          server instead of your visitors. Keep the proxy key out of public repositories; it is a
-          server-side secret. Avoid caching collection responses or accepting arbitrary
+          server instead of your visitors. The returned configuration reads the key from the
+          <code>SLIMLYTICS_PROXY_KEY</code> environment variable; copy the key from the site’s
+          Anti-adblock tracking settings into your server’s private environment.
+          <code>tracking_setup</code> never returns the key itself, and <code>setup_site</code>
+          returns it only once, for a site it has just created. Keep the proxy key out of
+          repositories; it is a server-side secret. Avoid caching collection responses or accepting arbitrary
           upstream URLs.
         </p>
         <h3 id="prompts">Prompt library</h3>
@@ -270,11 +274,15 @@ hermes mcp test slimlytics`;
             <thead><tr><th scope="col">Tool</th><th scope="col">Use</th></tr></thead>
             <tbody>
               <tr><td><code>setup_site</code></td><td>Create or reuse a site and get installation artifacts. Accepts name, domain, timezone, allowedOrigins, retentionDays, and serverType.</td></tr>
-              <tr><td><code>tracking_setup</code></td><td>Get the current installation configuration for an existing siteId.</td></tr>
+              <tr><td><code>tracking_setup</code></td><td>Get the current installation configuration for an existing siteId. The proxy key is referenced as <code>SLIMLYTICS_PROXY_KEY</code>, not returned.</td></tr>
               <tr><td><code>list_sites</code></td><td>Find the sites your account can access.</td></tr>
               <tr><td><code>analytics_summary</code></td><td>Inspect metrics and comparisons with an explicit siteId and inclusive from/to dates.</td></tr>
               <tr><td><code>dimension_report</code></td><td>Inspect pages, referrers, countries, devices, and campaigns.</td></tr>
               <tr><td><code>marketing_brief</code></td><td>Get a completed-day marketing summary and supporting evidence.</td></tr>
+              <tr><td><code>list_goals</code></td><td>List the conversion goals for a site.</td></tr>
+              <tr><td><code>create_goal</code></td><td>Create or reuse a goal, such as a <code>signup</code> event, and get the code that sends the event from the website. Requires analytics:write.</td></tr>
+              <tr><td><code>delete_goal</code></td><td>Delete a goal. Requires analytics:write.</td></tr>
+              <tr><td><code>conversions_report</code></td><td>Conversions per goal for inclusive from/to dates, with daily rows, sources, and the most recent conversions.</td></tr>
               <tr><td><code>search_console_report</code></td><td>Read connected Search Console data with integrations:read permission.</td></tr>
             </tbody>
           </table>
@@ -302,9 +310,11 @@ Report any deployment step that still needs operator access.`}
       <div class="mkt-prose">
         <h2 id="permissions">Permissions and reconnecting</h2>
         <p>
-          Default permissions are <code>sites:read sites:write analytics:read</code>. Site setup also
-          requires owner or administrator access. Read-only agents can request
-          <code>sites:read analytics:read</code>; they cannot create or configure sites.
+          Default permissions are <code>sites:read sites:write analytics:read analytics:write</code>.
+          <code>analytics:write</code> lets the agent create and delete goals; reconnect an older
+          connection to grant it. Site setup also requires owner or administrator access. Read-only
+          agents can request <code>sites:read analytics:read</code>; they cannot create or configure
+          sites or goals.
         </p>
         <p>
           OAuth connections appear as <strong>MCP OAuth agent</strong> in your account’s API token

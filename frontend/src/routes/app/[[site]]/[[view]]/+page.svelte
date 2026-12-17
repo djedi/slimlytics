@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import { goto, replaceState } from '$app/navigation';
   import { page } from '$app/state';
   import { env } from '$env/dynamic/public';
@@ -8,7 +8,6 @@
     ArrowRight,
     BarChart3,
     Bell,
-    CalendarDays,
     ChevronDown,
     CircleDot,
     Compass,
@@ -45,6 +44,8 @@
   import {
     ApiClient,
     browserSession,
+    dates,
+    localDate,
     demoReport,
     type AntiAdblockSettings,
     type SiteIconSettings,
@@ -56,23 +57,56 @@
     type Goal,
     type Journey,
     type LiveEvent,
+    type ExcludedTraffic,
     type Overview,
+    type SiteOverview,
     type ReportRow,
     type ReportSubscription,
+    type BingDimension,
+    type BingRow,
+    type BingStatus,
+    type BingSiteSetup,
+    type SearchConsoleDimension,
+    type SearchConsoleProperty,
+    type SearchConsoleRow,
     type SearchConsoleStatus,
     type BillingStatus,
     type Site,
     type Visitor
   } from '$lib/api';
-  import { applyTheme, compactNumber, duration, flagEmoji, ignoreVisitsLinks, portfolioTotals, sparklinePoints, type Theme } from '$lib/ui';
-  import { appHref, parseDays, parseView, type SiteView } from '$lib/app-routes';
+  import { applyTheme, compactNumber, duration, flagEmoji, formatRate, ignoreVisitsLinks, portfolioTotals, sparklinePoints, type Theme } from '$lib/ui';
+  import {
+    DEFAULT_RANGE,
+    appHref,
+    customPeriod,
+    compareOptions,
+    compareText,
+    isSingleDay,
+    parseRange,
+    parseView,
+    periodText,
+    rangeKey,
+    type DateRange,
+    type SiteView
+  } from '$lib/app-routes';
   import ChangeBadge from '$lib/components/rollup/ChangeBadge.svelte';
   import SiteCard from '$lib/components/rollup/SiteCard.svelte';
-  import PlanCard from '$lib/components/billing/PlanCard.svelte';
+  import { planAlert } from '$lib/billing';
   import AntiAdblockSettingsPanel from '$lib/components/AntiAdblockSettings.svelte';
   import ReportTable from '$lib/components/ReportTable.svelte';
   import TrafficChart from '$lib/components/TrafficChart.svelte';
+  import DateRangePicker from '$lib/components/DateRangePicker.svelte';
+  import TrafficViewSwitch from '$lib/components/TrafficViewSwitch.svelte';
+  import {
+    BOT_REASON_LABELS,
+    TRAFFIC_VIEW_NOTICE,
+    loadTrafficView,
+    saveTrafficView,
+    type TrafficView
+  } from '$lib/traffic-view';
   import InsightsView from '$lib/components/insights/InsightsView.svelte';
+  import SearchConsoleView from '$lib/components/SearchConsoleView.svelte';
+  import BingWebmasterView from '$lib/components/BingWebmasterView.svelte';
   import type { IconDimension } from '$lib/components/DimensionIcon.svelte';
   import SiteIcon from '$lib/components/SiteIcon.svelte';
   import SiteIconSettingsCard from '$lib/components/SiteIconSettings.svelte';
@@ -102,6 +136,8 @@
     { id: 'browsers', label: 'Browsers', icon: Compass },
     { id: 'operating-systems', label: 'Operating systems', icon: Smartphone },
     { id: 'campaigns', label: 'Campaigns', icon: Zap },
+    { id: 'search', label: 'Search Console', icon: Search },
+    { id: 'bing', label: 'Bing Webmaster', icon: Search },
     { id: 'visitors', label: 'Visitors', icon: Users },
     { id: 'goals', label: 'Goals', icon: GoalIcon },
     { id: 'settings', label: 'Settings', icon: Settings }
@@ -112,7 +148,7 @@
   let sites = $state<Site[]>([]);
   let site = $state<Site | null>(null);
   let view = $state<View>('rollup');
-  let days = $state(28);
+  let range = $state<DateRange>(DEFAULT_RANGE);
   let loading = $state(false);
   let error = $state('');
   let menuOpen = $state(false);
@@ -146,7 +182,82 @@
   let aiReferrers = $state<ReportRow[]>([]);
   let aiCrawlers = $state<ReportRow[]>([]);
   let collectionHealth = $state<CollectionHealth | null>(null);
-  let searchConsole = $state<SearchConsoleStatus | null>(null);
+  // Status and reports are keyed by site (and range), so one site's data can never render
+  // under another; the page only ever reads the selected site's entry.
+  let searchConsoleBySite = $state<Record<string, SearchConsoleStatus>>({});
+  const searchConsole = $derived(site ? (searchConsoleBySite[site.id] ?? null) : null);
+  const setSearchConsole = (id: string, status: SearchConsoleStatus) =>
+    (searchConsoleBySite = { ...searchConsoleBySite, [id]: status });
+  const searchDimensions: SearchConsoleDimension[] = ['query', 'page', 'country', 'device', 'date'];
+  const emptySearchReports = (): Record<SearchConsoleDimension, SearchConsoleRow[]> => ({
+    query: [],
+    page: [],
+    country: [],
+    device: [],
+    date: []
+  });
+  let searchReportsByKey = $state<Record<string, Record<SearchConsoleDimension, SearchConsoleRow[]>>>({});
+  const searchReports = $derived(
+    (site && searchReportsByKey[`${site.id}:${range.period}`]) || emptySearchReports()
+  );
+  // The DNS record Google needs before a property Slimlytics added can be verified.
+  let searchConsoleProperty = $state<SearchConsoleProperty | null>(null);
+  let searchConsoleBusy = $state(false);
+  let searchConsoleNotice = $state('');
+  // The site the pending DNS record and notice belong to; switching sites clears them.
+  let searchConsoleSetupSite: string | null = null;
+  // Bumped by each search load, so a slower, older load never overwrites a newer one.
+  let searchLoadGeneration = 0;
+  // Bumped by each add, verify, or disconnect, so only the latest one applies its result.
+  let searchConsoleOp = 0;
+  // Bumped when an integration change starts and when it finishes; a load that overlapped one may
+  // hold an older status, so it must not overwrite the status the change left behind.
+  let searchConsoleChanges = 0;
+  let bingBySite = $state<Record<string, BingStatus>>({});
+  const bing = $derived(site ? (bingBySite[site.id] ?? null) : null);
+  const setBing = (id: string, status: BingStatus) => (bingBySite = { ...bingBySite, [id]: status });
+  const bingDimensions: BingDimension[] = ['query', 'page', 'date'];
+  const emptyBingReports = (): Record<BingDimension, BingRow[]> => ({ query: [], page: [], date: [] });
+  let bingReportsByKey = $state<Record<string, Record<BingDimension, BingRow[]>>>({});
+  const bingReports = $derived((site && bingReportsByKey[`${site.id}:${range.period}`]) || emptyBingReports());
+  let bingApiKey = $state('');
+  // Sites with a connect or disconnect in flight; their controls stay disabled until it ends, even
+  // across navigation, so a second change can never race the first on the server.
+  let bingPending = $state<Record<string, boolean>>({});
+  const bingBusy = $derived(Boolean(site && bingPending[site.id]));
+  const setBingPending = (id: string, pending: boolean) => (bingPending = { ...bingPending, [id]: pending });
+  let bingNotice = $state('');
+  // The verification records for a site just added to Bing; cleared when the site changes.
+  let bingSiteSetup = $state<Extract<BingSiteSetup, { verified: false }> | null>(null);
+  // Shown only while it still matches the site's domain: records for an old domain can't verify the new one.
+  const bingSetup = $derived(
+    bingSiteSetup && site &&
+      bingSiteSetup.siteUrl.replace(/\/+$/, '').toLowerCase() === `https://${site.domain.toLowerCase()}`
+      ? bingSiteSetup
+      : null
+  );
+  /** Where a Bing sign-in keeps its state across the redirect (Bing may not return it). */
+  const bingOAuthKey = 'slimlytics:bing-oauth';
+  // Bumped by each Bing load and change, so an older load never overwrites a newer result.
+  const bingGenerations: Record<string, number> = {};
+  const bumpBing = (id: string) => (bingGenerations[id] = (bingGenerations[id] ?? 0) + 1);
+  /** Ends a connect or disconnect: loads of that site that overlapped it are discarded, so reload. */
+  function finishBingChange(id: string) {
+    bumpBing(id);
+    // Verification records belong to the connection that added the site.
+    if (site?.id === id) bingSiteSetup = null;
+    // The server drops a site's metrics on connect and disconnect, so its cached reports are stale.
+    bingReportsByKey = Object.fromEntries(
+      Object.entries(bingReportsByKey).filter(([key]) => !key.startsWith(`${id}:`))
+    );
+    if (site?.id === id && (view === 'bing' || view === 'settings')) void refreshViewQuietly().catch(() => {});
+  }
+  // Bumped by each connect and disconnect; only the latest, on the still-selected site, may touch
+  // the shared key field, notice, and busy state.
+  let bingOp = 0;
+  // Per-site version of connect and disconnect, so a slow response never overwrites the status a
+  // later change on that site left behind, even across navigation.
+  const bingVersions: Record<string, number> = {};
   let reportSubscriptions = $state<ReportSubscription[]>([]);
   let briefName = $state('Weekly marketing brief');
   let briefWebhook = $state('');
@@ -159,6 +270,10 @@
   let selectedVisitor = $state<Visitor | null>(null);
   let source: EventSource | null = null;
   let theme = $state<Theme>('system');
+  // Which traffic the overview, all-sites cards, and dimension reports count, for every site.
+  let traffic = $state<TrafficView>('human');
+  // Events bot detection left out of the open site's range, by reason.
+  let excluded = $state<ExcludedTraffic | null>(null);
   let newGoal = $state(false);
   let goalName = $state('');
   let goalTarget = $state('');
@@ -168,9 +283,13 @@
   let siteError = $state('');
   let isAdmin = $state(false);
   let initials = $state('');
+  // Ticks with the refresh below, so the picker's "today" moves on at midnight.
+  let clock = $state(new Date());
+  const today = $derived(localDate(clock, site?.timezone));
 
   onMount(() => {
     theme = (localStorage.getItem('slimlytics_theme') ?? 'system') as Theme;
+    traffic = loadTrafficView();
     api.useSession(browserSession);
     if (!api.accessToken && !demo) {
       void goto('/login');
@@ -188,20 +307,59 @@
         })
         .catch(() => {});
     // Keep stats fresh while the dashboard stays open (e.g. phone browsing + desktop dashboard).
-    const refresh = () => {
-      if (document.visibilityState !== 'visible' || loading) return;
+    // Analytical/historical views and billing refresh on a slower cadence; live Spy skips polling
+    // while its EventSource is connected, and focus+visibilitychange bursts are coalesced.
+    const refresh = (fromVisibility = false) => {
+      clock = new Date();
+      if (document.visibilityState !== 'visible' || loading || summariesPending) return;
+      const nowMs = Date.now();
+      if (fromVisibility && nowMs - lastRefreshAt < 4_000) return;
       if (!site) {
-        void refreshSitesQuietly().catch(() => {});
-        void refreshBillingQuietly();
+        if (!quietRefreshing) {
+          lastRefreshAt = nowMs;
+          quietRefreshing = true;
+          void refreshSitesQuietly()
+            .catch(() => {})
+            .finally(() => (quietRefreshing = false));
+        }
+        if (nowMs - lastBillingRefreshAt >= 300_000) {
+          lastBillingRefreshAt = nowMs;
+          void refreshBillingQuietly();
+        }
+        return;
       }
-      else if (view !== 'settings') void refreshViewQuietly().catch(() => {});
+      if (view === 'settings' || view === 'search' || view === 'bing') return;
+      if (view === 'spy' && streamState === 'live') {
+        // Live SSE keeps events fresh; only refresh the visitor country summary every 60s.
+        if (!fromVisibility && nowMs - lastRefreshAt < 60_000) return;
+        if (quietViewRefreshing) return;
+        const activeSiteId = site.id;
+        lastRefreshAt = nowMs;
+        quietViewRefreshing = true;
+        void api
+          .visitors(activeSiteId)
+          .then((rows) => {
+            if (site?.id === activeSiteId && view === 'spy') visitors = rows;
+          })
+          .catch(() => {})
+          .finally(() => (quietViewRefreshing = false));
+        return;
+      }
+      const slowView = view !== 'overview' && view !== 'spy';
+      if (!fromVisibility && slowView && nowMs - lastRefreshAt < 60_000) return;
+      if (quietViewRefreshing) return;
+      lastRefreshAt = nowMs;
+      quietViewRefreshing = true;
+      void refreshViewQuietly()
+        .catch(() => {})
+        .finally(() => (quietViewRefreshing = false));
     };
-    const interval = window.setInterval(refresh, 15_000);
-    const onFocus = () => refresh();
+    const interval = window.setInterval(() => refresh(false), 15_000);
+    const onFocus = () => refresh(true);
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
     return () => {
-      source?.close();
+      closeSpyStream();
       window.clearInterval(interval);
       window.removeEventListener('focus', onFocus);
       document.removeEventListener('visibilitychange', onFocus);
@@ -213,9 +371,9 @@
   let routeNotice = '';
   const siteParam = $derived(page.params.site);
   const viewParam = $derived(page.params.view);
-  const daysParam = $derived(parseDays(page.url.searchParams.get('days')));
+  const rangeParam = $derived(parseRange(page.url.searchParams));
   $effect(() => {
-    const route = { siteId: siteParam, segment: viewParam, nextDays: daysParam };
+    const route = { siteId: siteParam, segment: viewParam, nextRange: rangeParam };
     if (!sitesLoaded) return;
     untrack(() => void applyRoute(route));
   });
@@ -223,39 +381,64 @@
   async function applyRoute({
     siteId,
     segment,
-    nextDays
+    nextRange
   }: {
     siteId: string | undefined;
     segment: string | undefined;
-    nextDays: number;
+    nextRange: DateRange;
   }) {
-    days = nextDays;
+    range = nextRange;
     menuOpen = false;
     error = routeNotice;
     routeNotice = '';
+    if (!siteId && (page.url.searchParams.has('code') || page.url.searchParams.has('error'))) {
+      if (await finishBingOAuth()) return;
+    }
     if (!siteId) {
       // Search Console's OAuth callback returns to /app?site={id}; send it to that site's settings.
       const returning = page.url.searchParams.get('site');
-      if (returning) return void goto(appHref(returning, 'settings', days), { replaceState: true });
+      if (returning) return void goto(appHref(returning, 'settings', range), { replaceState: true });
       source?.close();
       site = null;
       view = 'rollup';
-      if (sitesDays !== days) await loadSites();
+      // A site load still in flight no longer owns the spinner or the error banner.
+      viewLoads++;
+      latestViewWindow = '';
+      if (sitesRange !== dataKey(range)) await loadSites();
+      else loading = false;
       return;
     }
     const next = sites.find((item) => item.id === siteId);
     const nextView = parseView(segment);
     if (!next) {
       routeNotice = 'That site was not found in your workspace.';
-      return void goto(appHref(null, null, days), { replaceState: true });
+      return void goto(appHref(null, null, range), { replaceState: true });
     }
-    if (!nextView) return void goto(appHref(siteId, 'overview', days), { replaceState: true });
+    if (!nextView) return void goto(appHref(siteId, 'overview', range), { replaceState: true });
     site = next;
     view = nextView;
     await loadView();
   }
-  function changeDays(next: number) {
-    void goto(appHref(site?.id, site ? (view as SiteView) : null, next), { keepFocus: true });
+  /** Data loaded for a range is only reusable under the same traffic view. */
+  function dataKey(value: DateRange) {
+    return `${rangeKey(value)}|${traffic}`;
+  }
+  const DIMENSION_VIEWS = ['pages', 'referrers', 'countries', 'regions', 'cities', 'devices', 'browsers', 'operating-systems', 'campaigns'];
+  /** Views whose numbers follow the traffic switch; goals, insights, visitors and the rest count people only. */
+  const followsTraffic = $derived(!site || view === 'overview' || DIMENSION_VIEWS.includes(view));
+  function changeTraffic(next: TrafficView) {
+    traffic = next;
+    saveTrafficView(next);
+    // Every site's cards and the open view were counted under the old view.
+    sitesRange = null;
+    if (site) void loadView();
+    else void loadSites();
+  }
+
+  function changeRange(next: DateRange) {
+    // A comparison the new period does not offer falls back to the previous period.
+    const compare = compareOptions(next.period).some((option) => option.value === next.compare) ? next.compare : 'previous';
+    void goto(appHref(site?.id, site ? (view as SiteView) : null, { ...next, compare }), { keepFocus: true });
   }
 
   async function logout() {
@@ -267,7 +450,6 @@
   let billingStatus = $state<BillingStatus>({ enabled: false });
   // True once the server has answered; until then a failed load is retried on refresh.
   let billingKnown = false;
-  let billingBusy = $state(false);
   let billingNotice = $state('');
   async function loadBilling() {
     try {
@@ -289,25 +471,8 @@
       /* keep the last known status */
     }
   }
-  async function startCheckout(plan: string, interval: 'month' | 'year') {
-    billingBusy = true;
-    try {
-      const { url } = await api.billingCheckout(plan, interval);
-      location.assign(url);
-    } catch (reason) {
-      error = reason instanceof Error ? reason.message : 'Could not start checkout.';
-      billingBusy = false;
-    }
-  }
-  async function openBillingPortal() {
-    billingBusy = true;
-    try {
-      location.assign((await api.billingPortal()).url);
-    } catch (reason) {
-      error = reason instanceof Error ? reason.message : 'Could not open billing.';
-      billingBusy = false;
-    }
-  }
+  // The plan and its upgrades live on the account page; the dashboard only flags what needs doing.
+  const planNotice = $derived(planAlert(billingStatus));
   // Returning from Stripe Checkout: the webhook updates the plan asynchronously, so re-check
   // briefly until it lands.
   async function confirmCheckout() {
@@ -331,7 +496,7 @@
     billingNotice = `You’re on the ${billingStatus.plan?.name} plan.`;
     // Drop ?billing=success only if the user is still on the page they returned to.
     if (page.url.searchParams.get('billing') === 'success' && !site) {
-      replaceState(appHref(null, null, days), page.state);
+      replaceState(appHref(null, null, range), page.state);
     }
   }
 
@@ -341,54 +506,155 @@
     void loadBilling().then(() => {
       if (page.url.searchParams.get('billing') === 'success') void confirmCheckout();
     });
+    const requested = range;
+    const requestedKey = dataKey(requested);
+    const request = ++sitesRequest;
+    const isDeepLink = Boolean(page.params.site);
+    // Start multi-site summaries immediately only for the All-sites rollup; deep links to a
+    // single site skip the heavy multi-site aggregation so the site's own view loads faster.
+    const listed = api.sites();
+    const summaries = isDeepLink ? null : api.siteSummaries(requested, listed, traffic);
+    summaries?.catch(() => {});
     try {
-      await refreshSitesQuietly();
+      const loaded = await listed;
+      if (request !== sitesRequest) return;
+      sites = loaded.map((item) => ({ ...item, overview: undefined }));
+      if (summaries) {
+        // The stats for this range are on their way; returning to All sites must not reload them.
+        sitesRange = requestedKey;
+        summariesPending = true;
+      } else {
+        sitesRange = null;
+        summariesPending = false;
+      }
     } catch (reason) {
-      error = reason instanceof Error ? reason.message : 'Could not load sites.';
+      if (request === sitesRequest) {
+        error = reason instanceof Error ? reason.message : 'Could not load sites.';
+        summariesPending = false;
+      }
+      return;
     } finally {
-      loading = false;
-      sitesLoaded = true;
+      if (request === sitesRequest) {
+        loading = false;
+        sitesLoaded = true;
+      }
+    }
+    if (!summaries) return;
+    try {
+      const overviews = await summaries;
+      if (request !== sitesRequest) return;
+      // Apply to the current list: sites added or edited while the stats loaded must survive.
+      sites = applySummaries(sites, overviews);
+    } catch {
+      // Cards without an overview show as unavailable; the periodic refresh retries.
+    } finally {
+      if (request === sitesRequest) summariesPending = false;
     }
   }
   // The date range the workspace overviews were loaded with. A site view can change the
   // range, so returning to All sites must reload when it no longer matches.
-  let sitesDays: number | null = null;
-  async function refreshSitesQuietly() {
-    const range = days;
-    const loaded = await api.sites();
-    sites = await Promise.all(
-      loaded.map(async (item) => {
-        try {
-          return { ...item, overview: await api.overview(item.id, range) };
-        } catch {
-          return item;
-        }
-      })
-    );
-    sitesDays = range;
+  let sitesRange: string | null = null;
+  // Bumped per site-list load so a slower, older response cannot overwrite a newer one.
+  let sitesRequest = 0;
+  // Counts local site edits so a background refresh fetched before one cannot undo it.
+  let sitesEdits = 0;
+  // A background refresh is in flight; later ticks wait rather than superseding it forever.
+  let quietRefreshing = false;
+  let quietViewRefreshing = false;
+  let lastRefreshAt = 0;
+  let lastBillingRefreshAt = Date.now();
+  let pendingStreamEvents: LiveEvent[] = [];
+  let streamFlushTimer: number | undefined;
+  function closeSpyStream() {
+    source?.close();
+    source = null;
+    pendingStreamEvents = [];
+    if (streamFlushTimer !== undefined) {
+      window.clearTimeout(streamFlushTimer);
+      streamFlushTimer = undefined;
+    }
   }
+  // The site list is showing but its stats are still loading.
+  let summariesPending = $state(false);
+  function applySummaries(loaded: Site[], overviews: Map<string, SiteOverview>): Site[] {
+    return loaded.map((item) => ({ ...item, overview: overviews.get(item.id) ?? item.overview }));
+  }
+  async function refreshSitesQuietly() {
+    const requested = range;
+    const requestedKey = dataKey(requested);
+    const request = ++sitesRequest;
+    const edits = sitesEdits;
+    const listed = api.sites();
+    const [loaded, overviews] = await Promise.all([listed, api.siteSummaries(requested, listed, traffic)]);
+    // A site added or edited meanwhile is newer than this snapshot; the next tick picks it up.
+    if (request !== sitesRequest || edits !== sitesEdits) return;
+    sites = applySummaries(loaded, overviews);
+    sitesRange = requestedKey;
+  }
+  let viewLoads = 0;
   async function loadView() {
     if (!site) return;
+    // Only the newest load may end the spinner or report an error; an older one finishing
+    // first would show the previous range's data or error under the new range.
+    const load = ++viewLoads;
     loading = true;
     error = '';
-    source?.close();
+    closeSpyStream();
     try {
       await refreshViewQuietly(true);
     } catch (reason) {
-      error = reason instanceof Error ? reason.message : 'Could not load analytics.';
+      if (load === viewLoads) error = reason instanceof Error ? reason.message : 'Could not load analytics.';
     } finally {
-      loading = false;
+      if (load === viewLoads) loading = false;
     }
   }
+  let latestViewWindow = '';
+  let viewRequests = 0;
+  /** The request that began the current window. */
+  let viewWindowStart = 0;
+  /** The newest request whose results reached the screen, for `latestViewWindow`. */
+  let appliedViewRequest = 0;
   async function refreshViewQuietly(resetStream = false) {
     if (!site) return;
+    // Whether a response still belongs on screen: the site, panel, range, and the dates it
+    // resolves to are those of the newest request. Overlapping polls for the same dates all
+    // stay valid, but after midnight a rolling range like "today" names new dates under the
+    // same key, so a slow response for the old day is dropped.
+    const loaded = { id: site.id, view, range: dataKey(range) };
+    const shown = traffic;
+    // Every request in this refresh asks for the same fixed dates, even if one starts after
+    // midnight; the API reads only from/to (and compare), so this changes nothing else.
+    const span = dates(range.period, site.timezone);
+    const period = customPeriod(span.from, span.to);
+    const requestedWindow = `${loaded.id} ${loaded.view} ${loaded.range} ${period}`;
+    const request = ++viewRequests;
+    // Leaving a window and coming back starts it afresh: requests from the earlier visit stay
+    // obsolete even though their key matches again.
+    if (latestViewWindow !== requestedWindow) {
+      viewWindowStart = request;
+      appliedViewRequest = 0;
+    }
+    latestViewWindow = requestedWindow;
+    /** Claims the screen for this response unless it is superseded or older than what is shown. */
+    const current = () => {
+      if (latestViewWindow !== requestedWindow || site?.id !== loaded.id || view !== loaded.view || dataKey(range) !== loaded.range) return false;
+      if (request < viewWindowStart || request < appliedViewRequest) return false;
+      appliedViewRequest = request;
+      return true;
+    };
     if (view === 'overview') {
-      const [nextOverview, pages, referrers] = await Promise.all([
-        api.overview(site.id, days),
-        api.report(site.id, 'pages', days),
-        api.report(site.id, 'referrers', days)
+      const id = site.id;
+      const [nextOverview, pages, referrers, nextExcluded] = await Promise.all([
+        api.overview(id, { ...range, period }, shown),
+        api.report(id, 'pages', period, shown),
+        api.report(id, 'referrers', period, shown),
+        // Only a caption: a failure must not blank the overview.
+        api.excludedTraffic(id, period).catch(() => null)
       ]);
+      // A newer selection (another site, range, comparison, or day) owns the page now.
+      if (!current()) return;
       overview = nextOverview;
+      excluded = nextExcluded;
       topPages = (demo ? demoReport('pages') : pages).slice(0, 5);
       topReferrers = (demo ? demoReport('referrers') : referrers).slice(0, 5);
       // Keep sidebar "online now" in sync.
@@ -396,25 +662,26 @@
         item.id === site?.id ? { ...item, overview: nextOverview } : item
       );
       // That entry now holds this range; the workspace cache no longer has one consistent range.
-      if (days !== sitesDays) sitesDays = null;
+      if (dataKey(range) !== sitesRange) sitesRange = null;
     } else if (view === 'insights') {
       // Load sections independently so one failing query cannot blank the whole page.
       const id = site.id;
       const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult] =
         await Promise.allSettled([
-          api.journeys(id, days),
-          api.attribution(id, days),
-          api.anomalies(id, days),
+          api.journeys(id, period),
+          api.attribution(id, period),
+          api.anomalies(id, period),
           api.funnels(id).then(async (list) => ({
             list,
-            reports: await Promise.all(list.map((funnel) => api.funnelReport(id, funnel.id, days)))
+            reports: await Promise.all(list.map((funnel) => api.funnelReport(id, funnel.id, period)))
           })),
           Promise.all(
             ['landing-pages', 'exit-pages', 'sources', 'content', 'ai-referrers', 'ai-crawlers'].map(
-              (type) => api.report(id, type, days)
+              (type) => api.report(id, type, period)
             )
           )
         ]);
+      if (!current()) return;
       const failed = new Set<InsightSection>();
       if (journeysResult.status === 'fulfilled') journeys = journeysResult.value;
       else {
@@ -459,38 +726,122 @@
         'campaigns'
       ].includes(view)
     )
-      report = await api.report(site.id, view, days);
-    else if (view === 'visitors') visitors = await api.visitors(site.id);
+    {
+      const rows = await api.report(site.id, view, period, shown);
+      if (current()) report = rows;
+    } else if (view === 'visitors') {
+      const rows = await api.visitors(site.id, period);
+      if (current()) visitors = rows;
+    }
     else if (view === 'spy') {
-      events = await api.events(site.id);
+      const [nextEvents, nextVisitors] = await Promise.all([api.events(site.id), api.visitors(site.id)]);
+      if (!current()) return;
+      events = nextEvents;
       if (resetStream) liveWindow = [];
       addToWindow(events);
-      visitors = await api.visitors(site.id);
+      visitors = nextVisitors;
       if (resetStream || !source || source.readyState === EventSource.CLOSED) connectSpy();
-    } else if (view === 'goals') goals = await api.goals(site.id);
-    else if (view === 'settings')
-      [collectionHealth, searchConsole, reportSubscriptions] = await Promise.all([
-        api.collectionHealth(site.id),
-        api.searchConsoleStatus(site.id),
-        api.reportSubscriptions(site.id)
+    } else if (view === 'goals') {
+      const rows = await api.goals(site.id, period);
+      if (current()) goals = rows;
+    }
+    else if (view === 'search') {
+      const id = site.id;
+      const period = range.period;
+      const generation = ++searchLoadGeneration;
+      const changes = searchConsoleChanges;
+      const status = await api.searchConsoleStatus(id);
+      let reports = emptySearchReports();
+      if (status.connected && status.propertyUrl) {
+        const rows = await Promise.all(
+          searchDimensions.map((dimension) => api.searchConsoleReport(id, dimension, period))
+        );
+        reports = Object.fromEntries(
+          searchDimensions.map((dimension, index) => [dimension, rows[index]])
+        ) as Record<SearchConsoleDimension, SearchConsoleRow[]>;
+      }
+      if (generation !== searchLoadGeneration || changes !== searchConsoleChanges) return;
+      setSearchConsole(id, status);
+      searchReportsByKey = { ...searchReportsByKey, [`${id}:${period}`]: reports };
+    } else if (view === 'bing') {
+      const id = site.id;
+      const period = range.period;
+      const generation = bumpBing(id);
+      const status = await api.bingStatus(id);
+      let reports = emptyBingReports();
+      if (status.connected && status.siteUrl) {
+        const rows = await Promise.all(bingDimensions.map((dimension) => api.bingReport(id, dimension, period)));
+        reports = Object.fromEntries(bingDimensions.map((dimension, index) => [dimension, rows[index]])) as Record<
+          BingDimension,
+          BingRow[]
+        >;
+      }
+      if (generation !== bingGenerations[id]) return;
+      setBing(id, status);
+      bingReportsByKey = { ...bingReportsByKey, [`${id}:${period}`]: reports };
+    } else if (view === 'settings') {
+      // A pending DNS record and notice belong to the site they were issued for.
+      if (searchConsoleSetupSite !== site.id) {
+        searchConsoleProperty = null;
+        searchConsoleNotice = '';
+        bingNotice = '';
+        bingApiKey = '';
+        bingSiteSetup = null;
+        bingOp++;
+        searchConsoleSetupSite = site.id;
+      }
+      const id = site.id;
+      const changes = searchConsoleChanges;
+      const generation = bumpBing(id);
+      let status: SearchConsoleStatus;
+      let bingStatus: BingStatus;
+      [collectionHealth, status, bingStatus, reportSubscriptions] = await Promise.all([
+        api.collectionHealth(id),
+        api.searchConsoleStatus(id),
+        api.bingStatus(id),
+        api.reportSubscriptions(id)
       ]);
+      if (changes === searchConsoleChanges) setSearchConsole(id, status);
+      if (generation === bingGenerations[id]) setBing(id, bingStatus);
+    }
   }
   function connectSpy() {
+    closeSpyStream();
     if (!site || paused || demo || typeof EventSource === 'undefined') {
       streamState = paused ? 'paused' : 'offline';
       return;
     }
-    source?.close();
+    const streamSiteId = site.id;
     streamState = 'connecting';
     const streamToken = api.accessToken;
-    source = new EventSource(api.streamUrl(site.id, streamToken));
+    source = new EventSource(api.streamUrl(streamSiteId, streamToken));
+    const flushStream = () => {
+      streamFlushTimer = undefined;
+      if (site?.id !== streamSiteId || view !== 'spy') {
+        pendingStreamEvents = [];
+        return;
+      }
+      if (!pendingStreamEvents.length) return;
+      const batch = pendingStreamEvents;
+      pendingStreamEvents = [];
+      const seen = new Set(events.map((existing) => existing.id));
+      const fresh: LiveEvent[] = [];
+      for (const item of batch) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        fresh.push(item);
+      }
+      if (!fresh.length) return;
+      events = [...fresh.reverse(), ...events].slice(0, 100);
+      addToWindow(fresh);
+    };
     const receive = ({ data }: MessageEvent<string>) => {
       try {
         const item = JSON.parse(data) as LiveEvent;
-        // The stream replays recent events on connect; skip ones already loaded.
-        if (events.some((existing) => existing.id === item.id)) return;
-        events = [item, ...events].slice(0, 100);
-        addToWindow([item]);
+        pendingStreamEvents.push(item);
+        if (streamFlushTimer === undefined) {
+          streamFlushTimer = window.setTimeout(flushStream, 250);
+        }
       } catch {
         /* malformed event */
       }
@@ -546,6 +897,7 @@
     const updated = await api.updateAntiAdblock(site.id, settings);
     const next = { ...updated, overview: site.overview };
     site = next;
+    sitesEdits++;
     sites = sites.map((item) => (item.id === next.id ? { ...next, overview: item.overview } : item));
   }
   async function saveSiteIcon(settings: SiteIconSettings) {
@@ -553,6 +905,7 @@
     const updated = await api.updateSiteIcon(site.id, settings);
     // The user may have switched sites while the favicon was fetched: only replace the active
     // site if it is still the one saved.
+    sitesEdits++;
     sites = sites.map((item) => (item.id === updated.id ? { ...updated, overview: item.overview } : item));
     if (site?.id === updated.id) site = { ...updated, overview: site.overview };
   }
@@ -563,18 +916,369 @@
   }
   async function syncSearchConsole() {
     if (!site) return;
+    const id = site.id;
     loading = true;
+    error = '';
     try {
-      await api.syncSearchConsole(site.id, days);
-      searchConsole = await api.searchConsoleStatus(site.id);
+      await api.syncSearchConsole(id, range.period);
+      if (view === 'search') await refreshViewQuietly();
+      else setSearchConsole(id, await api.searchConsoleStatus(id));
+    } catch (reason) {
+      error = reason instanceof Error ? reason.message : 'Could not sync Search Console.';
     } finally {
       loading = false;
     }
   }
+  // Property operations outlive navigation and integration changes; only the latest operation on the
+  // still-selected site may show its result.
+  async function addSearchConsoleProperty() {
+    if (!site) return;
+    const id = site.id;
+    const op = ++searchConsoleOp;
+    const current = () => site?.id === id && op === searchConsoleOp;
+    searchConsoleChanges++;
+    searchConsoleBusy = true;
+    searchConsoleNotice = '';
+    try {
+      const property = await api.addSearchConsoleProperty(id);
+      const status = await api.searchConsoleStatus(id);
+      if (!current()) return;
+      searchConsoleProperty = property;
+      setSearchConsole(id, status);
+      const automation = property.dnsAutomation;
+      if (automation?.status === 'failed') {
+        searchConsoleNotice = `Porkbun couldn’t add the record: ${automation.message ?? 'unknown error'}. Add it below, then verify.`;
+      } else if (automation) {
+        // Not awaited: the add ends (and releases its busy state) while the verify attempts run.
+        // Compared by value: the stored property is a state proxy, not this object.
+        const token = property.dnsRecord.value;
+        void autoVerify(id, 'Google', () => searchConsoleProperty?.dnsRecord.value === token, () => searchConsoleBusy, verifySearchConsoleProperty, (text) => {
+          if (site?.id === id) searchConsoleNotice = text;
+        });
+        return;
+      }
+    } catch (reason) {
+      if (current())
+        searchConsoleNotice = reason instanceof Error ? reason.message : 'Could not add the property.';
+    } finally {
+      finishSearchConsoleChange(op);
+    }
+  }
+  async function verifySearchConsoleProperty(): Promise<boolean> {
+    if (!site) return false;
+    const id = site.id;
+    const period = range.period;
+    const op = ++searchConsoleOp;
+    const current = () => site?.id === id && op === searchConsoleOp;
+    searchConsoleChanges++;
+    searchConsoleBusy = true;
+    searchConsoleNotice = '';
+    try {
+      let verified: { propertyUrl: string };
+      try {
+        verified = await api.verifySearchConsoleProperty(id);
+      } catch (reason) {
+        if (current())
+          searchConsoleNotice = reason instanceof Error ? reason.message : 'Could not verify the property.';
+        return false;
+      }
+      // Verification is saved; a failed first sync must not leave the card in the setup state.
+      if (current()) {
+        searchConsoleProperty = null;
+        const previous = searchConsoleBySite[id];
+        if (previous) setSearchConsole(id, { ...previous, propertyUrl: verified.propertyUrl, lastError: null });
+        searchConsoleNotice = 'Verified. Syncing search data…';
+      }
+      try {
+        await api.syncSearchConsole(id, period);
+        if (current())
+          searchConsoleNotice = 'Verified and synced. New properties can take a few days to show data.';
+      } catch (reason) {
+        if (current())
+          searchConsoleNotice = `Verified, but the first sync failed: ${
+            reason instanceof Error ? reason.message : 'unknown error'
+          }. Try Sync now.`;
+      }
+      return true;
+    } finally {
+      finishSearchConsoleChange(op);
+    }
+  }
+  /**
+   * Ends an integration change. Loads that overlapped it are discarded, whichever site they were
+   * for, so always reload what is shown. `op` is omitted by disconnect, which supersedes every op.
+   */
+  function finishSearchConsoleChange(op?: number) {
+    searchConsoleChanges++;
+    if (op === undefined || op === searchConsoleOp) searchConsoleBusy = false;
+    if (site && (view === 'search' || view === 'settings')) void refreshViewQuietly().catch(() => {});
+  }
   async function disconnectSearchConsole() {
     if (!site || !confirm('Disconnect Search Console and remove its cached metrics?')) return;
-    await api.disconnectSearchConsole(site.id);
-    searchConsole = await api.searchConsoleStatus(site.id);
+    const id = site.id;
+    searchConsoleOp++;
+    searchConsoleChanges++;
+    try {
+      await api.disconnectSearchConsole(id);
+      if (site?.id === id) {
+        searchConsoleProperty = null;
+        searchConsoleNotice = '';
+      }
+    } finally {
+      finishSearchConsoleChange();
+    }
+  }
+  /** Drops a site's cached Bing reports after a sync and reloads the one on screen. */
+  async function bingSynced(id: string) {
+    // Loads that started before the sync finished must not repopulate the cache with old reports.
+    bumpBing(id);
+    bingReportsByKey = Object.fromEntries(
+      Object.entries(bingReportsByKey).filter(([key]) => !key.startsWith(`${id}:`))
+    );
+    if (site?.id === id && view === 'bing') return refreshViewQuietly();
+    const generation = bingGenerations[id];
+    const status = await api.bingStatus(id);
+    if (generation === bingGenerations[id]) setBing(id, status);
+  }
+  /** Sends the browser to Bing's sign-in; it returns to /app with a code. */
+  async function signInToBing() {
+    if (!site || bingPending[site.id]) return;
+    const id = site.id;
+    bingNotice = '';
+    // Pending until the browser leaves for Bing, so a second click cannot start a competing sign-in.
+    setBingPending(id, true);
+    try {
+      const { authorizationUrl, state } = await api.startBingOAuth(id);
+      try {
+        sessionStorage.setItem(bingOAuthKey, JSON.stringify({ siteId: id, state }));
+      } catch {
+        bingNotice = 'Bing sign-in needs browser storage; allow it for this site, or use an API key.';
+        setBingPending(id, false);
+        return;
+      }
+      location.assign(authorizationUrl);
+    } catch (reason) {
+      setBingPending(id, false);
+      if (site?.id === id) bingNotice = reason instanceof Error ? reason.message : 'Could not start the Bing sign-in.';
+    }
+  }
+  /**
+   * Finishes a Bing sign-in that returned to /app. Returns false when the code is not ours (no
+   * pending Bing sign-in in this tab), leaving the URL to the other handlers.
+   */
+  async function finishBingOAuth(): Promise<boolean> {
+    let pending: { siteId: string; state: string } | null = null;
+    try {
+      pending = JSON.parse(sessionStorage.getItem(bingOAuthKey) ?? 'null');
+      sessionStorage.removeItem(bingOAuthKey);
+    } catch { /* storage unavailable */ }
+    if (!pending?.siteId || !pending.state) return false;
+    const params = page.url.searchParams;
+    const code = params.get('code');
+    const returned = params.get('state');
+    let notice: string;
+    if (!code) {
+      notice = params.get('error') === 'access_denied' ? 'Bing sign-in was cancelled.' : 'Bing sign-in failed. Try again.';
+    } else if (returned !== null && returned !== pending.state) {
+      // Bing does not document echoing state, so a callback without it is completed with this
+      // tab's stored state; the server's single-use state and PKCE verifier bind the code to the
+      // attempt. A state that is present must match, though.
+      notice = 'That Bing sign-in did not match the one started here. Try again.';
+    } else {
+      setBingPending(pending.siteId, true);
+      try {
+        const status = await api.completeBingOAuth(pending.siteId, code, pending.state);
+        setBing(pending.siteId, status);
+        notice = status.siteUrl
+          ? 'Connected to Bing. Use Sync now to load search data.'
+          : `Connected to Bing. ${site?.domain ?? 'This site'} isn’t in your Bing account yet; add it below.`;
+      } catch (reason) {
+        notice = reason instanceof Error ? reason.message : 'Could not finish the Bing sign-in.';
+      } finally {
+        setBingPending(pending.siteId, false);
+        bumpBing(pending.siteId);
+      }
+    }
+    // Keep the notice through the settings load, which clears notices for a newly shown site.
+    searchConsoleSetupSite = pending.siteId;
+    bingSiteSetup = null;
+    bingNotice = notice;
+    await goto(appHref(pending.siteId, 'settings', range), { replaceState: true });
+    return true;
+  }
+  /**
+   * After Porkbun adds a verification record, keeps asking the provider to verify it while DNS
+   * catches up. Stops when verified, when `active` turns false (the setup was replaced, the site
+   * changed, or the user verified by hand), or after about four minutes.
+   */
+  // Set when this dashboard is torn down (e.g. navigating to /account), which ends any
+  // automatic verification it started.
+  let destroyed = false;
+  onDestroy(() => {
+    destroyed = true;
+  });
+  async function autoVerify(
+    id: string,
+    provider: string,
+    active: () => boolean,
+    busy: () => boolean,
+    verify: () => Promise<boolean>,
+    say: (text: string) => void
+  ) {
+    const waiting = `Added the DNS record in Porkbun. Waiting for ${provider} to see it…`;
+    for (const seconds of [5, 10, 15, 20, 30, 45, 60, 60]) {
+      say(waiting);
+      await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
+      if (destroyed || site?.id !== id || !active()) return;
+      // A verify the user started is still running: let it finish, and try on the next tick.
+      if (busy()) continue;
+      if (await verify()) return;
+      if (destroyed || site?.id !== id || !active()) return;
+    }
+    // A verify the user started is still running; it reports its own outcome.
+    if (destroyed || busy() || site?.id !== id || !active()) return;
+    say(`Porkbun has the record, but ${provider} can’t see it yet. DNS can take a while; click Verify in a few minutes.`);
+  }
+  async function addBingSite() {
+    if (!site || bingPending[site.id]) return;
+    const id = site.id;
+    const version = bingVersions[id];
+    setBingPending(id, true);
+    bingNotice = '';
+    try {
+      const setup = await api.addBingSite(id);
+      // Records from before a reconnect or disconnect belong to the old connection.
+      if (site?.id !== id || bingVersions[id] !== version) return;
+      if (!setup.verified) {
+        bingSiteSetup = setup;
+        const automation = setup.dnsAutomation;
+        if (automation?.status === 'failed') {
+          bingNotice = `Porkbun couldn’t add the record: ${automation.message ?? 'unknown error'}. Add it below, then verify.`;
+        } else if (automation) {
+          // Not awaited: the add is done, so its busy state ends while the verify attempts run.
+          // Compared by value: the stored setup is a state proxy, not this object.
+          const record = setup.dnsRecord.fqdn;
+          void autoVerify(id, 'Bing', () => bingSiteSetup?.dnsRecord.fqdn === record, () => Boolean(bingPending[id]), verifyBingSite, (text) => {
+            if (site?.id === id) bingNotice = text;
+          });
+        }
+        return;
+      }
+      // Bing already had it verified, so the connection is matched: load its data.
+      finishBingChange(id);
+      bingNotice = 'Already verified in Bing. Syncing search data…';
+      try {
+        await api.syncBing(id);
+        await bingSynced(id);
+        if (site?.id === id) bingNotice = 'Connected and synced.';
+      } catch (reason) {
+        if (site?.id === id)
+          bingNotice = `Connected, but the first sync failed: ${reason instanceof Error ? reason.message : 'unknown error'}. Try Sync now.`;
+      }
+    } catch (reason) {
+      if (site?.id === id) bingNotice = reason instanceof Error ? reason.message : 'Could not add the site to Bing.';
+    } finally {
+      setBingPending(id, false);
+    }
+  }
+  async function verifyBingSite(): Promise<boolean> {
+    if (!site || bingPending[site.id]) return false;
+    const id = site.id;
+    setBingPending(id, true);
+    bingNotice = '';
+    try {
+      try {
+        await api.verifyBingSite(id);
+      } catch (reason) {
+        if (site?.id === id) bingNotice = reason instanceof Error ? reason.message : 'Could not verify the site.';
+        return false;
+      }
+      // The connection now has its Bing site: reload its status (a failed verify keeps the records).
+      finishBingChange(id);
+      if (site?.id === id) bingNotice = 'Verified. Syncing search data…';
+      try {
+        await api.syncBing(id);
+        await bingSynced(id);
+        if (site?.id === id) bingNotice = 'Verified and synced. New sites can take a couple of days to show data in Bing.';
+      } catch (reason) {
+        if (site?.id === id)
+          bingNotice = `Verified, but the first sync failed: ${reason instanceof Error ? reason.message : 'unknown error'}. Try Sync now.`;
+      }
+      return true;
+    } finally {
+      setBingPending(id, false);
+    }
+  }
+  async function connectBing(event: SubmitEvent) {
+    event.preventDefault();
+    if (!site || !bingApiKey.trim() || bingPending[site.id]) return;
+    const id = site.id;
+    const op = ++bingOp;
+    const current = () => site?.id === id && op === bingOp;
+    const version = (bingVersions[id] = (bingVersions[id] ?? 0) + 1);
+    const latest = () => bingVersions[id] === version;
+    bumpBing(id);
+    setBingPending(id, true);
+    bingNotice = '';
+    try {
+      const status = await api.connectBing(id, bingApiKey.trim());
+      if (!latest()) return;
+      setBing(id, status);
+      if (current()) bingApiKey = '';
+      if (status.siteUrl) {
+        if (current()) bingNotice = 'Connected. Syncing search data…';
+        await api.syncBing(id);
+        if (!latest()) return;
+        await bingSynced(id);
+        if (current()) bingNotice = 'Connected and synced.';
+      }
+    } catch (reason) {
+      if (current()) bingNotice = reason instanceof Error ? reason.message : 'Could not connect Bing Webmaster Tools.';
+    } finally {
+      // Loads that overlapped the change may hold an older status.
+      finishBingChange(id);
+      setBingPending(id, false);
+    }
+  }
+  async function syncBing() {
+    if (!site) return;
+    const id = site.id;
+    loading = true;
+    error = '';
+    bingNotice = '';
+    try {
+      await api.syncBing(id);
+      await bingSynced(id);
+    } catch (reason) {
+      // A sync started on another site must not report into this one.
+      if (site?.id === id) {
+        const message = reason instanceof Error ? reason.message : 'Could not sync Bing Webmaster Tools.';
+        error = message;
+        // Shown in the settings card too, where the last successful sync time would otherwise mislead.
+        bingNotice = `Sync failed: ${message}`;
+      }
+    } finally {
+      if (site?.id === id) loading = false;
+    }
+  }
+  async function disconnectBing() {
+    if (!site || bingPending[site.id] || !confirm('Disconnect Bing Webmaster Tools and remove its cached metrics?')) return;
+    const id = site.id;
+    const op = ++bingOp;
+    const version = (bingVersions[id] = (bingVersions[id] ?? 0) + 1);
+    bumpBing(id);
+    setBingPending(id, true);
+    try {
+      await api.disconnectBing(id);
+      if (bingVersions[id] === version) setBing(id, { configured: true, connected: false });
+      if (site?.id === id && op === bingOp) bingNotice = '';
+    } catch (reason) {
+      if (site?.id === id && op === bingOp)
+        bingNotice = `Could not disconnect: ${reason instanceof Error ? reason.message : 'request failed'}. Bing is still connected.`;
+    } finally {
+      finishBingChange(id);
+      setBingPending(id, false);
+    }
   }
   async function createBrief(event: SubmitEvent) {
     event.preventDefault();
@@ -608,6 +1312,7 @@
     if (!site || !confirm('Rotate the server ingestion key? Existing log shippers will stop working.')) return;
     const result = await api.rotateServerKey(site.id);
     site = { ...site, serverWriteKey: result.serverWriteKey };
+    sitesEdits++;
     sites = sites.map((item) => item.id === site?.id ? { ...item, serverWriteKey: result.serverWriteKey } : item);
   }
   async function addGoal() {
@@ -630,12 +1335,15 @@
         domain,
         allowedOrigins: [origin]
       });
-      sites = [...sites, { ...created, overview: await api.overview(created.id, days) }];
+      const overview = await api.overview(created.id, range);
+      sitesEdits++;
+      // A background refresh may already have listed it.
+      sites = [...sites.filter((item) => item.id !== created.id), { ...created, overview }];
       void refreshBillingQuietly();
       newSite = false;
       siteName = '';
       siteDomain = '';
-      await goto(appHref(created.id, 'overview', days));
+      await goto(appHref(created.id, 'overview', range));
     } catch (reason) {
       siteError = reason instanceof Error ? reason.message : 'Could not create site.';
     }
@@ -643,7 +1351,7 @@
   async function downloadCsv() {
     if (!site) return;
     try {
-      const blob = await api.downloadExport(site.id, days);
+      const blob = await api.downloadExport(site.id, range.period);
       const url = URL.createObjectURL(blob);
       const anchor = document.createElement('a');
       anchor.href = url;
@@ -683,14 +1391,14 @@
   <div class="app-shell">
     <aside class:open={menuOpen} aria-label="Primary navigation">
       <div class="sidebar-brand">
-        <a class="brand" href={appHref(null, null, days)}>
+        <a class="brand" href={appHref(null, null, range)}>
           <img class="mascot-logo" src="/images/mascot/meerkat-logo.webp" width="38" height="38" alt="" /><strong>Slimlytics</strong>
         </a>
         <button class="icon-button close-menu" aria-label="Close menu" onclick={() => (menuOpen = false)}
           ><X /></button
         >
       </div>
-      <a class="site-picker" href={appHref(null, null, days)} aria-label="All sites">
+      <a class="site-picker" href={appHref(null, null, range)} aria-label="All sites">
         {#if site}<SiteIcon {site} {apiBase} />{:else}<span class="site-avatar">ALL</span>{/if}
         <span
           ><small>{site ? 'Current site' : 'Workspace'}</small><strong
@@ -703,7 +1411,7 @@
           {#each nav as item}
             <a
               class:active={view === item.id}
-              href={appHref(site.id, item.id, days)}
+              href={appHref(site.id, item.id, range)}
               aria-current={view === item.id ? 'page' : undefined}
               ><item.icon size={17} aria-hidden="true" /><span>{item.label}</span>{#if item.id === 'spy'}<i
                 ></i
@@ -713,7 +1421,7 @@
         </nav>
       {:else}
         <nav>
-          <a class="active" href={appHref(null, null, days)} aria-current="page"
+          <a class="active" href={appHref(null, null, range)} aria-current="page"
             ><LayoutDashboard size={17} aria-hidden="true" />All sites</a
           >
         </nav>
@@ -724,7 +1432,7 @@
           >{sites.reduce((sum, current) => sum + (current.overview?.currentOnline ?? 0), 0)} online
           now
         </div>
-        <a class="sidebar-link" href="/account"><KeyRound size={16} aria-hidden="true" />Account security</a>
+        <a class="sidebar-link" href="/account"><KeyRound size={16} aria-hidden="true" />Account</a>
         {#if isAdmin}
           <a class="sidebar-link" href="/admin"><ShieldCheck size={16} aria-hidden="true" />Admin</a>
         {/if}
@@ -747,19 +1455,36 @@
           <h1>{site ? (nav.find((item) => item.id === view)?.label ?? 'Overview') : 'All sites'}</h1>
         </div>
         <div class="top-actions">
-          <label class="date-picker"
-            ><CalendarDays size={16} /><span class="sr-only">Date range</span
-            ><select value={days} onchange={(event) => changeDays(Number(event.currentTarget.value))}
-              ><option value={7}>Last 7 days</option><option value={28}>Last 28 days</option
-              ><option value={90}>Last 90 days</option></select
-            ></label
-          ><button class="icon-button" aria-label="Notifications"><Bell size={18} /></button
-          ><a class="avatar" href="/account" aria-label="Account security">{initials || 'ME'}</a>
+          {#snippet compareControl()}
+            <label class="date-picker compare-picker"
+              ><select
+                aria-label="Compare with"
+                value={range.compare}
+                onchange={(event) => changeRange({ ...range, compare: event.currentTarget.value as DateRange['compare'] })}
+                >{#each compareOptions(range.period) as option}<option value={option.value}>{option.label}</option>{/each}</select
+              ></label
+            >
+          {/snippet}
+          <DateRangePicker
+            period={range.period}
+            {today}
+            onchange={(period) => changeRange({ ...range, period })}
+            narrowExtra={isSingleDay(range.period) ? compareControl : undefined}
+          />
+          {#if isSingleDay(range.period)}{@render compareControl()}{/if}
+          {#if followsTraffic}<TrafficViewSwitch value={traffic} onchange={changeTraffic} />{/if}
+          <button class="icon-button" aria-label="Notifications"><Bell size={18} /></button>
+          <a class="avatar" href="/account" aria-label="Account">{initials || 'ME'}</a>
         </div>
       </header>
       {#if error}
         <div class="alert page-alert" role="alert">
           <span>{error}</span><button onclick={() => void (site ? loadView() : loadSites())}>Retry</button>
+        </div>
+      {/if}
+      {#if traffic !== 'human' && followsTraffic}
+        <div class="alert page-alert traffic-alert" role="status">
+          <span><strong>Not just people.</strong> {TRAFFIC_VIEW_NOTICE[traffic]}</span><button onclick={() => changeTraffic('human')}>Show people only</button>
         </div>
       {/if}
       {#if loading}
@@ -769,39 +1494,40 @@
           <div>
             <p class="eyebrow">Portfolio pulse</p>
             <h2>Your sites at a glance</h2>
-            <p class="muted">Traffic across all properties during the last {days} days.</p>
+            <p class="muted">Traffic across all properties {periodText(range.period)}.</p>
           </div>
           <button class="primary" onclick={() => (newSite = true)}><Plus size={16} /> Add site</button>
         </section>
-        <!-- Account-level billing shows even with no sites, so subscribers can always manage it. -->
         {#if billingNotice}<p class="success-message billing-notice" role="status">{billingNotice}</p>{/if}
-        {#if billingStatus.enabled && billingStatus.plan}
-          <PlanCard status={billingStatus} busy={billingBusy} onCheckout={startCheckout} onPortal={openBillingPortal} />
+        {#if planNotice}
+          <div class="alert page-alert plan-alert" class:warn={planNotice.tone === 'warn'} role="status">
+            <span>{planNotice.text}</span><a href="/account#plan">View plan</a>
+          </div>
         {/if}
         {#if sites.length}
-          <section class="portfolio-summary" aria-label="Workspace totals">
+          <section class="portfolio-summary" class:pending={summariesPending} aria-label="Workspace totals" aria-busy={summariesPending}>
             <div>
               <span class="label"><Users size={15} aria-hidden="true" /> Visitors</span>
-              <strong>{compactNumber(totals.visitors)}</strong>
-              <ChangeBadge change={totals.change} />
+              <strong>{summariesPending ? '—' : compactNumber(totals.visitors)}</strong>
+              {#if !summariesPending}<ChangeBadge change={totals.change} label={compareText(range, today)} />{/if}
             </div>
             <div>
               <span class="label"><FileText size={15} aria-hidden="true" /> Page views</span>
-              <strong>{compactNumber(totals.pageViews)}</strong>
+              <strong>{summariesPending ? '—' : compactNumber(totals.pageViews)}</strong>
               <small>{totals.visitors ? (totals.pageViews / totals.visitors).toFixed(1) : '0'} per visitor</small>
             </div>
             <div>
               <span class="label"><Radio size={15} aria-hidden="true" /> Online now</span>
-              <strong>{totals.online}</strong>
+              <strong>{summariesPending ? '—' : totals.online}</strong>
               <small>across {sites.length} {sites.length === 1 ? 'site' : 'sites'}</small>
             </div>
             <div>
               <span class="label"><Layers size={15} aria-hidden="true" /> Active sites</span>
-              <strong>{activeSites}<span class="of">/{sites.length}</span></strong>
-              <small>with visits in {days} days</small>
+              <strong>{summariesPending ? '—' : activeSites}<span class="of">/{sites.length}</span></strong>
+              <small>with visits {periodText(range.period)}</small>
             </div>
           </section>
-          {#if unavailableSites}
+          {#if unavailableSites && !summariesPending}
             <p class="rollup-note" role="status">
               Totals exclude {unavailableSites}
               {unavailableSites === 1 ? 'site whose stats' : 'sites whose stats'} couldn’t load.
@@ -819,7 +1545,7 @@
           </div>
           <div class="site-grid rollup-grid">
             {#each sortedSites as item (item.id)}
-              <SiteCard site={item} {days} {apiBase} />
+              <SiteCard site={item} {range} {apiBase} pending={summariesPending && !item.overview} />
             {/each}
             <button class="add-site-card" onclick={() => (newSite = true)}>
               <span><Plus size={20} aria-hidden="true" /></span>
@@ -867,11 +1593,22 @@
           >
         {/if}
       {:else if view === 'overview' && overview}
+        {#if excluded && excluded.total > 0}
+          <p class="excluded-note muted">
+            {traffic === 'human' ? 'Not counted' : 'Included here'}: {excluded.total.toLocaleString()} automated
+            {excluded.total === 1 ? 'event' : 'events'} flagged by bot detection ({excluded.byReason
+              .map((row) => `${row.events.toLocaleString()} ${BOT_REASON_LABELS[row.reason] ?? row.reason}`)
+              .join(', ')}).
+          </p>
+        {/if}
         <section class="metric-grid overview-metrics" aria-label="Key metrics">
           <article class="metric-card featured">
             <div><small>Visitors</small><Users size={17} aria-hidden="true" /></div>
             <strong>{overview.visitors.toLocaleString()}</strong>
-            <ChangeBadge change={overview.change} />
+            <ChangeBadge change={overview.change} label={compareText(range, today)} />
+            {#if overview.previousVisitors !== undefined}
+              <span class="metric-note">{overview.previousVisitors.toLocaleString()} {compareText(range, today)}</span>
+            {/if}
           </article>
           <article class="metric-card">
             <div><small>Sessions</small><Activity size={17} aria-hidden="true" /></div>
@@ -901,7 +1638,7 @@
           <article class="metric-card" class:live-now={overview.currentOnline > 0}>
             <div><small>Online now</small><Radio size={17} aria-hidden="true" /></div>
             <strong>{overview.currentOnline}</strong>
-            <a class="metric-note metric-link" href={appHref(site.id, 'spy', days)}
+            <a class="metric-note metric-link" href={appHref(site.id, 'spy', range)}
               >{overview.currentOnline ? 'Watch live' : 'Open Spy'} <ArrowRight size={12} aria-hidden="true" /></a
             >
           </article>
@@ -913,22 +1650,23 @@
               <h2>Visitors & page views</h2>
             </div>
             <div class="legend" aria-hidden="true">
-              <span><i class="visitors"></i>Visitors</span><span><i class="views"></i>Page views</span>
+              <span><i class="visitors"></i>Visitors</span><span><i class="views"></i>Page views</span
+              >{#if overview.hourly}<span><i class="previous"></i>Visitors {compareText(range, today).replace(' at this time', '').replace('vs. ', '')}</span>{/if}
             </div>
           </div>
-          <TrafficChart trend={overview.trend} />
+          <TrafficChart trend={overview.trend} hourly={overview.hourly} compareLabel={compareText(range, today).replace(' at this time', '')} />
         </section>
         <div class="two-col">
           <ReportTable
             title="Top pages"
             rows={topPages}
-            moreHref={appHref(site.id, 'pages', days)}
+            moreHref={appHref(site.id, 'pages', range)}
             pageOrigin={siteOrigin}
           />
           <ReportTable
             title="Top referrers"
             rows={topReferrers}
-            moreHref={appHref(site.id, 'referrers', days)}
+            moreHref={appHref(site.id, 'referrers', range)}
             linkHosts
           />
         </div>
@@ -988,6 +1726,22 @@
           linkHosts={view === 'referrers'}
           iconDimension={iconDimensions.find((dimension) => dimension === view)}
         />
+      {:else if view === 'search'}
+        <SearchConsoleView
+          status={searchConsole}
+          reports={searchReports}
+          settingsHref={appHref(site.id, 'settings', range)}
+          onSync={() => void syncSearchConsole()}
+          syncing={loading}
+        />
+      {:else if view === 'bing'}
+        <BingWebmasterView
+          status={bing}
+          reports={bingReports}
+          settingsHref={appHref(site.id, 'settings', range)}
+          onSync={() => void syncBing()}
+          syncing={loading}
+        />
       {:else if view === 'visitors'}
         <section class="panel">
           <div class="panel-head">
@@ -999,7 +1753,7 @@
           </div>
           {#if visitors.length}
             <div class="visitor-list">
-              {#each visitors as visitor}
+              {#each visitors as visitor (visitor.id)}
                 <button onclick={() => (selectedVisitor = visitor)}
                   ><span class="country-code" title={visitor.country.slice(0, 2).toUpperCase()}
                     ><span aria-hidden="true">{flagEmoji(visitor.country)}</span></span
@@ -1039,7 +1793,7 @@
                 <strong>{goal.conversions ?? 0}</strong><small>conversions</small>
               </div>
               <div>
-                <strong>{goal.conversionRate ?? 0}%</strong><small>conversion rate</small>
+                <strong>{formatRate(goal.conversionRate)}</strong><small>conversion rate</small>
               </div>
             </article>
           {/each}
@@ -1207,7 +1961,10 @@
             {#if !searchConsole?.configured}
               <p class="muted">OAuth credentials are not configured on this deployment.</p>
             {:else if !searchConsole.connected}
-              <p class="muted">Connect verified search properties for query and page performance.</p>
+              <p class="muted">
+                Connect your Google account to show query and page performance. Slimlytics asks for
+                permission to add and verify this site in Search Console if it isn’t there yet.
+              </p>
               <div class="test-links">
                 <button class="primary" onclick={() => void connectSearchConsole()}>Connect</button>
               </div>
@@ -1224,12 +1981,165 @@
                   <div><dt>Status</dt><dd>{searchConsole.lastError}</dd></div>
                 {/if}
               </dl>
+              {#if !searchConsole.propertyUrl}
+                {#if searchConsoleProperty}
+                  <p class="muted">
+                    Added <code>{searchConsoleProperty.propertyUrl}</code>. Add this DNS record at your
+                    domain’s DNS provider, then verify. DNS changes can take a few minutes to appear.
+                  </p>
+                  {#if !searchConsoleProperty.dnsAutomation}
+                    <p class="muted">Use Porkbun? <a href="/account">Connect it in your account</a> and Slimlytics adds records like this for you.</p>
+                  {/if}
+                  <dl aria-label="DNS verification record">
+                    <div><dt>Type</dt><dd><code>{searchConsoleProperty.dnsRecord.type}</code></dd></div>
+                    <div><dt>Name</dt><dd><code>{searchConsoleProperty.dnsRecord.name}</code></dd></div>
+                  </dl>
+                  <pre>{searchConsoleProperty.dnsRecord.value}</pre>
+                {:else}
+                  <p class="muted">
+                    No verified property in this Google account matches {site.domain}. Slimlytics can
+                    add it as a domain property and verify it with a DNS record.
+                  </p>
+                {/if}
+              {/if}
+              {#if searchConsoleNotice}<p class="muted" role="status">{searchConsoleNotice}</p>{/if}
               <div class="test-links">
-                <button class="primary" onclick={() => void syncSearchConsole()}>Sync now</button>
-                <button class="secondary" onclick={() => void disconnectSearchConsole()}
+                {#if !searchConsole.propertyUrl}
+                  {#if searchConsoleProperty}
+                    <button class="primary" disabled={searchConsoleBusy} onclick={() => void verifySearchConsoleProperty()}
+                      >{searchConsoleBusy ? 'Checking…' : 'Verify'}</button
+                    >
+                    {#if searchConsoleProperty.dnsAutomation?.status === 'failed'}
+                      <!-- Adding again is safe: Google reuses the property, Porkbun skips a record already there. -->
+                      <button class="secondary" disabled={searchConsoleBusy} onclick={() => void addSearchConsoleProperty()}
+                        >Retry Porkbun</button
+                      >
+                    {/if}
+                  {:else}
+                    <button class="primary" disabled={searchConsoleBusy} onclick={() => void addSearchConsoleProperty()}
+                      >{searchConsoleBusy ? 'Adding…' : 'Add to Search Console'}</button
+                    >
+                  {/if}
+                  <button class="secondary" onclick={() => void connectSearchConsole()}>Reconnect</button>
+                {:else}
+                  <a class="primary button" href={appHref(site.id, 'search', range)}>View data</a>
+                  <button class="secondary" onclick={() => void syncSearchConsole()}>Sync now</button>
+                {/if}
+                <button class="secondary" disabled={searchConsoleBusy} onclick={() => void disconnectSearchConsole()}
                   >Disconnect</button
                 >
               </div>
+            {/if}
+          </div>
+          <div class="panel settings-card">
+            <p class="eyebrow">Organic search</p>
+            <h2>Bing Webmaster Tools</h2>
+            {#if !bing?.configured}
+              <p class="muted">An integration encryption key is not configured on this deployment.</p>
+            {:else}
+              {#if bing.connected}
+                <dl>
+                  <div><dt>Site</dt><dd>{bing.siteUrl ?? 'No match'}</dd></div>
+                  <div>
+                    <dt>Last sync</dt>
+                    <dd>{bing.lastSyncedAt ? new Date(bing.lastSyncedAt).toLocaleString() : 'Never'}</dd>
+                  </div>
+                  {#if bing.lastError}
+                    <div><dt>Status</dt><dd>{bing.lastError}</dd></div>
+                  {/if}
+                </dl>
+              {:else if bing.oauthConfigured}
+                <p class="muted">
+                  Bing data also covers DuckDuckGo, Yahoo, and Ecosia. Sign in with the Microsoft account
+                  you use for Bing Webmaster Tools; if {site.domain} isn’t in Bing yet, Slimlytics can add
+                  and verify it for you.
+                </p>
+              {:else}
+                <p class="muted">
+                  Bing data also covers DuckDuckGo, Yahoo, and Ecosia. In
+                  <a href="https://www.bing.com/webmasters" target="_blank" rel="noopener noreferrer">Bing Webmaster Tools</a>,
+                  open Settings → API access, generate an API key, and paste it here. One key works for
+                  every site in your Bing account, and Slimlytics can add and verify {site.domain} for you.
+                </p>
+              {/if}
+              {#if bing.connected && !bing.siteUrl}
+                {#if bingSetup}
+                  <p class="muted">
+                    Added <code>{bingSetup.siteUrl}</code> to Bing. Publish one of these, then verify.
+                    The DNS record is usually easiest; DNS changes can take a few minutes to appear.
+                  </p>
+                  {#if !bingSetup.dnsAutomation}
+                    <p class="muted">Use Porkbun? <a href="/account">Connect it in your account</a> and Slimlytics adds records like this for you.</p>
+                  {/if}
+                  <dl aria-label="Bing DNS verification record">
+                    <div><dt>Type</dt><dd><code>{bingSetup.dnsRecord.type}</code></dd></div>
+                    <div><dt>Name</dt><dd><code>{bingSetup.dnsRecord.name}</code></dd></div>
+                    <div><dt>Full name</dt><dd><code>{bingSetup.dnsRecord.fqdn}</code></dd></div>
+                    <div><dt>Value</dt><dd><code>{bingSetup.dnsRecord.value}</code></dd></div>
+                  </dl>
+                  <details>
+                    <summary>Or use a meta tag or file</summary>
+                    <p class="muted">Add this tag to the <code>&lt;head&gt;</code> of your home page:</p>
+                    <pre>{bingSetup.metaTag}</pre>
+                    <p class="muted">Or serve this at <code>{bingSetup.xmlFile.path}</code>:</p>
+                    <pre>{bingSetup.xmlFile.content}</pre>
+                  </details>
+                {:else}
+                  <p class="muted">Slimlytics can add {site.domain} to your Bing account and verify it for you.</p>
+                {/if}
+                <div class="test-links">
+                  {#if bingSetup}
+                    <button class="primary" disabled={bingBusy} onclick={() => void verifyBingSite()}
+                      >{bingBusy ? 'Checking…' : 'Verify'}</button
+                    >
+                    {#if bingSetup.dnsAutomation?.status === 'failed'}
+                      <button class="secondary" disabled={bingBusy} onclick={() => void addBingSite()}>Retry Porkbun</button>
+                    {/if}
+                  {:else}
+                    <button class="primary" disabled={bingBusy} onclick={() => void addBingSite()}
+                      >{bingBusy ? 'Adding…' : 'Add to Bing'}</button
+                    >
+                  {/if}
+                </div>
+              {/if}
+              <!-- The key form is always offered, so a revoked or rotated key can be replaced without disconnecting. -->
+              {#snippet bingKeyForm()}
+                <form class="test-links" onsubmit={(event) => void connectBing(event)}>
+                  <input
+                    type="password"
+                    autocomplete="off"
+                    aria-label="Bing Webmaster API key"
+                    placeholder="Bing Webmaster API key"
+                    bind:value={bingApiKey}
+                  />
+                  <button class="primary" type="submit" disabled={bingBusy || !bingApiKey.trim()}
+                    >{bingBusy ? 'Connecting…' : bing.siteUrl ? 'Replace key' : bing.connected ? 'Reconnect' : 'Connect'}</button
+                  >
+                </form>
+              {/snippet}
+              {#if bing.oauthConfigured}
+                <div class="test-links">
+                  <button class={bing.connected ? 'secondary' : 'primary'} disabled={bingBusy} onclick={() => void signInToBing()}
+                    >{bing.connected ? 'Reconnect with Bing' : 'Connect with Bing'}</button
+                  >
+                </div>
+                <details>
+                  <summary>Use an API key instead</summary>
+                  {@render bingKeyForm()}
+                </details>
+              {:else}
+                {@render bingKeyForm()}
+              {/if}
+              {#if bingNotice}<p class="muted" role="status">{bingNotice}</p>{/if}
+              {#if bing.connected}
+                <div class="test-links">
+                  {#if bing.siteUrl}
+                    <a class="primary button" href={appHref(site.id, 'bing', range)}>View data</a>
+                    <button class="secondary" disabled={bingBusy} onclick={() => void syncBing()}>Sync now</button>
+                  {/if}
+                  <button class="secondary" disabled={bingBusy} onclick={() => void disconnectBing()}>Disconnect</button>
+                </div>
+              {/if}
             {/if}
           </div>
           <div class="panel settings-card installation-card">

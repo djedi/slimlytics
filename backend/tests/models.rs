@@ -74,3 +74,17 @@ fn anti_adblock_configuration_rejects_unsafe_or_unsupported_values() {
         );
     }
 }
+
+#[test]
+fn payloads_from_trackers_before_the_webdriver_flag_still_parse() {
+    let input: CollectInput = serde_json::from_value(serde_json::json!({
+        "url": "https://example.com/", "trackerVersion": "1.1.0"
+    }))
+    .unwrap();
+    assert!(!input.webdriver);
+    let input: CollectInput = serde_json::from_value(serde_json::json!({
+        "url": "https://example.com/", "webdriver": true
+    }))
+    .unwrap();
+    assert!(input.webdriver);
+}

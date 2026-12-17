@@ -1,2 +1,2 @@
 self-hosted-runner:
-  labels: [slimlytics, slimlytics-reviewer]
+  labels: [slimlytics, slimlytics-reviewer, rivet-web-ci-01, rivet-backend-ci-01, rivet-cli-ci-01, rivet-artifacts-ci-01]

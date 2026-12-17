@@ -1,4 +1,5 @@
 <script lang="ts">
+  import '$lib/marketing/marketing.css';
   import { BookOpen, Bot, Code2, Terminal } from '@lucide/svelte';
   import MarketingHeader from '$lib/components/marketing/MarketingHeader.svelte';
   import MarketingFooter from '$lib/components/marketing/MarketingFooter.svelte';
@@ -26,16 +27,19 @@
 
     <section class="mkt-section">
       <div class="docs-grid">
-        <article class="feature-card docs-card">
+        <article id="tracking-setup" class="feature-card docs-card">
           <BookOpen size={22} aria-hidden="true" />
           <h2>Getting started</h2>
           <ol class="docs-steps">
             <li><a href="/register">Create an account</a> and sign in.</li>
             <li>Add a site from the dashboard workspace.</li>
-            <li>Install the first-party snippet or generated proxy config.</li>
+            <li>
+              Open Settings for your site and find Anti-adblock tracking. Copy the script tag into
+              your site’s HTML, or choose your web server to generate first-party proxy routes.
+            </li>
             <li>Open Overview and Spy as traffic arrives.</li>
           </ol>
-          <a class="primary" href="/register">Create free account</a>
+          <a class="primary" href="/register">Start free in the cloud</a>
         </article>
         <article class="feature-card docs-card">
           <Bot size={22} aria-hidden="true" />
@@ -63,12 +67,14 @@
       </div>
     </section>
 
-    <section class="mkt-section mkt-section-alt">
+    <section id="self-hosting" class="mkt-section mkt-section-alt">
       <div class="mkt-prose">
         <h2>Self-hosting</h2>
         <p>
           Generate a private <code>.env</code>, run <code>make up</code>, and open the app. Full
-          deployment steps — including the production TLS overlay — live in the project README.
+          deployment steps — including the production TLS overlay — live in the
+          <a href="https://github.com/djedi/slimlytics#self-hosting-quick-start">self-hosting quick start</a>
+          on GitHub.
         </p>
         <pre class="docs-snippet"><code>./scripts/generate-env.sh
 make up
