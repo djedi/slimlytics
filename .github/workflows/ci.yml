@@ -8,6 +8,7 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 permissions:
@@ -33,7 +34,7 @@ env:
 jobs:
   release:
     # Keep fork PR code off the persistent self-hosted machine.
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     # On the runner host, so it can see whether this tree's release was already built and tested.
     runs-on: [self-hosted, macOS, ARM64, slimlytics]
     outputs:
