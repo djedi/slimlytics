@@ -62,13 +62,32 @@ jobs:
     # Every gate runs, so a passing PR vouches for the whole tree; main skips them only when
     # its tree is already tested.
     if: needs.release.outputs.prebuilt != 'true'
-    runs-on: [self-hosted, macOS, ARM64, slimlytics]
+    runs-on: >-
+      ${{ fromJSON(github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'djedi' && github.actor == 'djedi' && github.base_ref == 'main' && '["rivet-backend-ci-01"]' || '["self-hosted", "macOS", "ARM64", "slimlytics"]') }}
+    timeout-minutes: 24
     env:
       # Persistent across runs on the self-hosted runner, so builds are incremental.
       CARGO_TARGET_DIR: ${{ github.workspace }}/../.cargo-target/backend
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust in disposable Linux guest
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --tlsv1.2 https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o rustup-init
+          echo 'b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  rustup-init' | sha256sum -c -
+          chmod +x rustup-init
+          ./rustup-init -y --profile minimal --default-toolchain 1.97.1 --component clippy,rustfmt --no-modify-path
+          cd "$GITHUB_WORKSPACE"
+          "$HOME/.cargo/bin/rustup" show active-toolchain
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          printf '%s\n' CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=3 CARGO_HTTP_MULTIPLEXING=false CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - name: Toolchain PATH
+        if: runner.os == 'macOS'
         run: |
           echo /opt/homebrew/opt/rustup/bin >> "$GITHUB_PATH"
           echo /opt/homebrew/opt/node@24/bin >> "$GITHUB_PATH"
@@ -155,12 +174,31 @@ jobs:
     # Every gate runs, so a passing PR vouches for the whole tree; main skips them only when
     # its tree is already tested.
     if: needs.release.outputs.prebuilt != 'true'
-    runs-on: [self-hosted, macOS, ARM64, slimlytics]
+    runs-on: >-
+      ${{ fromJSON(github.event_name == 'pull_request' && !github.event.pull_request.draft && github.event.pull_request.head.repo.full_name == github.repository && github.event.pull_request.user.login == 'djedi' && github.actor == 'djedi' && github.base_ref == 'main' && '["rivet-cli-ci-01"]' || '["self-hosted", "macOS", "ARM64", "slimlytics"]') }}
+    timeout-minutes: 24
     env:
       CARGO_TARGET_DIR: ${{ github.workspace }}/../.cargo-target/cli
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust in disposable Linux guest
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          curl -fsSL --proto '=https' --tlsv1.2 https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o rustup-init
+          echo 'b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  rustup-init' | sha256sum -c -
+          chmod +x rustup-init
+          ./rustup-init -y --profile minimal --default-toolchain 1.97.1 --component clippy,rustfmt --no-modify-path
+          cd "$GITHUB_WORKSPACE"
+          "$HOME/.cargo/bin/rustup" show active-toolchain
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          printf '%s\n' CARGO_PROFILE_TEST_DEBUG=0 CARGO_PROFILE_DEV_DEBUG=0 CARGO_BUILD_JOBS=3 CARGO_HTTP_MULTIPLEXING=false CARGO_INCREMENTAL=0 >> "$GITHUB_ENV"
       - name: Toolchain PATH
+        if: runner.os == 'macOS'
         run: |
           echo /opt/homebrew/opt/rustup/bin >> "$GITHUB_PATH"
           echo /opt/homebrew/opt/node@24/bin >> "$GITHUB_PATH"
