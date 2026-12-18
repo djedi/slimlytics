@@ -113,7 +113,7 @@
   <section class="mkt-proof" aria-label="At a glance">
     <ul>
       <li><strong>0</strong><span>tracking cookies</span></li>
-      <li><strong>1 tag</strong><span>first-party script install</span></li>
+      <li><a href="/docs#tracking-setup"><strong>1 tag</strong> <span>first-party script install</span></a></li>
       <li><a href="/docs/mcp"><strong>Coding agents</strong><span>can install and verify tracking</span></a></li>
       <li><strong>$0</strong><span>to run it yourself</span></li>
     </ul>
