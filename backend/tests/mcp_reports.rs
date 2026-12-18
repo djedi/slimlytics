@@ -728,6 +728,12 @@ async fn reports_state_when_tracking_began_and_why_comparisons_are_missing() {
         .as_str()
         .unwrap()
         .contains("No events"));
+    assert_eq!(empty["comparison"]["available"], false, "{empty}");
+    assert!(empty["comparison"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("retention"));
+    assert!(empty["metrics"]["pageViews"]["change_percent"].is_null());
     assert!(site_listed(&h.call("list_sites", json!({})).await)["trackingStartedAt"].is_null());
 
     // 2026-10-06 03:00 UTC is still 2026-10-05 in Denver.
@@ -824,7 +830,7 @@ async fn reports_state_when_tracking_began_and_why_comparisons_are_missing() {
     assert!(comparison["reason"]
         .as_str()
         .unwrap()
-        .contains("tracking started 2026-10-05"));
+        .contains("earliest retained event: 2026-10-05"));
     assert!(summary["metrics"]["pageViews"]["change_percent"].is_null());
 
     // The previous period (10-05..10-06) starts on the first tracked day: comparable.

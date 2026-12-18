@@ -6075,13 +6075,13 @@ fn coverage_json(
         Some(start) if start > to => (
             None,
             Some(format!(
-                "Tracking started {start}, after this range, so it has no data."
+                "The earliest retained event is on {start}, after this range, so it has no data."
             )),
         ),
         Some(start) if start > from => (
             Some(start),
             Some(format!(
-                "Tracking started {start} (earliest retained event), so this range has data only from {start}."
+                "The earliest retained event is on {start} (tracking started then, or retention removed older events), so this range has data only from {start}."
             )),
         ),
         Some(_) => (Some(from), None),
@@ -6113,7 +6113,7 @@ fn comparison_json(
         Some(start) if start > prior_to => (
             false,
             Some(format!(
-                "No data in the previous period (tracking started {start}), so change percentages are null."
+                "No data in the previous period (earliest retained event: {start}, when tracking started or retention cut off), so change percentages are null."
             )),
         ),
         _ if !previous_has_events => (
@@ -6123,7 +6123,7 @@ fn comparison_json(
         Some(start) if start > prior_from => (
             true,
             Some(format!(
-                "The previous period is partial: tracking started {start}, so it has data only from {start} to {prior_to}."
+                "The previous period is partial: the earliest retained event is on {start}, so it has data only from {start} to {prior_to}."
             )),
         ),
         Some(_) => (true, None),
