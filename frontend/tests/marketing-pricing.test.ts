@@ -25,7 +25,7 @@ describe('marketing pricing page', () => {
       expect(screen.getAllByText(plan.price).length).toBeGreaterThan(0);
     }
 
-    const accountLinks = screen.getAllByRole('link', { name: /create account|get started free|start (pro|business)/i });
+    const accountLinks = screen.getAllByRole('link', { name: /start free in the cloud|start (pro|business)/i });
     expect(accountLinks.length).toBeGreaterThanOrEqual(3);
     expect(accountLinks.some((link) => link.getAttribute('href')?.startsWith('/register'))).toBe(
       true
@@ -53,5 +53,14 @@ describe('marketing pricing page', () => {
     expect(screen.getByRole('heading', { name: 'Built in Rust' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'MCP server for AI agents' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'Business' })).toBeInTheDocument();
+  });
+
+  it('reads as final pricing, without draft or temporary wording', () => {
+    const { container } = render(Page);
+    const text = container.textContent ?? '';
+    expect(text).not.toMatch(/draft defaults/i);
+    expect(text).not.toMatch(/\btoday\b/i);
+    expect(text).toMatch(/Free plan never requires a card/);
+    expect(text).toMatch(/through Stripe/);
   });
 });

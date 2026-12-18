@@ -67,6 +67,20 @@ async fn site_key_fields_follow_role_and_token_scope() {
     assert_included(&list[0]);
     assert_included(&call(&router, "GET", &site_path, &owner, json!({})).await.1);
 
+    // Owner, ensuring the existing domain: keys included.
+    let ensure_body = json!({"name":"Keys","domain":domain,"timezone":"UTC"});
+    let (status, ensured) = call(
+        &router,
+        "POST",
+        "/api/sites/ensure",
+        &owner,
+        ensure_body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{ensured}");
+    assert_eq!(ensured["created"], false);
+    assert_included(&ensured["site"]);
+
     // Owner, read-only API token: hints only, and the keys endpoint needs sites:write.
     let read_token = token(&router, &owner, &["sites:read"]).await;
     let (_, list) = call(&router, "GET", "/api/sites", &read_token, json!({})).await;
@@ -106,6 +120,11 @@ async fn site_key_fields_follow_role_and_token_scope() {
     let (_, list) = call(&router, "GET", "/api/sites", &viewer, json!({})).await;
     assert_redacted(&list[0]);
     assert_redacted(&call(&router, "GET", &site_path, &viewer, json!({})).await.1);
+    // Ensuring a domain the viewer can see reuses the site but withholds its keys.
+    let (status, ensured) = call(&router, "POST", "/api/sites/ensure", &viewer, ensure_body).await;
+    assert_eq!(status, StatusCode::OK, "{ensured}");
+    assert_eq!(ensured["created"], false);
+    assert_redacted(&ensured["site"]);
     assert_eq!(
         call(&router, "POST", &keys_path, &viewer, json!({}))
             .await

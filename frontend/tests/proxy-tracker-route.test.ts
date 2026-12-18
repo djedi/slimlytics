@@ -15,6 +15,7 @@ describe('first-party tracker bootstrap route', () => {
     const response = await GET(event(writeKey, '0d31360a3101'));
     expect(response.status).toBe(200);
     expect(response.headers.get('content-type')).toContain('text/javascript');
+    expect(response.headers.get('cache-control')).toContain('max-age=300');
     expect(response.headers.get('x-content-type-options')).toBe('nosniff');
     const body = await response.text();
     expect(body).toContain('window.Slimlytics');

@@ -68,7 +68,7 @@ API tokens and JWTs use the same Bearer header. Revoked or expired tokens return
 
 A site has a display name, canonical URL, timezone, allowed origins, retention policy, status, independently rotatable collection write key, and a persisted anti-adblock server type, JavaScript path, and beacon path. New sites receive random neutral path defaults. Domains are canonicalized case-insensitively and globally unique; an account cannot claim a domain already managed by another account. `ensure` returns `{ "created": boolean, "site": {...} }` and is safe for retrying agents. The anti-adblock update body is `{ "serverType": "caddy|nginx|apache", "jsPath": "/...js", "beaconPath": "/..." }`.
 
-`GET /api/sites` and `GET /api/sites/{siteId}` include the secret `serverWriteKey` and `proxyKey` only when the caller is an owner or admin of that site and, for API tokens, the token has `sites:write`. Every response includes `serverWriteKeyHint` and `proxyKeyHint` (the last four characters) and `canManageKeys` (whether the keys were included). Viewers and read-only tokens still get the public browser `writeKey`. Owners and admins can always fetch the keys with `POST /api/sites/{siteId}/keys`. Create, ensure, and update responses still return the full site to the owners and admins who make them.
+`GET /api/sites` and `GET /api/sites/{siteId}` include the secret `serverWriteKey` and `proxyKey` only when the caller is an owner or admin of that site and, for API tokens, the token has `sites:write`. Every response includes `serverWriteKeyHint` and `proxyKeyHint` (the last four characters) and `canManageKeys` (whether the keys were included). Viewers and read-only tokens still get the public browser `writeKey`. Owners and admins can always fetch the keys with `POST /api/sites/{siteId}/keys`. Create and update responses still return the full site to the owners and admins who make them. `ensure` follows the read rule: when it reuses a site the caller only views, the site comes back with the hints and without the secret keys.
 
 ## Collection
 
@@ -77,9 +77,15 @@ A site has a display name, canonical URL, timezone, allowed origins, retention p
 - `POST /api/e/{writeKey}` — neutral anti-adblock alias with identical behavior
 - `GET /api/e/{writeKey}` — non-ingesting legacy-alias diagnostic
 
-The browser tracker sends page views and custom events. The collector accepts `sendBeacon` bodies, applies origin checks, normalizes and redacts URLs, classifies bots (by product name and by published Google, Meta, and Bing crawler networks whose ad-review and preview fetchers send stock browser user agents) and internal traffic, derives site-scoped anonymous identifiers, deduplicates event IDs, and persists accepted events.
+The browser tracker sends page views and custom events. The collector accepts `sendBeacon` bodies, applies origin checks, normalizes and redacts URLs, classifies bots (by product name and by published Google, Meta, and Bing crawler networks whose ad-review and preview fetchers send stock browser user agents) and internal traffic, and classifies as automated any browser event whose user agent names neither a browser nor an operating system or whose optional `webdriver` field is `true`, derives site-scoped anonymous identifiers, deduplicates event IDs, and persists accepted events.
+
+Tracker 1.2.0 and later send `webdriver: true` only when the browser reports `navigator.webdriver`; older trackers omit it and keep ingesting. The flag is not kept as a field: the event is recorded as automated traffic with the reason `webdriver`, excluded from visitor reports, and never used to identify or profile a visitor. A background job also reclassifies as automated any browser visitor-day (anonymous identifiers rotate daily) that loads at least five pages, at least five and 60% of them distinct, with a median gap under two seconds, no custom events, and no referrer from another site. Heuristically reclassified events keep `trafficClass` `bot` with a stored reason (`webdriver`, `unparseable-ua`, or `rapid`) and are excluded from human reports, conversions, and displayed plan usage; they never appear in the AI-crawler report.
 
 A write key authorizes ingestion only. It never grants dashboard or reporting access.
+
+- `POST /api/ingest` — batched server events authorized by the `X-Slimlytics-Server-Key` header
+
+Server ingestion accepts trusted access-log requests and server-confirmed custom events. Each event may carry `properties` with the same limits as browser events (a flat object, at most 16 KB serialized, numeric `revenue` and three-letter `currency` recorded as revenue) and `confirmed: true` on custom events to count them regardless of User-Agent bot classification. See [SERVER_INGESTION.md](SERVER_INGESTION.md).
 
 ## First-party tracker bootstrap
 
@@ -89,23 +95,31 @@ Returns the complete JavaScript tracker plus a site initializer targeting the ex
 
 ## Reporting
 
+- `GET /api/sites/summary?from=2026-07-01&to=2026-07-28` (overview cards for every site in one request; a single-day range adds `hourly`, each hour's visitors and page views in the site's timezone)
 - `GET /api/sites/{siteId}/overview?from=2026-07-01&to=2026-07-28`
 - `GET /api/sites/{siteId}/reports/pages`
 - `GET /api/sites/{siteId}/reports/referrers`
 - `GET /api/sites/{siteId}/reports/countries`
 - `GET /api/sites/{siteId}/reports/devices`
 - `GET /api/sites/{siteId}/reports/campaigns`
+- `GET /api/sites/{siteId}/excluded-traffic?from=2026-07-01&to=2026-07-28`
 - `GET /api/sites/{siteId}/visitors`
 - `GET /api/sites/{siteId}/events`
 
-Overview, reports, visitors, events, and export accept inclusive `from` and `to` dates. Reports also accept a bounded `limit`. The overview includes the prior equivalent period for percentage comparisons.
+Overview, reports, visitors, events, and export accept inclusive `from` and `to` dates. Reports also accept a bounded `limit`. The overview and site summaries include a comparison period for percentage changes: by default the same number of days just before the range, or with `compare=week` the same days one week earlier. While the range is still in progress (for example today), the comparison is cut to the same elapsed time. A single-day overview also returns `hourly`, each local hour beside the same hour of the comparison day.
+
+The overview, site summaries, and dimension reports accept `traffic=human|suspected|all`. `human` (the default) counts people only, exactly as when the parameter is omitted. `suspected` adds events that bot heuristics recorded as automated (`webdriver`, `unparseable-ua`, `rapid`); `all` counts every event except internal traffic, including named crawlers. Non-default views read raw events rather than daily rollups, so they are slower on long ranges. Any other value is rejected with `400`. Goals, conversions, insights, visitors, export, briefs, plan usage, and the MCP tools always count people only. `GET /api/sites/{siteId}/excluded-traffic?from=&to=` returns `{ "total": n, "byReason": [{ "reason": "rapid", "events": n }] }`: the events heuristics left out of the range.
 
 ## Goals
 
 - `GET /api/sites/{siteId}/goals`
 - `POST /api/sites/{siteId}/goals`
+- `DELETE /api/sites/{siteId}/goals/{goalId}`
+- `GET /api/sites/{siteId}/conversions`
 
-Version 1 goals match an event name and an optional SQL-LIKE path pattern. This covers explicit custom-event goals and page-path goals without collecting additional identity data.
+A goal defines what counts as a conversion. It matches one event name exactly and an optional SQL-LIKE path pattern (`%` matches any characters). This covers custom-event goals, such as a `signup` event the website sends with `window.Slimlytics.event('signup')` or through server ingestion with `eventName`, and page goals (`pageview` with a pattern such as `/welcome%`), without collecting additional identity data. Creating a goal also counts retained events that already match it.
+
+`GET /goals` returns all-time conversions and conversion rate, or, with both `from` and `to`, the figures for those inclusive site-local dates. `GET /conversions` takes `from`, `to`, an optional `goalId` and `limit` (0-500 recent conversions, default 50). It returns conversions, unique converters and conversion rate per goal against the preceding period, daily rows, top first-touch sources, and the most recent conversions with their page, source, country, device and event properties. `GET /events` accepts an optional `name` to return only events with that exact name. Goal reports count human traffic only.
 
 ## Export
 

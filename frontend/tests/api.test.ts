@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { ApiClient, ApiError } from '../src/lib/api';
+import { ApiClient, ApiError, dates, type Site } from '../src/lib/api';
 
 describe('ApiClient', () => {
   it('uses the configured base URL, bearer auth, and camelCase contract', async () => {
@@ -22,8 +22,8 @@ describe('ApiClient', () => {
     expect(sites[0].overview?.trend).toHaveLength(28);
     await expect(api.journeys('northstar')).resolves.toEqual([]);
     await expect(api.searchConsoleStatus('northstar')).resolves.toMatchObject({
-      configured: false,
-      connected: false
+      configured: true,
+      connected: true
     });
   });
 
@@ -104,13 +104,52 @@ describe('ApiClient', () => {
     }), { status: 200, headers: { 'content-type': 'application/json' } }));
     const api = new ApiClient('/api', fetcher, false);
 
-    await expect(api.overview('s1', 7)).resolves.toMatchObject({
+    await expect(api.overview('s1', { period: 7, compare: 'previous' })).resolves.toMatchObject({
       visitors: 7,
       pageViews: 12,
       bounceRate: 37.5,
       avgDuration: 83.2,
       trend: [{ date: '2026-07-30', visitors: 7, pageViews: 12 }]
     });
+  });
+
+  it('loads every site summary in one request', async () => {
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify([{
+      siteId: 's1',
+      views: 12,
+      visitors: { current: 7, previous: 5, change_percent: 40 },
+      currentOnline: 1,
+      bounceRate: 37.5,
+      avgDurationSeconds: 83.2,
+      trend: [{ date: '2026-07-30', visitors: 7, pageViews: 12 }]
+    }]), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const api = new ApiClient('/api', fetcher, false);
+
+    const summaries = await api.siteSummaries({ period: 7, compare: 'previous' }, [{ id: 's1', timezone: 'UTC' } as Site]);
+    expect(fetcher).toHaveBeenCalledTimes(1);
+    expect(String(fetcher.mock.calls[0][0])).toMatch(/^\/api\/sites\/summary\?from=\d{4}-\d{2}-\d{2}&to=/);
+    expect(summaries.get('s1')).toMatchObject({
+      visitors: 7,
+      previousVisitors: 5,
+      pageViews: 12,
+      change: 40,
+      currentOnline: 1,
+      bounceRate: 37.5,
+      avgDuration: 83.2,
+      trend: [{ date: '2026-07-30', visitors: 7, pageViews: 12 }]
+    });
+  });
+
+  it('keeps a single day summary\'s hourly points', async () => {
+    const hourly = [{ hour: 0, visitors: 2, pageViews: 3 }, { hour: 1, visitors: null, pageViews: null }];
+    const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify([{
+      siteId: 's1', views: 3, visitors: { current: 2, previous: 0 }, currentOnline: 0, bounceRate: 0, avgDurationSeconds: 0,
+      trend: [{ date: '2026-07-30', visitors: 2, pageViews: 3 }], hourly
+    }]), { status: 200, headers: { 'content-type': 'application/json' } }));
+    const api = new ApiClient('/api', fetcher, false);
+
+    const summaries = await api.siteSummaries({ period: 'today', compare: 'previous' }, [{ id: 's1', timezone: 'UTC' } as Site]);
+    expect(summaries.get('s1')?.hourly).toEqual(hourly);
   });
 
   it('normalizes goal conversion evidence returned by the API', async () => {
@@ -178,6 +217,33 @@ describe('ApiClient', () => {
     expect(fetcher.mock.calls[3][0]).toContain('dimension=query');
   });
 
+  it('adds and verifies the site as a Search Console domain property', async () => {
+    const added = {
+      propertyUrl: 'sc-domain:example.com',
+      verificationMethod: 'DNS_TXT',
+      dnsRecord: { type: 'TXT', name: 'example.com', value: 'google-site-verification=abc' }
+    };
+    const fetcher = vi.fn()
+      .mockResolvedValueOnce(new Response(JSON.stringify(added), { status: 200 }))
+      .mockResolvedValueOnce(new Response(JSON.stringify({ propertyUrl: 'sc-domain:example.com', verified: true }), { status: 200 }));
+    const api = new ApiClient('/api', fetcher, false);
+
+    await expect(api.addSearchConsoleProperty('s1')).resolves.toEqual(added);
+    await expect(api.verifySearchConsoleProperty('s1')).resolves.toMatchObject({ verified: true });
+
+    expect(fetcher.mock.calls[0][0]).toBe('/api/sites/s1/integrations/search-console/property');
+    expect(fetcher.mock.calls[0][1]).toMatchObject({ method: 'POST' });
+    expect(fetcher.mock.calls[1][0]).toBe('/api/sites/s1/integrations/search-console/property/verify');
+    expect(fetcher.mock.calls[1][1]).toMatchObject({ method: 'POST' });
+  });
+
+  it('shows sample Search Console data in demo mode', async () => {
+    const api = new ApiClient('/api', vi.fn().mockRejectedValue(new Error('offline')), true);
+    const queries = await api.searchConsoleReport('northstar', 'query', 28);
+    expect(queries.length).toBeGreaterThan(0);
+    expect(queries[0]).toEqual(expect.objectContaining({ clicks: expect.any(Number), impressions: expect.any(Number) }));
+  });
+
   it('manages signed scheduled marketing briefs', async () => {
     const subscription = {
       id: 'r1', siteId: 's1', name: 'Weekly brief', webhookUrl: 'https://hooks.example.com/report',
@@ -211,5 +277,85 @@ describe('session expiry', () => {
     client.setToken('expired');
     await expect(client.sites()).rejects.toThrow();
     expect(calls).toBe(1);
+  });
+});
+
+describe('date ranges', () => {
+  // 8:55 PM on Oct 21 in Denver is already Oct 22 in UTC.
+  const evening = new Date('2026-10-22T02:55:00Z');
+
+  it('ends on today in the site timezone, not the UTC date', () => {
+    expect(dates(28, 'America/Denver', evening)).toEqual({ from: '2026-09-24', to: '2026-10-21' });
+    expect(dates('today', 'UTC', evening)).toEqual({ from: '2026-10-22', to: '2026-10-22' });
+    expect(dates('yesterday', 'America/Denver', evening)).toEqual({ from: '2026-10-20', to: '2026-10-20' });
+  });
+
+  it('requests per-site reports in that site timezone', async () => {
+    vi.useFakeTimers({ now: evening, toFake: ['Date'] });
+    try {
+      const fetcher = vi.fn()
+        .mockResolvedValueOnce(new Response(JSON.stringify([{ id: 's1', writeKey: 'wk', timezone: 'America/Denver' }]), { status: 200 }))
+        .mockResolvedValueOnce(new Response('[]', { status: 200 }));
+      const api = new ApiClient('/api', fetcher, false);
+      await api.sites();
+      await api.report('s1', 'pages', 7);
+      expect(fetcher.mock.calls[1][0]).toBe('/api/sites/s1/reports/pages?from=2026-10-15&to=2026-10-21');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('requests yesterday as one whole local day', async () => {
+    vi.useFakeTimers({ now: evening, toFake: ['Date'] });
+    try {
+      const fetcher = vi.fn()
+        .mockResolvedValueOnce(new Response(JSON.stringify([{ id: 's1', writeKey: 'wk', timezone: 'America/Denver' }]), { status: 200 }))
+        .mockResolvedValueOnce(new Response('[]', { status: 200 }));
+      const api = new ApiClient('/api', fetcher, false);
+      await api.sites();
+      await api.visitors('s1', 'yesterday');
+      expect(fetcher.mock.calls[1][0]).toBe('/api/sites/s1/visitors?from=2026-10-20&to=2026-10-20');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('remembers the timezone of a newly created site', async () => {
+    vi.useFakeTimers({ now: evening, toFake: ['Date'] });
+    try {
+      const fetcher = vi.fn()
+        .mockResolvedValueOnce(new Response(JSON.stringify({ id: 's2', writeKey: 'wk', timezone: 'UTC' }), { status: 200 }))
+        .mockResolvedValueOnce(new Response('[]', { status: 200 }));
+      const api = new ApiClient('/api', fetcher, false);
+      await api.createSite({ name: 'New', domain: 'new.test' });
+      await api.report('s2', 'pages', 'today');
+      expect(fetcher.mock.calls[1][0]).toBe('/api/sites/s2/reports/pages?from=2026-10-22&to=2026-10-22');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('gives each site a summary card for its own calendar days', async () => {
+    vi.useFakeTimers({ now: evening, toFake: ['Date'] });
+    try {
+      const row = (siteId: string, views: number) => ({ siteId, views, visitors: { current: views, previous: 0 }, currentOnline: 0, bounceRate: 0, avgDurationSeconds: 0, trend: [] });
+      const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/sites') return new Response(JSON.stringify([{ id: 'den', writeKey: 'a', timezone: 'America/Denver' }, { id: 'utc', writeKey: 'b', timezone: 'UTC' }]), { status: 200 });
+        const today = url.includes('to=2026-10-22') ? 22 : 21;
+        return new Response(JSON.stringify([row('den', today), row('utc', today)]), { status: 200 });
+      });
+      const api = new ApiClient('/api', fetcher, false);
+      const summaries = await api.siteSummaries({ period: 'today', compare: 'week' });
+      expect(fetcher.mock.calls.map(([url]) => url).sort()).toEqual([
+        '/api/sites',
+        '/api/sites/summary?from=2026-10-21&to=2026-10-21&compare=week',
+        '/api/sites/summary?from=2026-10-22&to=2026-10-22&compare=week'
+      ]);
+      expect(summaries.get('den')?.pageViews).toBe(21);
+      expect(summaries.get('utc')?.pageViews).toBe(22);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

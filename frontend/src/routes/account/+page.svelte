@@ -1,19 +1,22 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import { goto } from '$app/navigation';
   import { env } from '$env/dynamic/public';
-  import { KeyRound, Laptop, ShieldCheck, Trash2 } from '@lucide/svelte';
+  import { Globe, KeyRound, Laptop, ShieldCheck, Trash2 } from '@lucide/svelte';
   import {
     ApiClient,
     ApiError,
     browserSession,
     type AccountSession,
+    type BillingStatus,
     type PasskeySummary,
+    type PorkbunStatus,
     type User
   } from '$lib/api';
   import { createPasskey, getPasskey, passkeyErrorMessage, passkeysSupported } from '$lib/webauthn';
   import { describeUserAgent, formatDate, formatDateTime, suggestedPasskeyName } from '$lib/account';
   import ConsoleBar from '$lib/components/account/ConsoleBar.svelte';
+  import PlanCard from '$lib/components/billing/PlanCard.svelte';
 
   const api = new ApiClient(env.PUBLIC_API_BASE_URL || '/api', fetch, false);
   api.onUnauthorized = () => {
@@ -30,6 +33,16 @@
   let notice = $state('');
   let passkeyName = $state('Passkey');
   let password = $state('');
+  let porkbun = $state<PorkbunStatus | null>(null);
+  let porkbunKey = $state('');
+  let porkbunSecret = $state('');
+  // Hosted-plan billing; stays { enabled: false } on self-hosted installs.
+  let billing = $state<BillingStatus>({ enabled: false });
+  let billingBusy = $state(false);
+  // Each load asks for billing again; only the newest answer is applied.
+  let billingRequest = 0;
+  // Shown with the plan, where the button that failed is.
+  let billingError = $state('');
 
   const mfa = $derived(account?.mfaVerified ?? false);
   // Adding a first passkey needs the password. Adding or removing one once any exist needs
@@ -42,13 +55,75 @@
     supported = passkeysSupported();
     passkeyName = suggestedPasskeyName(navigator.userAgent);
     void load();
+    // Back from Stripe, the browser may restore this page as it was left: buttons still busy.
+    const restored = (event: PageTransitionEvent) => {
+      if (!event.persisted) return;
+      billingBusy = false;
+      void load();
+    };
+    window.addEventListener('pageshow', restored);
+    return () => window.removeEventListener('pageshow', restored);
   });
 
   async function load() {
+    // Billing loads on its own, so a slow or failed security request never hides Manage billing,
+    // and a transient billing failure keeps the plan already shown.
+    const request = ++billingRequest;
+    void api.billing().then(
+      async (plan) => {
+        if (request !== billingRequest) return;
+        const first = !billing.plan;
+        billing = plan;
+        // /account#plan scrolled before the card existed; bring it into view once it does.
+        if (first && plan.plan && location.hash === '#plan') {
+          await tick();
+          document.getElementById('plan')?.scrollIntoView();
+        }
+      },
+      () => {}
+    );
     try {
-      [account, passkeys, sessions] = await Promise.all([api.me(), api.passkeys(), api.accountSessions()]);
+      // Porkbun is optional: the page still works if this deployment has no integration key.
+      [account, passkeys, sessions, porkbun] = await Promise.all([
+        api.me(),
+        api.passkeys(),
+        api.accountSessions(),
+        api.porkbunStatus().catch(() => null)
+      ]);
     } catch (reason) {
       error = reason instanceof Error ? reason.message : 'Could not load your account.';
+    }
+  }
+
+  function savePorkbun(event: SubmitEvent) {
+    event.preventDefault();
+    const [key, secret] = [porkbunKey.trim(), porkbunSecret.trim()];
+    if (!key || !secret) return;
+    void run(async () => {
+      await api.savePorkbun(key, secret);
+      porkbunKey = '';
+      porkbunSecret = '';
+    }, 'Porkbun connected. Slimlytics will add verification records for you.');
+  }
+  function removePorkbun() {
+    void run(() => api.deletePorkbun(), 'Porkbun disconnected. Its keys were deleted.');
+  }
+
+  // Both leave the page for Stripe; busy stays set until then so the buttons cannot double-submit.
+  async function startCheckout(plan: string, interval: 'month' | 'year') {
+    await leaveForStripe(async () => (await api.billingCheckout(plan, interval)).url, 'Could not start checkout.');
+  }
+  async function openBillingPortal() {
+    await leaveForStripe(async () => (await api.billingPortal()).url, 'Could not open billing.');
+  }
+  async function leaveForStripe(url: () => Promise<string>, failure: string) {
+    billingBusy = true;
+    billingError = '';
+    try {
+      location.assign(await url());
+    } catch (reason) {
+      billingError = reason instanceof Error ? reason.message : failure;
+      billingBusy = false;
     }
   }
 
@@ -102,14 +177,14 @@
     }, 'Signed out every other device.');
 </script>
 
-<svelte:head><title>Account security · Slimlytics</title></svelte:head>
+<svelte:head><title>Account · Slimlytics</title></svelte:head>
 
 <div class="console">
   <ConsoleBar current="account" isAdmin={account?.isAdmin} />
   <main id="main" class="console-main">
     <section class="console-head">
       <p class="eyebrow">Account</p>
-      <h1>Account security</h1>
+      <h1>Your account</h1>
       <p>
         {account?.email ?? 'Loading…'} · Each device stays signed in for 30 days after you last use it.
       </p>
@@ -117,6 +192,14 @@
 
     {#if error}<div class="alert" role="alert">{error}</div>{/if}
     {#if notice}<div class="console-notice" role="status">{notice}</div>{/if}
+
+    <!-- Always present, so /account#plan finds its target before billing has loaded. -->
+    <div id="plan" class="plan-slot">
+      {#if billingError}<div class="alert billing-error" role="alert">{billingError}</div>{/if}
+      {#if billing.enabled && billing.plan}
+        <PlanCard status={billing} busy={billingBusy} onCheckout={startCheckout} onPortal={openBillingPortal} />
+      {/if}
+    </div>
 
     <section class="console-card" aria-labelledby="passkeys-title">
       <div class="console-card-head">
@@ -183,6 +266,51 @@
       {/if}
     </section>
 
+    <!-- Shown while connected even if the deployment dropped its integration key, so stored keys
+         can always be deleted; adding or replacing keys needs the key. -->
+    {#if porkbun?.configured || porkbun?.connected}
+      <section class="console-card" aria-labelledby="porkbun-title">
+        <div class="console-card-head">
+          <div>
+            <h2 id="porkbun-title">DNS automation (Porkbun)</h2>
+            <p class="card-intro">
+              With your Porkbun API keys, Slimlytics adds the DNS record Google Search Console or Bing
+              needs when you add a site there, then verifies it. It only ever creates records.
+            </p>
+          </div>
+          {#if porkbun.connected}
+            <button class="secondary" disabled={busy} onclick={removePorkbun}>Disconnect</button>
+          {/if}
+        </div>
+        {#if porkbun.connected}
+          <ul class="console-list" aria-label="Porkbun connection">
+            <li>
+              <span class="console-icon"><Globe size={17} aria-hidden="true" /></span>
+              <span class="grow">
+                <strong>Connected</strong>
+                <small>API key ending in {porkbun.apiKeyHint}. Enter new keys below to replace them.</small>
+              </span>
+            </li>
+          </ul>
+        {:else}
+          <p class="card-intro">
+            Create an API key at
+            <a href="https://porkbun.com/account/api" target="_blank" rel="noopener noreferrer">porkbun.com/account/api</a>,
+            then turn on <strong>API access</strong> for each domain in Porkbun's domain management.
+          </p>
+        {/if}
+        {#if porkbun.configured}
+        <form class="console-form" onsubmit={savePorkbun}>
+          <input type="password" autocomplete="off" aria-label="Porkbun API key" placeholder="API key (pk1_…)" bind:value={porkbunKey} />
+          <input type="password" autocomplete="off" aria-label="Porkbun secret key" placeholder="Secret key (sk1_…)" bind:value={porkbunSecret} />
+          <button class="primary" type="submit" disabled={busy || !porkbunKey.trim() || !porkbunSecret.trim()}
+            >{porkbun.connected ? 'Replace keys' : 'Connect Porkbun'}</button
+          >
+        </form>
+        {/if}
+      </section>
+    {/if}
+
     <section class="console-card" aria-labelledby="devices-title">
       <div class="console-card-head">
         <div>
@@ -215,3 +343,16 @@
     </section>
   </main>
 </div>
+
+<style>
+  /* The console grid spaces its cards; the card's own dashboard margin would double that. */
+  .plan-slot:empty {
+    display: none;
+  }
+  .billing-error {
+    margin-bottom: 12px;
+  }
+  .plan-slot :global(.plan-card) {
+    margin-bottom: 0;
+  }
+</style>

@@ -113,7 +113,7 @@
       <div>
         <span class="label"><Activity size={15} aria-hidden="true" /> Last 30 minutes</span>
         <strong>{recent.length}</strong>
-        <small>{recent.filter(isPageview).length} page views · {recent.length - recent.filter(isPageview).length} events</small>
+        <small>{recentViews.length} page views · {recent.length - recentViews.length} events</small>
       </div>
     </section>
 

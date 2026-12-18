@@ -10,6 +10,9 @@ use slimlytics_backend::{app, AppState};
 use sqlx::postgres::PgPoolOptions;
 use tower::ServiceExt;
 
+/// A real browser's user agent: browser collection classifies an unrecognisable one as a bot.
+const BROWSER_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
 async fn auth_site_goal_and_collection_flow() {
@@ -270,7 +273,7 @@ async fn auth_site_goal_and_collection_flow() {
         .insert(header::ORIGIN, "https://example.com".parse().unwrap());
     collect
         .headers_mut()
-        .insert(header::USER_AGENT, "Mozilla/5.0".parse().unwrap());
+        .insert(header::USER_AGENT, BROWSER_UA.parse().unwrap());
     collect.extensions_mut().insert(ConnectInfo(
         "203.0.113.10:443".parse::<std::net::SocketAddr>().unwrap(),
     ));
@@ -307,7 +310,7 @@ async fn auth_site_goal_and_collection_flow() {
         .insert(header::ORIGIN, "https://example.com".parse().unwrap());
     private_collect
         .headers_mut()
-        .insert(header::USER_AGENT, "Mozilla/5.0".parse().unwrap());
+        .insert(header::USER_AGENT, BROWSER_UA.parse().unwrap());
     private_collect.extensions_mut().insert(ConnectInfo(
         "203.0.113.11:443".parse::<std::net::SocketAddr>().unwrap(),
     ));
@@ -358,6 +361,100 @@ async fn auth_site_goal_and_collection_flow() {
     assert!(overview_body["bounceRate"].is_number());
     assert!(overview_body["avgDurationSeconds"].is_number());
     assert_eq!(overview_body["trend"].as_array().unwrap().len(), 1);
+    // A single day is also broken down by hour; hours that have not started yet are null.
+    let hourly = overview_body["hourly"].as_array().unwrap();
+    assert_eq!(hourly.len(), 24);
+    let hour = chrono::Timelike::hour(&chrono::Utc::now()) as usize;
+    assert!(hourly[hour]["visitors"].as_i64().unwrap() >= 1);
+    assert!(hourly[hour + 1..]
+        .iter()
+        .all(|point| point["visitors"].is_null()));
+    assert!(hourly.iter().all(|point| point["previousVisitors"] == 0));
+
+    // The all-sites cards get the same hour-by-hour line for a single day, without the
+    // comparison day's hours; longer ranges keep their daily trend only.
+    let summary = |range: String| {
+        let router = router.clone();
+        let token = token.clone();
+        async move {
+            let response = router
+                .oneshot(json_request(
+                    "GET",
+                    &format!("/api/sites/summary?{range}"),
+                    Some(&token),
+                    json!({}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = body_json(response.into_body()).await;
+            body.as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["siteId"] == site_id)
+                .cloned()
+                .unwrap()
+        }
+    };
+    // Hours sampled on both sides of the request, so a new hour starting mid-test is allowed.
+    let utc_hour = || chrono::Timelike::hour(&chrono::Utc::now()) as usize;
+    let started_before = utc_hour();
+    let today_summary = summary(format!("from={today}&to={today}")).await;
+    let started_after = utc_hour();
+    let summary_hours = today_summary["hourly"].as_array().unwrap();
+    assert_eq!(summary_hours.len(), 24);
+    // A request that finished after UTC midnight asked about a day that is now over.
+    let same_day = chrono::Utc::now().date_naive() == today;
+    assert!(
+        !same_day
+            || summary_hours[..=started_after]
+                .iter()
+                .any(|point| point["visitors"].as_i64().unwrap_or(0) >= 1)
+    );
+    assert!(
+        !same_day
+            || summary_hours[..=started_before]
+                .iter()
+                .all(|point| point["visitors"].is_i64() && point["pageViews"].is_i64())
+    );
+    assert!(
+        !same_day
+            || summary_hours[started_after + 1..]
+                .iter()
+                .all(|point| point["visitors"].is_null() && point["pageViews"].is_null())
+    );
+    assert!(summary_hours
+        .iter()
+        .enumerate()
+        .all(|(index, point)| point["hour"] == index as i64
+            && point.get("previousVisitors").is_none()));
+    let week_start = today - chrono::Days::new(6);
+    let week_summary = summary(format!("from={week_start}&to={today}")).await;
+    assert!(week_summary.get("hourly").is_none());
+    assert_eq!(week_summary["trend"].as_array().unwrap().len(), 7);
+
+    for path in [
+        format!("/api/sites/{site_id}/overview?from={today}&to={today}&compare=week"),
+        format!("/api/sites/summary?from={today}&to={today}&compare=week"),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(json_request("GET", &path, Some(&token), json!({})))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+    }
+    let response = router
+        .clone()
+        .oneshot(json_request(
+            "GET",
+            &format!("/api/sites/{site_id}/overview?from={today}&to={today}&compare=nope"),
+            Some(&token),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 
     let goals_response = router
         .clone()
@@ -725,4 +822,1024 @@ fn json_request(method: &str, uri: &str, token: Option<&str>, body: Value) -> Re
 }
 async fn body_json(body: Body) -> Value {
     serde_json::from_slice(&to_bytes(body, usize::MAX).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn site_summaries_match_each_sites_overview() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+    let router = app(AppState::new(
+        pool.clone(),
+        "01234567890123456789012345678901".into(),
+        b"abcdefghijklmnopqrstuvwxyz012345".to_vec(),
+    ));
+    let email = format!("summary+{}@example.com", uuid::Uuid::new_v4());
+    let register = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/auth/register",
+            None,
+            json!({"email":email,"password":"long-enough-password"}),
+        ))
+        .await
+        .unwrap();
+    let token = body_json(register.into_body()).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // With no sites yet: an empty list, but a bad range is still rejected.
+    for (query, status) in [
+        ("from=2026-07-01&to=2026-07-28", StatusCode::OK),
+        ("from=2026-07-28&to=2026-07-01", StatusCode::BAD_REQUEST),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(json_request(
+                "GET",
+                &format!("/api/sites/summary?{query}"),
+                Some(&token),
+                json!({}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status, "{query}");
+    }
+    let mut site_ids = vec![];
+    for (name, timezone) in [("Busy", "UTC"), ("Quiet", "America/Denver")] {
+        let created = router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/api/sites",
+                Some(&token),
+                json!({"name":name,"domain":format!("{}.example.com", uuid::Uuid::new_v4()),
+                    "timezone":timezone,"retention_days":90}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let id = body_json(created.into_body()).await["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        site_ids.push(uuid::Uuid::parse_str(&id).unwrap());
+    }
+    // Busy: two sessions in the current range (one bounced), one returning visitor, plus a
+    // previous-period visit and a bot that must not count. Quiet has no events at all.
+    for (visitor, session, event, age, class) in [
+        ("v1", "s1", "pageview", "1 minute", "human"),
+        ("v1", "s1", "pageview", "30 seconds", "human"),
+        ("v2", "s2", "pageview", "3 days", "human"),
+        ("v1", "s3", "signup", "5 days", "human"),
+        ("v3", "s4", "pageview", "10 days", "human"),
+        ("bot", "s5", "pageview", "2 days", "bot"),
+    ] {
+        sqlx::query(
+            "INSERT INTO events(site_id,visitor_id,session_id,event_name,url,path,occurred_at,traffic_class) \
+             VALUES($1,$2,$3,$4,'https://example.com/','/',now()-$5::interval,$6::traffic_class)",
+        )
+        .bind(site_ids[0])
+        .bind(visitor)
+        .bind(session)
+        .bind(event)
+        .bind(age)
+        .bind(class)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    // Completed days are served from rollups; today stays raw.
+    refresh_daily_rollups(&pool, 30).await.unwrap();
+
+    let to = chrono::Utc::now().date_naive();
+    let from = to - chrono::Days::new(6);
+    let range = format!("from={from}&to={to}");
+    let get = |path: String| {
+        let router = router.clone();
+        let token = token.clone();
+        async move {
+            let response = router
+                .oneshot(json_request("GET", &path, Some(&token), json!({})))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            body_json(response.into_body()).await
+        }
+    };
+    // Twice: the second request reuses the cached previous-period visitors.
+    for _ in 0..2 {
+        let summaries = get(format!("/api/sites/summary?{range}")).await;
+        let summaries = summaries.as_array().unwrap();
+        assert_eq!(summaries.len(), 2);
+        for (summary, id) in summaries.iter().zip(&site_ids) {
+            assert_eq!(summary["siteId"], id.to_string());
+            let overview = get(format!("/api/sites/{id}/overview?{range}")).await;
+            assert_eq!(summary["views"], overview["views"]["current"], "{id}");
+            assert_eq!(summary["visitors"], overview["visitors"], "{id}");
+            assert_eq!(summary["currentOnline"], overview["currentOnline"]);
+            assert_eq!(summary["bounceRate"], overview["bounceRate"]);
+            assert_eq!(
+                summary["avgDurationSeconds"],
+                overview["avgDurationSeconds"]
+            );
+            assert_eq!(summary["trend"], overview["trend"]);
+        }
+        assert_eq!(summaries[0]["views"], 3);
+        assert_eq!(summaries[0]["visitors"]["current"], 2);
+        assert_eq!(summaries[0]["visitors"]["previous"], 1);
+        assert_eq!(summaries[0]["currentOnline"], 1);
+        assert_eq!(summaries[1]["visitors"]["current"], 0);
+        assert_eq!(summaries[1]["trend"].as_array().unwrap().len(), 7);
+    }
+
+    // Santiago has no local midnight on 2026-09-06 (DST); its day starts when clocks resume.
+    let created = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/sites",
+            Some(&token),
+            json!({"name":"Santiago","domain":format!("{}.example.com", uuid::Uuid::new_v4()),
+                "timezone":"America/Santiago","retention_days":90}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let santiago = body_json(created.into_body()).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let summaries = get("/api/sites/summary?from=2026-09-06&to=2026-10-03".into()).await;
+    let ids: Vec<_> = summaries
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|summary| summary["siteId"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(
+        ids,
+        [site_ids[0].to_string(), site_ids[1].to_string(), santiago]
+    );
+    assert_eq!(summaries[2]["trend"].as_array().unwrap().len(), 28);
+
+    // A single day's cards carry the overview's hours (without the comparison day), in each
+    // site's own zone: Santiago's spring-forward day has 23 of them. A fixed past day holds one
+    // visit at 15:30 UTC, so the check does not depend on the time the test runs.
+    sqlx::query(
+        "INSERT INTO events(site_id,visitor_id,session_id,event_name,url,path,occurred_at,traffic_class) \
+         VALUES($1,'v9','s9','pageview','https://example.com/','/','2026-09-06T15:30:00Z','human')",
+    )
+    .bind(site_ids[0])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let hours = |points: &Value| -> Vec<Value> {
+        points
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|point| json!([point["hour"], point["visitors"], point["pageViews"]]))
+            .collect()
+    };
+    for day in [to.to_string(), "2026-09-06".into()] {
+        let single = format!("from={day}&to={day}");
+        let started = chrono::Timelike::hour(&chrono::Utc::now());
+        let summaries = get(format!("/api/sites/summary?{single}")).await;
+        for summary in summaries.as_array().unwrap() {
+            let id = summary["siteId"].as_str().unwrap();
+            let overview = get(format!("/api/sites/{id}/overview?{single}")).await;
+            // Today's later hours are null only until they start: skip a sample that crossed one.
+            if chrono::Timelike::hour(&chrono::Utc::now()) != started {
+                continue;
+            }
+            assert_eq!(
+                hours(&summary["hourly"]),
+                hours(&overview["hourly"]),
+                "{id} {day}"
+            );
+        }
+    }
+    let past = get("/api/sites/summary?from=2026-09-06&to=2026-09-06".into()).await;
+    let busy = hours(&past[0]["hourly"]);
+    assert_eq!(busy.len(), 24);
+    assert_eq!(busy[15], json!([15, 1, 1]));
+    assert!(busy
+        .iter()
+        .enumerate()
+        .all(|(hour, point)| hour == 15 || point == &json!([hour, 0, 0])));
+    assert_eq!(past[2]["hourly"].as_array().unwrap().len(), 23);
+    let reversed = router
+        .clone()
+        .oneshot(json_request(
+            "GET",
+            &format!("/api/sites/summary?from={to}&to={from}"),
+            Some(&token),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(reversed.status(), StatusCode::BAD_REQUEST);
+
+    let unauthenticated = router
+        .clone()
+        .oneshot(json_request(
+            "GET",
+            &format!("/api/sites/summary?{range}"),
+            None,
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(unauthenticated.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn agent_sets_up_goals_and_reads_conversions_over_mcp() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+    let router = app(AppState::new(
+        pool.clone(),
+        "01234567890123456789012345678901".into(),
+        b"abcdefghijklmnopqrstuvwxyz012345".to_vec(),
+    ));
+    let email = format!("goals+{}@example.com", uuid::Uuid::new_v4());
+    let register = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/auth/register",
+            None,
+            json!({"email":email,"password":"long-enough-password"}),
+        ))
+        .await
+        .unwrap();
+    let session = body_json(register.into_body()).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mint = |scopes: Value| {
+        let router = router.clone();
+        let session = session.clone();
+        async move {
+            let response = router
+                .oneshot(json_request(
+                    "POST",
+                    "/api/account/tokens",
+                    Some(&session),
+                    json!({"name":"goal agent","expiresInDays":1,"scopes":scopes}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::CREATED);
+            body_json(response.into_body()).await["token"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        }
+    };
+    let token = mint(json!([
+        "sites:read",
+        "sites:write",
+        "analytics:read",
+        "analytics:write"
+    ]))
+    .await;
+    let read_only = mint(json!(["sites:read", "analytics:read"])).await;
+    let mcp = |token: String, name: &'static str, arguments: Value| {
+        let router = router.clone();
+        async move {
+            let response = router
+                .oneshot(json_request(
+                    "POST",
+                    "/api/mcp",
+                    Some(&token),
+                    json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                           "params":{"name":name,"arguments":arguments}}),
+                ))
+                .await
+                .unwrap();
+            body_json(response.into_body()).await
+        }
+    };
+
+    let listed = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/mcp",
+            Some(&token),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        ))
+        .await
+        .unwrap();
+    let listed = body_json(listed.into_body()).await;
+    let names: Vec<&str> = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    for tool in [
+        "list_goals",
+        "create_goal",
+        "delete_goal",
+        "conversions_report",
+    ] {
+        assert!(names.contains(&tool), "{tool} missing from tools/list");
+    }
+
+    let domain = format!("goals-{}.example.com", uuid::Uuid::new_v4().simple());
+    let created = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/sites",
+            Some(&token),
+            json!({"name":"Goals","domain":domain,"timezone":"America/Denver",
+                   "allowed_origins":[format!("https://{domain}")],"retention_days":30}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let site = body_json(created.into_body()).await;
+    let site_id = site["id"].as_str().unwrap().to_owned();
+    let write_key = site["writeKey"].as_str().unwrap().to_owned();
+    let server_key = site["serverWriteKey"].as_str().unwrap().to_owned();
+
+    let browser = |name: &'static str, path: &'static str, ip: &'static str| {
+        let mut request = json_request(
+            "POST",
+            &format!("/api/e/{write_key}"),
+            None,
+            json!({"name":name,"url":format!("https://{domain}{path}"),
+                   "properties":{"plan":"free"}}),
+        );
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, format!("https://{domain}").parse().unwrap());
+        request
+            .headers_mut()
+            .insert(header::USER_AGENT, BROWSER_UA.parse().unwrap());
+        request.extensions_mut().insert(ConnectInfo(
+            format!("{ip}:443").parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let router = router.clone();
+        async move {
+            let response = router.oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+        }
+    };
+    // A visitor arrives from a newsletter and signs up before any goal exists.
+    browser(
+        "pageview",
+        "/?utm_source=newsletter&utm_campaign=fall",
+        "203.0.113.20",
+    )
+    .await;
+    browser("signup", "/register", "203.0.113.20").await;
+
+    // A read-only agent cannot create goals.
+    let refused = mcp(
+        read_only.clone(),
+        "create_goal",
+        json!({"siteId":site_id,"name":"Signup","eventName":"signup"}),
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], "forbidden", "{refused}");
+
+    for (arguments, message) in [
+        (
+            json!({"siteId":site_id,"name":"Signup"}),
+            "missing eventName",
+        ),
+        (
+            json!({"siteId":site_id,"name":"Signup","eventName":" signup"}),
+            "padded eventName",
+        ),
+        (
+            json!({"siteId":site_id,"name":"Signup","eventName":"signup","pathPattern":"register"}),
+            "relative pathPattern",
+        ),
+    ] {
+        let invalid = mcp(token.clone(), "create_goal", arguments).await;
+        assert_eq!(invalid["result"]["isError"], true, "{message}: {invalid}");
+    }
+
+    let goal = mcp(
+        token.clone(),
+        "create_goal",
+        json!({"siteId":site_id,"name":"Signup","eventName":"signup"}),
+    )
+    .await;
+    let goal = &goal["result"]["structuredContent"];
+    assert_eq!(goal["created"], true, "{goal}");
+    let goal_id = goal["goal"]["id"].as_str().unwrap().to_owned();
+    let browser_code = goal["instrumentation"]["browser"]["code"].as_str().unwrap();
+    assert!(
+        browser_code.ends_with("slimlyticsEvent(\"signup\");"),
+        "{browser_code}"
+    );
+    assert!(browser_code.contains("addEventListener('load'"));
+    assert!(!goal.to_string().contains(&server_key), "server key leaked");
+    assert_eq!(
+        goal["instrumentation"]["server"]["body"]["events"][0]["eventName"],
+        "signup"
+    );
+    // Server ingestion rejects this name, so only browser instrumentation is offered.
+    let spaced = mcp(
+        token.clone(),
+        "create_goal",
+        json!({"siteId":site_id,"name":"Spaced","eventName":"Sign up"}),
+    )
+    .await;
+    let spaced = &spaced["result"]["structuredContent"];
+    assert_eq!(
+        spaced["instrumentation"]["server"]["available"], false,
+        "{spaced}"
+    );
+    // A path-restricted event goal says where the event must be sent from.
+    let scoped = mcp(
+        token.clone(),
+        "create_goal",
+        json!({"siteId":site_id,"name":"Welcome signup","eventName":"signup","pathPattern":"/welcome%"}),
+    )
+    .await;
+    let scoped = &scoped["result"]["structuredContent"];
+    for channel in ["browser", "server"] {
+        assert!(
+            scoped["instrumentation"][channel]["notes"][0]
+                .as_str()
+                .unwrap()
+                .contains("/welcome%"),
+            "{scoped}"
+        );
+    }
+    let scoped_id = scoped["goal"]["id"].as_str().unwrap().to_owned();
+    let removed = mcp(
+        token.clone(),
+        "delete_goal",
+        json!({"siteId":site_id,"goalId":scoped_id}),
+    )
+    .await;
+    assert_eq!(removed["result"]["structuredContent"]["deleted"], true);
+    let spaced_id = spaced["goal"]["id"].as_str().unwrap().to_owned();
+    let removed = mcp(
+        token.clone(),
+        "delete_goal",
+        json!({"siteId":site_id,"goalId":spaced_id}),
+    )
+    .await;
+    assert_eq!(removed["result"]["structuredContent"]["deleted"], true);
+
+    // Repeating the call reuses the goal; a different definition under the name is refused.
+    let again = mcp(
+        token.clone(),
+        "create_goal",
+        json!({"siteId":site_id,"name":"Signup","eventName":"signup","pathPattern":""}),
+    )
+    .await;
+    assert_eq!(again["result"]["structuredContent"]["created"], false);
+    assert_eq!(again["result"]["structuredContent"]["goal"]["id"], goal_id);
+    let conflict = mcp(
+        token.clone(),
+        "create_goal",
+        json!({"siteId":site_id,"name":"Signup","eventName":"register"}),
+    )
+    .await;
+    assert_eq!(conflict["result"]["isError"], true);
+
+    // A second signup arrives from the server with the visitor's IP and user agent.
+    let mut server = json_request(
+        "POST",
+        "/api/ingest",
+        None,
+        json!({"events":[{
+            "eventName":"signup","url":format!("https://{domain}/register"),
+            "clientIp":"203.0.113.21","userAgent":"Mozilla/5.0",
+            "idempotencyKey":"signup:account-2"
+        }]}),
+    );
+    server
+        .headers_mut()
+        .insert("x-slimlytics-server-key", server_key.parse().unwrap());
+    server.extensions_mut().insert(ConnectInfo(
+        "198.51.100.10:443".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let server = router.clone().oneshot(server).await.unwrap();
+    assert_eq!(server.status(), StatusCode::ACCEPTED);
+
+    let today = chrono::Utc::now()
+        .with_timezone(&"America/Denver".parse::<chrono_tz::Tz>().unwrap())
+        .date_naive();
+    let from = today.pred_opt().unwrap();
+    let report = mcp(
+        read_only.clone(),
+        "conversions_report",
+        json!({"siteId":site_id,"from":from,"to":today}),
+    )
+    .await;
+    let report = &report["result"]["structuredContent"];
+    assert_eq!(report["timezone"], "America/Denver", "{report}");
+    let signup = &report["goals"][0];
+    // The first signup predates the goal and is counted by the backfill.
+    assert_eq!(signup["conversions"]["current"], 2, "{report}");
+    assert_eq!(signup["uniqueConverters"]["current"], 2);
+    assert_eq!(signup["conversionRate"], 100.0);
+    let daily = signup["daily"].as_array().unwrap();
+    assert_eq!(daily.len(), 2);
+    assert_eq!(daily[1]["date"], today.to_string());
+    assert_eq!(daily[1]["conversions"], 2);
+    let sources = signup["topSources"].as_array().unwrap();
+    assert!(sources.iter().any(|row| row["source"] == "newsletter"
+        && row["campaign"] == "fall"
+        && row["conversions"] == 1));
+    let recent = report["recentConversions"].as_array().unwrap();
+    assert_eq!(recent.len(), 2);
+    assert!(recent
+        .iter()
+        .any(|row| row["source"] == "newsletter" && row["properties"]["plan"] == "free"));
+    assert_eq!(recent[0]["goalName"], "Signup");
+
+    let limited = mcp(
+        read_only.clone(),
+        "conversions_report",
+        json!({"siteId":site_id,"from":today,"to":today,"goalId":goal_id,"limit":1}),
+    )
+    .await;
+    assert_eq!(
+        limited["result"]["structuredContent"]["recentConversions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    for arguments in [
+        json!({"siteId":site_id,"from":today,"to":today,"goalId":null}),
+        json!({"siteId":site_id,"from":today,"to":today,"goalId":7}),
+        json!({"siteId":site_id,"from":today,"to":today,"limit":"5"}),
+        json!({"siteId":site_id,"from":today,"to":today,"limit":501}),
+    ] {
+        let malformed = mcp(read_only.clone(), "conversions_report", arguments.clone()).await;
+        assert_eq!(malformed["result"]["isError"], true, "{arguments}");
+    }
+    let missing = mcp(
+        read_only.clone(),
+        "conversions_report",
+        json!({"siteId":site_id,"from":today,"to":today,"goalId":uuid::Uuid::new_v4()}),
+    )
+    .await;
+    assert_eq!(missing["result"]["isError"], true);
+
+    let goals = mcp(read_only.clone(), "list_goals", json!({"siteId":site_id})).await;
+    assert_eq!(
+        goals["result"]["structuredContent"]["goals"][0]["conversions"],
+        2
+    );
+
+    // REST: the same report, goals over a range, and events filtered by name.
+    for (path, check) in [
+        (
+            format!("/api/sites/{site_id}/conversions?from={today}&to={today}"),
+            "conversions",
+        ),
+        (
+            format!("/api/sites/{site_id}/goals?from={today}&to={today}"),
+            "goals",
+        ),
+        (
+            format!("/api/sites/{site_id}/events?from={today}&to={today}&name=signup"),
+            "events",
+        ),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(json_request("GET", &path, Some(&read_only), json!({})))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        let body = body_json(response.into_body()).await;
+        match check {
+            "conversions" => assert_eq!(body["goals"][0]["conversions"]["current"], 2),
+            "goals" => assert_eq!(body[0]["conversions"], 2),
+            _ => {
+                let events = body.as_array().unwrap();
+                assert_eq!(events.len(), 2);
+                assert!(events.iter().all(|event| event["type"] == "signup"));
+            }
+        }
+    }
+    let half_range = router
+        .clone()
+        .oneshot(json_request(
+            "GET",
+            &format!("/api/sites/{site_id}/goals?from={today}"),
+            Some(&read_only),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(half_range.status(), StatusCode::BAD_REQUEST);
+
+    // A visit that starts before local midnight keeps its source for a signup after it.
+    let day = today - chrono::Days::new(3);
+    let denver: chrono_tz::Tz = "America/Denver".parse().unwrap();
+    let local = |date: chrono::NaiveDate, h: u32, m: u32| {
+        date.and_hms_opt(h, m, 0)
+            .unwrap()
+            .and_local_timezone(denver)
+            .unwrap()
+            .with_timezone(&chrono::Utc)
+    };
+    let site_uuid = uuid::Uuid::parse_str(&site_id).unwrap();
+    for (at, name, path, source) in [
+        (
+            local(day.pred_opt().unwrap(), 23, 0),
+            "pageview",
+            "/landing",
+            Some("late-night"),
+        ),
+        (local(day, 0, 30), "midnight-signup", "/register", None),
+    ] {
+        sqlx::query(
+            "INSERT INTO events(site_id,occurred_at,visitor_id,session_id,event_name,url,path,utm_source)
+             VALUES($1,$2,'midnight-visitor','midnight-session',$3,$4,$5,$6)",
+        )
+        .bind(site_uuid)
+        .bind(at)
+        .bind(name)
+        .bind(format!("https://{domain}{path}"))
+        .bind(path)
+        .bind(source)
+        .execute(&pool)
+        .await
+        .unwrap();
+    }
+    let midnight = mcp(
+        token.clone(),
+        "create_goal",
+        json!({"siteId":site_id,"name":"Midnight","eventName":"midnight-signup"}),
+    )
+    .await;
+    let midnight_id = midnight["result"]["structuredContent"]["goal"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let report = mcp(
+        read_only.clone(),
+        "conversions_report",
+        json!({"siteId":site_id,"from":day,"to":day,"goalId":midnight_id}),
+    )
+    .await;
+    let report = &report["result"]["structuredContent"];
+    assert_eq!(
+        report["recentConversions"][0]["source"], "late-night",
+        "{report}"
+    );
+    assert_eq!(report["goals"][0]["topSources"][0]["source"], "late-night");
+    mcp(
+        token.clone(),
+        "delete_goal",
+        json!({"siteId":site_id,"goalId":midnight_id}),
+    )
+    .await;
+
+    // A page goal backfills matching page views.
+    let page_goal = mcp(
+        token.clone(),
+        "create_goal",
+        json!({"siteId":site_id,"name":"Home","eventName":"pageview","pathPattern":"/"}),
+    )
+    .await;
+    assert_eq!(
+        page_goal["result"]["structuredContent"]["instrumentation"]["kind"],
+        "pageview"
+    );
+
+    let refused = mcp(
+        read_only.clone(),
+        "delete_goal",
+        json!({"siteId":site_id,"goalId":goal_id}),
+    )
+    .await;
+    assert_eq!(refused["error"]["code"], "forbidden", "{refused}");
+    let deleted = mcp(
+        token.clone(),
+        "delete_goal",
+        json!({"siteId":site_id,"goalId":goal_id}),
+    )
+    .await;
+    assert_eq!(deleted["result"]["structuredContent"]["deleted"], true);
+    let goals = mcp(read_only, "list_goals", json!({"siteId":site_id})).await;
+    let goals = goals["result"]["structuredContent"]["goals"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(goals.len(), 1);
+    assert_eq!(goals[0]["name"], "Home");
+    assert_eq!(goals[0]["conversions"], 1);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn goal_creation_and_overlapping_server_batches_do_not_deadlock_or_miss_conversions() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
+    let pool = PgPoolOptions::new()
+        .max_connections(20)
+        .connect(&url)
+        .await
+        .unwrap();
+    sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+    let router = app(AppState::new(
+        pool.clone(),
+        "01234567890123456789012345678901".into(),
+        b"abcdefghijklmnopqrstuvwxyz012345".to_vec(),
+    ));
+    let email = format!("race+{}@example.com", uuid::Uuid::new_v4());
+    let register = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/auth/register",
+            None,
+            json!({"email":email,"password":"long-enough-password"}),
+        ))
+        .await
+        .unwrap();
+    let token = body_json(register.into_body()).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let domain = format!("race-{}.example.com", uuid::Uuid::new_v4().simple());
+    let created = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/sites",
+            Some(&token),
+            json!({"name":"Race","domain":domain,"timezone":"UTC","retention_days":30}),
+        ))
+        .await
+        .unwrap();
+    let site = body_json(created.into_body()).await;
+    let site_id = site["id"].as_str().unwrap().to_owned();
+    let server_key = site["serverWriteKey"].as_str().unwrap().to_owned();
+
+    // Every batch retries the same keys, so batches contend on the idempotency keys while
+    // goals are created and wait for the goal lock.
+    let keys: Vec<String> = (0..6).map(|i| format!("race-signup-{i}")).collect();
+    let mut tasks = Vec::new();
+    for batch in 0..8_usize {
+        let events: Vec<Value> = keys
+            .iter()
+            .map(|key| {
+                json!({"eventName":"signup","url":format!("https://{domain}/register"),
+                       "clientIp":format!("203.0.113.{}", 30 + key.len()),
+                       "userAgent":"Mozilla/5.0","idempotencyKey":key})
+            })
+            .collect();
+        let mut request = json_request("POST", "/api/ingest", None, json!({ "events": events }));
+        request
+            .headers_mut()
+            .insert("x-slimlytics-server-key", server_key.parse().unwrap());
+        request.extensions_mut().insert(ConnectInfo(
+            format!("198.51.100.{}:443", 10 + batch)
+                .parse::<std::net::SocketAddr>()
+                .unwrap(),
+        ));
+        let router = router.clone();
+        tasks.push(tokio::spawn(async move {
+            router.oneshot(request).await.unwrap().status()
+        }));
+    }
+    let mut goals = Vec::new();
+    for i in 0..3 {
+        let router = router.clone();
+        let path = format!("/api/sites/{site_id}/goals");
+        let token = token.clone();
+        goals.push(tokio::spawn(async move {
+            router
+                .oneshot(json_request(
+                    "POST",
+                    &path,
+                    Some(&token),
+                    json!({"name":format!("Signup {i}"),"eventName":"signup"}),
+                ))
+                .await
+                .unwrap()
+                .status()
+        }));
+    }
+    for task in tasks {
+        assert_eq!(task.await.unwrap(), StatusCode::ACCEPTED);
+    }
+    for goal in goals {
+        assert_eq!(goal.await.unwrap(), StatusCode::CREATED);
+    }
+    let site_uuid = uuid::Uuid::parse_str(&site_id).unwrap();
+    let events: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE site_id=$1")
+        .bind(site_uuid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(events, keys.len() as i64);
+    // Each goal completed every event, whether by ingestion or by its backfill.
+    let completions: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM goal_completions WHERE site_id=$1")
+            .bind(site_uuid)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(completions, 3 * keys.len() as i64);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn server_ingest_confirmed_events_carry_properties_and_skip_bot_filtering() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+    let router = app(AppState::new(
+        pool.clone(),
+        "01234567890123456789012345678901".into(),
+        b"abcdefghijklmnopqrstuvwxyz012345".to_vec(),
+    ));
+    let email = format!("confirmed+{}@example.com", uuid::Uuid::new_v4());
+    let register = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/auth/register",
+            None,
+            json!({"email":email,"password":"long-enough-password"}),
+        ))
+        .await
+        .unwrap();
+    let token = body_json(register.into_body()).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let domain = format!("confirmed-{}.example.com", uuid::Uuid::new_v4().simple());
+    let created = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/sites",
+            Some(&token),
+            json!({"name":"Confirmed","domain":domain,"timezone":"UTC","retention_days":30}),
+        ))
+        .await
+        .unwrap();
+    let site = body_json(created.into_body()).await;
+    let site_id = site["id"].as_str().unwrap().to_owned();
+    let site_uuid = uuid::Uuid::parse_str(&site_id).unwrap();
+    let server_key = site["serverWriteKey"].as_str().unwrap().to_owned();
+    for (name, event_name, path) in [
+        ("Paid", "paid", None),
+        ("Trial", "trial_started", None),
+        ("Pricing", "pageview", Some("/pricing%")),
+    ] {
+        let goal = router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                &format!("/api/sites/{site_id}/goals"),
+                Some(&token),
+                json!({"name":name,"eventName":event_name,"pathPattern":path}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(goal.status(), StatusCode::CREATED);
+    }
+    let ingest = |events: Value| {
+        let mut request = json_request("POST", "/api/ingest", None, json!({ "events": events }));
+        request
+            .headers_mut()
+            .insert("x-slimlytics-server-key", server_key.parse().unwrap());
+        request.extensions_mut().insert(ConnectInfo(
+            "198.51.100.10:443".parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        router.clone().oneshot(request)
+    };
+    let page = format!("https://{domain}/pricing");
+    let bot_ua = "ExampleApp-Preview/2.0";
+
+    // Invalid properties or a confirmed pageview reject the whole batch, like collect does.
+    for (invalid, message) in [
+        (
+            json!({"properties":["monthly"]}),
+            "properties must be an object",
+        ),
+        (
+            json!({"properties":{"note":"x".repeat(16 * 1024)}}),
+            "event payload too large",
+        ),
+        (
+            json!({"eventName":"pageview","confirmed":true}),
+            "confirmed applies only to custom events",
+        ),
+    ] {
+        let mut bad = json!({"eventName":"paid","url":page,"clientIp":"203.0.113.50",
+                             "userAgent":"Mozilla/5.0","idempotencyKey":"invalid:event"});
+        for (key, value) in invalid.as_object().unwrap() {
+            bad[key] = value.clone();
+        }
+        let good = json!({"eventName":"paid","url":page,"clientIp":"203.0.113.51",
+                          "userAgent":"Mozilla/5.0","idempotencyKey":"valid:sibling"});
+        let response = ingest(json!([good, bad])).await.unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{message}");
+        let body = body_json(response.into_body()).await;
+        assert!(body.to_string().contains(message), "{body}");
+    }
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM events WHERE site_id=$1")
+        .bind(site_uuid)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, 0);
+
+    let response = ingest(json!([
+        // Confirmed by the site's server: counted although the user agent looks automated.
+        {"eventName":"paid","url":page,"clientIp":"203.0.113.60","userAgent":bot_ua,
+         "idempotencyKey":"paid:confirmed","confirmed":true,
+         "properties":{"plan":"monthly","revenue":9.99,"currency":"usd"}},
+        // The same user agent without the opt-in stays a bot.
+        {"eventName":"paid","url":page,"clientIp":"203.0.113.61","userAgent":bot_ua,
+         "idempotencyKey":"paid:unconfirmed","properties":{"plan":"annual","revenue":99}},
+        // A mobile app's HTTP client user agent is not a bot marker.
+        {"eventName":"trial_started","url":format!("https://{domain}/signup"),
+         "clientIp":"203.0.113.62","userAgent":"Dart/3.13 (dart:io)",
+         "idempotencyKey":"trial:app"},
+        // Log-shipped crawler pageviews are still filtered.
+        {"url":page,"clientIp":"203.0.113.63","userAgent":"GPTBot/1.0",
+         "idempotencyKey":"log:crawler","method":"GET","status":200}
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    assert_eq!(body_json(response.into_body()).await["accepted"], 4);
+
+    type Row = (String, Option<String>, Option<f64>, Option<String>, Value);
+    let row = |key: &'static str| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, Row>(
+                "SELECT traffic_class::text,automation_name,revenue_amount::float8,
+                        revenue_currency,properties
+                 FROM events WHERE site_id=$1 AND source_event_id=$2",
+            )
+            .bind(site_uuid)
+            .bind(key)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let confirmed = row("paid:confirmed").await;
+    assert_eq!(confirmed.0, "human");
+    assert_eq!(confirmed.2, Some(9.99));
+    assert_eq!(confirmed.3.as_deref(), Some("USD"));
+    assert_eq!(confirmed.4["plan"], "monthly");
+    let unconfirmed = row("paid:unconfirmed").await;
+    assert_eq!(unconfirmed.0, "bot");
+    assert_eq!(unconfirmed.2, Some(99.0));
+    assert_eq!(row("trial:app").await.0, "human");
+    let crawler = row("log:crawler").await;
+    assert_eq!(crawler.0, "bot");
+    assert_eq!(crawler.1.as_deref(), Some("GPTBot"));
+    assert_eq!(crawler.4, json!({"method":"GET","status":200}));
+
+    let today = chrono::Utc::now().date_naive();
+    let report = router
+        .clone()
+        .oneshot(json_request(
+            "GET",
+            &format!("/api/sites/{site_id}/conversions?from={today}&to={today}"),
+            Some(&token),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(report.status(), StatusCode::OK);
+    let report = body_json(report.into_body()).await;
+    let goal = |name: &str| {
+        report["goals"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|goal| goal["name"] == name)
+            .unwrap()["conversions"]["current"]
+            .clone()
+    };
+    assert_eq!(goal("Paid"), 1, "{report}");
+    assert_eq!(goal("Trial"), 1, "{report}");
+    assert_eq!(goal("Pricing"), 0, "{report}");
+    let recent = report["recentConversions"].as_array().unwrap();
+    let paid = recent.iter().find(|row| row["goalName"] == "Paid").unwrap();
+    assert_eq!(paid["properties"]["plan"], "monthly", "{report}");
+    assert_eq!(paid["properties"]["revenue"], 9.99);
 }

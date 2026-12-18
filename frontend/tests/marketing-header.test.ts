@@ -23,7 +23,7 @@ describe('marketing header', () => {
     expect(screen.getByRole('link', { name: 'Privacy' })).toHaveAttribute('href', '/privacy');
     expect(screen.getByRole('link', { name: 'Docs' })).toHaveAttribute('href', '/docs');
     expect(screen.getByRole('link', { name: 'Sign in' })).toHaveAttribute('href', '/login');
-    expect(screen.getByRole('link', { name: 'Get started' })).toHaveAttribute('href', '/register');
+    expect(screen.getByRole('link', { name: 'Start free in the cloud' })).toHaveAttribute('href', '/register');
   });
 
   it('server-renders a hidden dashboard link for the inline auth script to reveal', () => {
@@ -41,6 +41,8 @@ describe('marketing header', () => {
     const toggle = screen.getByRole('button', { name: 'Open menu' });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(toggle).toHaveAttribute('aria-controls', 'mkt-nav');
+    expect(toggle.nextElementSibling).toBe(screen.getByRole('navigation'));
+    expect(document.querySelector('[data-mkt-scrim]')).toHaveAttribute('tabindex', '-1');
   });
 
   it('offers light, dark, and system theme radios, defaulting to system', () => {

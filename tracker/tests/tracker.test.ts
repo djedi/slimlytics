@@ -188,6 +188,24 @@ describe('default transport', () => {
     expect(beacon).not.toHaveBeenCalled();
   });
 
+  it('flags browsers driven by automation so the collector can discard them', () => {
+    Object.defineProperty(navigator, 'webdriver', { value: true, configurable: true });
+    try {
+      const mapped = toCollectInput({ id: 'event-3', type: 'page', timestamp: '2026-07-29T00:00:00Z', url: 'https://example.com/' });
+      expect(mapped.webdriver).toBe(true);
+      expect(mapped.trackerVersion).toBe('1.2.0');
+    } finally {
+      Object.defineProperty(navigator, 'webdriver', { value: false, configurable: true });
+    }
+  });
+
+  it('omits the automation flag for ordinary browsers', () => {
+    Object.defineProperty(navigator, 'webdriver', { value: false, configurable: true });
+    const mapped = toCollectInput({ id: 'event-4', type: 'page', timestamp: '2026-07-29T00:00:00Z', url: 'https://example.com/' });
+    expect(mapped).not.toHaveProperty('webdriver');
+    expect(JSON.stringify(mapped)).not.toContain('webdriver');
+  });
+
   it('omits blank referrers from the collector payload', () => {
     const mapped = toCollectInput({
       id: 'event-2',

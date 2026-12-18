@@ -44,6 +44,34 @@ pub fn verify_password(password: &str, encoded: &str) -> Result<bool, AuthError>
         .is_ok())
 }
 
+static PASSWORD_SEMAPHORE: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| {
+        let permits = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 8))
+            .unwrap_or(4);
+        tokio::sync::Semaphore::new(permits)
+    });
+
+pub async fn hash_password_async(password: String) -> Result<String, AuthError> {
+    let _permit = PASSWORD_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| AuthError::Password)?;
+    tokio::task::spawn_blocking(move || hash_password(&password))
+        .await
+        .map_err(|_| AuthError::Password)?
+}
+
+pub async fn verify_password_async(password: String, encoded: String) -> Result<bool, AuthError> {
+    let _permit = PASSWORD_SEMAPHORE
+        .acquire()
+        .await
+        .map_err(|_| AuthError::Password)?;
+    tokio::task::spawn_blocking(move || verify_password(&password, &encoded))
+        .await
+        .map_err(|_| AuthError::Password)?
+}
+
 pub fn issue_token(user_id: Uuid, secret: &str, ttl_seconds: i64) -> Result<String, AuthError> {
     sign(user_id, None, secret, ttl_seconds)
 }

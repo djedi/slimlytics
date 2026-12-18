@@ -10,6 +10,23 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}
     volumes:
       - postgres-data:/var/lib/postgresql/data
+    shm_size: 128m
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - effective_cache_size=384MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - maintenance_work_mem=64MB
+      - -c
+      - random_page_cost=1.1
+      - -c
+      - effective_io_concurrency=200
+      - -c
+      - wal_compression=zstd
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
       interval: 5s
@@ -51,6 +68,9 @@ services:
       GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
       GOOGLE_REDIRECT_URI: ${GOOGLE_REDIRECT_URI:-}
       INTEGRATION_ENCRYPTION_KEY: ${INTEGRATION_ENCRYPTION_KEY:-}
+      BING_CLIENT_ID: ${BING_CLIENT_ID:-}
+      BING_CLIENT_SECRET: ${BING_CLIENT_SECRET:-}
+      BING_REDIRECT_URI: ${BING_REDIRECT_URI:-}
       RUST_LOG: ${RUST_LOG:-slimlytics=info,tower_http=info}
     volumes:
       - ./data/geoip:/data/geoip:ro
@@ -61,6 +81,9 @@ services:
     healthcheck:
       test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/health"]
       interval: 10s
+      # Poll every second while starting so deploys see a healthy container immediately.
+      start_period: 60s
+      start_interval: 1s
       timeout: 3s
       retries: 12
     security_opt:
@@ -84,12 +107,18 @@ services:
       ORIGIN: ${ORIGIN:-http://localhost:8080}
       HOST: 0.0.0.0
       PORT: 3000
+      KEEP_ALIVE_TIMEOUT: "65"
+      HEADERS_TIMEOUT: "66"
+      NODE_OPTIONS: "--max-old-space-size=192"
     depends_on:
       backend:
         condition: service_healthy
     healthcheck:
       test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 10s
+      # Poll every second while starting so deploys see a healthy container immediately.
+      start_period: 60s
+      start_interval: 1s
       timeout: 5s
       retries: 12
     security_opt:
@@ -117,6 +146,9 @@ services:
     healthcheck:
       test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1/health"]
       interval: 10s
+      # Poll every second while starting so deploys see a healthy container immediately.
+      start_period: 60s
+      start_interval: 1s
       timeout: 5s
       retries: 12
     security_opt:

@@ -18,6 +18,18 @@
       <strong>Slimlytics</strong>
     </a>
 
+    <button
+      class="icon-button mkt-menu"
+      type="button"
+      data-mkt-menu
+      aria-label="Open menu"
+      aria-expanded="false"
+      aria-controls="mkt-nav"
+    >
+      <Menu class="mkt-menu-open" size={20} aria-hidden="true" />
+      <X class="mkt-menu-close" size={20} aria-hidden="true" />
+    </button>
+
     <nav id="mkt-nav" class="mkt-nav" data-mkt-nav aria-label="Marketing">
       <a href="/#features">Features</a>
       <a href="/docs/mcp">Agents</a>
@@ -27,7 +39,7 @@
       <div class="mkt-nav-actions">
         <a class="primary" href="/app" data-auth="in" hidden>Open dashboard</a>
         <a class="mkt-link-quiet" href="/login" data-auth="out">Sign in</a>
-        <a class="primary" href="/register" data-auth="out">Get started</a>
+        <a class="primary" href="/register" data-auth="out">Start free in the cloud</a>
       </div>
     </nav>
 
@@ -48,18 +60,6 @@
         </label>
       {/each}
     </fieldset>
-
-    <button
-      class="icon-button mkt-menu"
-      type="button"
-      data-mkt-menu
-      aria-label="Open menu"
-      aria-expanded="false"
-      aria-controls="mkt-nav"
-    >
-      <Menu class="mkt-menu-open" size={20} aria-hidden="true" />
-      <X class="mkt-menu-close" size={20} aria-hidden="true" />
-    </button>
   </div>
 </header>
-<button class="mkt-scrim" type="button" data-mkt-scrim aria-label="Close menu" hidden></button>
+<button class="mkt-scrim" type="button" data-mkt-scrim tabindex="-1" aria-hidden="true" hidden></button>

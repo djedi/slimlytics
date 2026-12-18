@@ -15,8 +15,10 @@ service at slimlytics.com runs.
 Every feature is on every plan.
 
 - **Sites** are enforced: creating a site past the limit returns `402 plan_limit`.
-- **Daily page views** are a soft limit. Collection never stops. The dashboard shows usage
-  and asks the account to upgrade at 80% and 100%.
+- **Daily page views** are a soft limit. Collection never stops. The account page
+  (`/account#plan`) shows usage against the plan; the All sites dashboard shows an alert
+  only once today's page views reach 80% of the limit (a stronger one from the limit on), or
+  when a subscription payment is past due.
 
 ## Configuration
 
@@ -89,7 +91,8 @@ stripe listen --forward-to localhost:8080/api/billing/webhook   # prints the whs
 ## How it works
 
 - **Checkout:** `/pricing` links to `/register?plan=pro&interval=year`. After sign-up the user
-  goes straight to Stripe Checkout. Signed-in users upgrade from the plan card on the dashboard.
+  goes straight to Stripe Checkout. Signed-in users upgrade from the plan card on the account page, and the
+  Stripe customer portal returns there.
 - **Webhooks:** the server checks every webhook's signature and drops duplicate deliveries. It
   then re-reads the customer's subscriptions from Stripe, so it doesn't rely on event order.
   The plan comes from the subscription's price lookup key, and only `active`, `trialing` and

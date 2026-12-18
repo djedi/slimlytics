@@ -1,5 +1,14 @@
+import { DEFAULT_RANGE, periodDates, periodDays, type DateRange, type Period } from './app-routes';
+import { trafficQuery, type TrafficView } from './traffic-view';
+
 export interface TrendPoint { date: string; visitors: number; pageViews: number }
-export interface Overview { visitors: number; previousVisitors?: number; sessions: number; pageViews: number; bounceRate: number; avgDuration: number; change: number; currentOnline: number; trend: TrendPoint[] }
+/** One local hour of a single-day range; the counts are null for hours that have not started yet. */
+export interface HourTotal { hour: number; visitors: number | null; pageViews: number | null }
+/** One local hour of a single-day range, beside the same hour of the day it is compared with. */
+export interface HourPoint extends HourTotal { previousVisitors: number; previousPageViews: number }
+export interface Overview { visitors: number; previousVisitors?: number; sessions: number; pageViews: number; bounceRate: number; avgDuration: number; change: number; currentOnline: number; trend: TrendPoint[]; hourly?: HourPoint[] }
+/** A site card's overview: all-sites summaries carry a single day's hours without the comparison day. */
+export type SiteOverview = Omit<Overview, 'hourly'> & { hourly?: HourTotal[] };
 export type AntiAdblockServer = 'caddy' | 'nginx' | 'apache';
 export interface AntiAdblockSettings { serverType: AntiAdblockServer; jsPath: string; beaconPath: string }
 export interface BillingPlan { id: string; name: string; sites: number | null; dailyPageViews: number | null; monthlyPriceCents: number; annualPriceCents: number; currency: string; intervals?: ('month' | 'year')[] }
@@ -16,7 +25,7 @@ export interface BillingStatus {
   checkoutAvailable?: boolean;
 }
 /** `serverWriteKey` and `proxyKey` are only returned to site owners and admins (`canManageKeys`); everyone gets the `…abcd` hints. */
-export interface Site { id: string; name: string; domain: string; writeKey: string; serverWriteKey?: string; proxyKey?: string; serverWriteKeyHint?: string; proxyKeyHint?: string; canManageKeys?: boolean; timezone?: string; allowedOrigins?: string[]; retentionDays?: number; antiAdblockServer: AntiAdblockServer; antiAdblockJsPath: string; antiAdblockBeaconPath: string; iconMode?: SiteIconMode; iconBackground?: string | null; iconBackgroundEnd?: string | null; iconForeground?: string | null; iconUpdatedAt?: string | null; overview?: Overview }
+export interface Site { id: string; name: string; domain: string; writeKey: string; serverWriteKey?: string; proxyKey?: string; serverWriteKeyHint?: string; proxyKeyHint?: string; canManageKeys?: boolean; timezone?: string; allowedOrigins?: string[]; retentionDays?: number; antiAdblockServer: AntiAdblockServer; antiAdblockJsPath: string; antiAdblockBeaconPath: string; iconMode?: SiteIconMode; iconBackground?: string | null; iconBackgroundEnd?: string | null; iconForeground?: string | null; iconUpdatedAt?: string | null; overview?: SiteOverview }
 export type SiteIconMode = 'initials' | 'favicon';
 /** Colors are #rrggbb; empty or null means automatic. */
 export interface SiteIconSettings { mode: SiteIconMode; background?: string | null; backgroundEnd?: string | null; foreground?: string | null }
@@ -140,6 +149,49 @@ export interface SearchConsoleRow {
   ctr: number;
   position: number;
 }
+export type SearchConsoleDimension = 'query' | 'page' | 'country' | 'device' | 'date';
+/** What Slimlytics did about a verification record with the user's Porkbun keys. */
+export interface DnsAutomation {
+  provider: 'porkbun';
+  status: 'created' | 'exists' | 'failed';
+  zone?: string;
+  message?: string;
+}
+export interface PorkbunStatus { configured: boolean; connected: boolean; apiKeyHint?: string | null }
+export interface SearchConsoleProperty {
+  propertyUrl: string;
+  verificationMethod: 'DNS_TXT';
+  dnsRecord: { type: 'TXT'; name: string; value: string };
+  /** Absent or null when the user has not connected Porkbun. */
+  dnsAutomation?: DnsAutomation | null;
+}
+export interface BingStatus {
+  configured: boolean;
+  /** This deployment has a Bing OAuth client, so connecting is a Bing sign-in. */
+  oauthConfigured?: boolean;
+  authKind?: 'api_key' | 'oauth';
+  connected: boolean;
+  siteUrl?: string | null;
+  lastSyncedAt?: string | null;
+  lastError?: string | null;
+}
+/** A site Slimlytics added to Bing, and the ways to prove ownership so Bing can verify it. */
+export type BingSiteSetup =
+  /** Bing already had the site verified; the connection is now matched to it. */
+  | { siteUrl: string; verified: true }
+  | {
+      siteUrl: string;
+      verified: false;
+      /** `name` is relative to the domain; `fqdn` is the absolute name, with a trailing dot. */
+      dnsRecord: { type: 'CNAME'; name: string; fqdn: string; value: string };
+      metaTag: string;
+      xmlFile: { path: string; content: string };
+      dnsAutomation?: DnsAutomation | null;
+    };
+/** Bing reports queries and pages but no countries or devices; `date` is daily site totals. */
+export type BingDimension = 'query' | 'page' | 'date';
+/** A Bing row; `rankedImpressions` are the impressions its position averages over. */
+export interface BingRow extends SearchConsoleRow { rankedImpressions: number }
 export interface ReportSubscription {
   id: string; siteId: string; name: string; webhookUrl: string; frequency: 'daily' | 'weekly';
   anomalyOnly: boolean; enabled: boolean; nextRunAt: string; lastSentAt?: string | null;
@@ -166,15 +218,45 @@ interface WireOverview {
   avgDurationSeconds?: number;
   avg_duration_seconds?: number;
   trend?: TrendPoint[];
+  hourly?: HourPoint[];
+}
+interface WireSiteSummary {
+  siteId: string;
+  views: number;
+  visitors: WireMetric;
+  currentOnline: number;
+  bounceRate: number;
+  avgDurationSeconds: number;
+  trend: TrendPoint[];
+  hourly?: HourTotal[];
 }
 interface WireReportRow { value: string; views: number; visitors: number }
 interface WireGoal { id: string; name: string; eventName?: string; event_name?: string; pathPattern?: string; path_pattern?: string; conversions?: number; conversionRate?: number; conversion_rate?: number }
-function dates(days: number) {
-  const to = new Date();
-  const from = new Date(to.getTime() - Math.max(0, days - 1) * 864e5);
-  return { from: from.toISOString().slice(0, 10), to: to.toISOString().slice(0, 10) };
+const dateFormatCache = new Map<string, Intl.DateTimeFormat>();
+/** Today's calendar date in `timeZone` (the viewer's zone when omitted), as YYYY-MM-DD. */
+export function localDate(now: Date, timeZone?: string) {
+  const key = timeZone ?? '__local__';
+  let format = dateFormatCache.get(key);
+  if (!format) {
+    try { format = new Intl.DateTimeFormat('en-US', { timeZone, year: 'numeric', month: '2-digit', day: '2-digit' }); }
+    catch { format = new Intl.DateTimeFormat('en-US', { year: 'numeric', month: '2-digit', day: '2-digit' }); }
+    dateFormatCache.set(key, format);
+  }
+  let year = '';
+  let month = '';
+  let day = '';
+  for (const item of format.formatToParts(now)) {
+    if (item.type === 'year') year = item.value;
+    else if (item.type === 'month') month = item.value;
+    else if (item.type === 'day') day = item.value;
+  }
+  return `${year}-${month}-${day}`;
 }
-function dateQuery(days: number) { const range = dates(days); return `from=${range.from}&to=${range.to}`; }
+/** The inclusive dates a period covers in the site's zone, which is how the API reads dates. */
+export function dates(period: Period, timeZone?: string, now = new Date()) {
+  return periodDates(period, localDate(now, timeZone));
+}
+function dateQuery(period: Period, timeZone?: string) { const range = dates(period, timeZone); return `from=${range.from}&to=${range.to}`; }
 function normalizeSite(site: WireSite): Site { return { ...site, writeKey: site.writeKey ?? site.write_key ?? '', serverWriteKey: site.serverWriteKey ?? site.server_write_key, antiAdblockServer: site.antiAdblockServer ?? site.anti_adblock_server ?? 'caddy', antiAdblockJsPath: site.antiAdblockJsPath ?? site.anti_adblock_js_path ?? '/slimlytics.js', antiAdblockBeaconPath: site.antiAdblockBeaconPath ?? site.anti_adblock_beacon_path ?? '/slimlytics-event' }; }
 const trend = Array.from({ length: 28 }, (_, index) => ({ date: new Date(Date.now() - (27 - index) * 864e5).toISOString().slice(0, 10), visitors: 84 + ((index * 17) % 71), pageViews: 151 + ((index * 29) % 129) }));
 const baseOverview: Overview = { visitors: 3421, sessions: 3892, pageViews: 8754, bounceRate: 38.4, avgDuration: 164, change: 12.8, currentOnline: 14, trend };
@@ -195,7 +277,25 @@ const reportLabels: Record<string, string[]> = {
   'operating-systems': ['Windows', 'Mac OSX', 'iOS', 'Android', 'Linux'],
   campaigns: ['spring_launch / email', 'docs_sidebar / referral', 'brand / search', 'july_digest / email', '(not set)']
 };
+const searchConsoleLabels: Record<Exclude<SearchConsoleDimension, 'date'>, string[]> = {
+  query: ['privacy friendly analytics', 'cookieless analytics', 'google analytics alternative', 'self hosted analytics', 'gdpr analytics'],
+  page: ['https://docs.northstar.dev/', 'https://docs.northstar.dev/guides/install', 'https://docs.northstar.dev/pricing', 'https://docs.northstar.dev/blog/cookieless'],
+  country: ['usa', 'gbr', 'deu', 'can', 'fra'],
+  device: ['DESKTOP', 'MOBILE', 'TABLET']
+};
+const demoSearchRow = (value: string, i: number, scale = 1): SearchConsoleRow => {
+  const impressions = Math.round((4200 - i * 640) * scale);
+  const clicks = Math.round(impressions * (0.062 - i * 0.008));
+  return { value, clicks, impressions, ctr: clicks / impressions, position: 3.4 + i * 2.1 };
+};
+const demoSearchConsole = (dimension: SearchConsoleDimension, days: number): SearchConsoleRow[] =>
+  dimension === 'date'
+    ? Array.from({ length: days }, (_, i) =>
+        demoSearchRow(new Date(Date.now() - (days - 1 - i) * 864e5).toISOString().slice(0, 10), 0, 0.03 + ((i * 7) % 11) / 400))
+    : searchConsoleLabels[dimension].map((label, i) => demoSearchRow(label, i));
 export const demoReport = (type: string): ReportRow[] => (reportLabels[type] ?? []).map((label, i) => ({ label, value: 1420 - i * 219, secondary: `${Math.max(5, 38 - i * 6)}%`, change: i % 2 ? -2.1 : 8.4 }));
+
+export interface ExcludedTraffic { total: number; byReason: { reason: string; events: number }[] }
 
 export class ApiClient {
   private token = '';
@@ -376,6 +476,10 @@ export class ApiClient {
       }
     });
   }
+  /** Site timezones seen in API responses, so date ranges follow each site's calendar. */
+  private zones = new Map<string, string>();
+  private remember(site: Site) { if (site.timezone) this.zones.set(site.id, site.timezone); return site; }
+  private zone(id: string) { return this.zones.get(id); }
   me() { return this.request<User>('/auth/me'); }
   startPasskeySignIn() { return this.request<WebAuthnChallenge>('/auth/passkey/start', { method: 'POST' }); }
   async finishPasskeySignIn(challengeId: string, credential: unknown) {
@@ -396,12 +500,12 @@ export class ApiClient {
   adminUserAction(id: string, action: 'disable' | 'enable' | 'revoke-sessions') { return this.request<void>(`/admin/users/${id}/${action}`, { method: 'POST' }); }
   adminDeleteUser(id: string, confirmEmail: string) { return this.request<void>(`/admin/users/${id}`, { method: 'DELETE', body: JSON.stringify({ confirmEmail }) }); }
   adminAudit(limit = 100) { return this.request<AdminAuditEntry[]>(`/admin/audit?limit=${limit}`); }
-  async sites() { return (await this.request<WireSite[]>('/sites', {}, () => demoSites)).map(normalizeSite); }
-  async site(id: string) { return normalizeSite(await this.request<WireSite>(`/sites/${id}`, {}, () => demoSites.find((site) => site.id === id) ?? demoSites[0])); }
+  async sites() { return (await this.request<WireSite[]>('/sites', {}, () => demoSites)).map((site) => this.remember(normalizeSite(site))); }
+  async site(id: string) { return this.remember(normalizeSite(await this.request<WireSite>(`/sites/${id}`, {}, () => demoSites.find((site) => site.id === id) ?? demoSites[0]))); }
   async createSite(site: Pick<Site, 'name' | 'domain'> & { allowedOrigins?: string[] }) {
-    return normalizeSite(await this.request<WireSite>('/sites', { method: 'POST', body: JSON.stringify({ ...site, timezone: 'UTC', retentionDays: 365 }) }, () => ({ ...site, id: crypto.randomUUID(), writeKey: `wk_demo_${Date.now()}` })));
+    return this.remember(normalizeSite(await this.request<WireSite>('/sites', { method: 'POST', body: JSON.stringify({ ...site, timezone: 'UTC', retentionDays: 365 }) }, () => ({ ...site, id: crypto.randomUUID(), writeKey: `wk_demo_${Date.now()}`, timezone: 'UTC' }))));
   }
-  async updateSite(id: string, site: Partial<Site>) { return normalizeSite(await this.request<WireSite>(`/sites/${id}`, { method: 'PUT', body: JSON.stringify(site) }, () => ({ ...demoSites[0], ...site, id }))); }
+  async updateSite(id: string, site: Partial<Site>) { return this.remember(normalizeSite(await this.request<WireSite>(`/sites/${id}`, { method: 'PUT', body: JSON.stringify(site) }, () => ({ ...demoSites[0], ...site, id })))); }
   async updateSiteIcon(id: string, settings: SiteIconSettings) { return normalizeSite(await this.request<WireSite>(`/sites/${id}/icon`, { method: 'PUT', body: JSON.stringify(settings) }, () => ({ ...demoSites[0], id, iconMode: settings.mode, iconBackground: settings.background || null, iconBackgroundEnd: settings.backgroundEnd || null, iconForeground: settings.foreground || null }))); }
   async updateAntiAdblock(id: string, settings: AntiAdblockSettings) { return normalizeSite(await this.request<WireSite>(`/sites/${id}/anti-adblock`, { method: 'PUT', body: JSON.stringify(settings) }, () => ({ ...demoSites[0], id, antiAdblockServer: settings.serverType, antiAdblockJsPath: settings.jsPath, antiAdblockBeaconPath: settings.beaconPath }))); }
   siteKeys(id: string) { return this.request<{ writeKey: string; serverWriteKey: string; proxyKey: string }>(`/sites/${id}/keys`, { method: 'POST' }); }
@@ -409,8 +513,9 @@ export class ApiClient {
   rotateServerKey(id: string) { return this.request<{ serverWriteKey: string }>(`/sites/${id}/rotate-server-key`, { method: 'POST' }); }
   collectionHealth(id: string) { return this.request<CollectionHealth>(`/sites/${id}/collection-health`, {}, () => ({ acceptedTotal: 0, rejectedTotal: 0 })); }
   deleteSite(id: string) { return this.request<void>(`/sites/${id}`, { method: 'DELETE' }, () => undefined); }
-  async overview(id: string, days = 28): Promise<Overview> {
-    const wire = await this.request<WireOverview>(`/sites/${id}/overview?${dateQuery(days)}`, {}, () => ({
+  /** `traffic` widens the counts beyond people; only the overview, summaries, and dimension reports accept it. */
+  async overview(id: string, range: DateRange = DEFAULT_RANGE, traffic: TrafficView = 'human'): Promise<Overview> {
+    const wire = await this.request<WireOverview>(`/sites/${id}/overview?${dateQuery(range.period, this.zone(id))}&compare=${range.compare}${trafficQuery(traffic)}`, {}, () => ({
       views: { current: baseOverview.pageViews, previous: 0 },
       visitors: { current: baseOverview.visitors, previous: 0 },
       sessions: { current: baseOverview.sessions, previous: 0 },
@@ -427,41 +532,91 @@ export class ApiClient {
       avgDuration: wire.avgDurationSeconds ?? wire.avg_duration_seconds ?? 0,
       change,
       currentOnline: wire.currentOnline ?? wire.current_online ?? 0,
-      trend: wire.trend ?? []
+      trend: wire.trend ?? [],
+      hourly: wire.hourly
     };
   }
-  async report(id: string, type: string, days = 28) { const rows = await this.request<WireReportRow[]>(`/sites/${id}/reports/${type}?${dateQuery(days)}`, {}, () => []); return rows.map((row) => ({ label: row.value, value: row.views, visitors: row.visitors })); }
-  journeys(id: string, days = 28) { return this.request<Journey[]>(`/sites/${id}/insights/journeys?${dateQuery(days)}`, {}, () => []); }
-  attribution(id: string, days = 28) { return this.request<Attribution[]>(`/sites/${id}/insights/attribution?${dateQuery(days)}`, {}, () => []); }
-  anomalies(id: string, days = 28) { return this.request<Anomaly[]>(`/sites/${id}/insights/anomalies?${dateQuery(days)}`, {}, () => []); }
-  annotations(id: string, days = 28) { return this.request<Annotation[]>(`/sites/${id}/annotations?${dateQuery(days)}`, {}, () => []); }
+  /** Overview cards for every site in one request, keyed by site ID; `sessions` is not included. */
+  /** Pass the site list being loaded alongside, so ranges follow every current site's timezone. */
+  async siteSummaries(range: DateRange = DEFAULT_RANGE, sites: Site[] | Promise<Site[]> = this.sites(), traffic: TrafficView = 'human'): Promise<Map<string, SiteOverview>> {
+    // The API reads one date range in every site's own zone, so sites whose calendars differ
+    // (e.g. a UTC site after 6 PM in Denver) each need the range ending on their own today.
+    const queries = new Map<string, Set<string>>();
+    for (const site of await sites) { const query = `${dateQuery(range.period, site.timezone)}&compare=${range.compare}${trafficQuery(traffic)}`; queries.set(query, (queries.get(query) ?? new Set()).add(site.id)); }
+    if (queries.size === 0) queries.set(`${dateQuery(range.period)}&compare=${range.compare}${trafficQuery(traffic)}`, new Set());
+    const all = queries.size === 1;
+    const responses = await Promise.all([...queries].map(async ([query, ids]) => ({ ids, rows: await this.summaryRows(query) })));
+    const rows = responses.flatMap(({ ids, rows }) => rows.filter((row) => all || ids.has(row.siteId)));
+    return new Map(rows.map((row) => [row.siteId, {
+      visitors: row.visitors.current,
+      previousVisitors: row.visitors.previous,
+      sessions: 0,
+      pageViews: row.views,
+      bounceRate: row.bounceRate,
+      avgDuration: row.avgDurationSeconds,
+      change: row.visitors.change_percent ?? 0,
+      currentOnline: row.currentOnline,
+      trend: row.trend,
+      hourly: row.hourly
+    }]));
+  }
+  private summaryRows(query: string) {
+    return this.request<WireSiteSummary[]>(`/sites/summary?${query}`, {}, () =>
+      demoSites.map((site) => {
+        const demo = site.overview ?? baseOverview;
+        const previous = Math.round(demo.visitors / (1 + demo.change / 100));
+        return { siteId: site.id, views: demo.pageViews, visitors: { current: demo.visitors, previous, change_percent: demo.change }, currentOnline: demo.currentOnline, bounceRate: demo.bounceRate, avgDurationSeconds: demo.avgDuration, trend: demo.trend };
+      })
+    );
+  }
+  async report(id: string, type: string, period: Period = 28, traffic: TrafficView = 'human') { const rows = await this.request<WireReportRow[]>(`/sites/${id}/reports/${type}?${dateQuery(period, this.zone(id))}${trafficQuery(traffic)}`, {}, () => []); return rows.map((row) => ({ label: row.value, value: row.views, visitors: row.visitors })); }
+  /** Events bot heuristics left out of a range, by reason. */
+  excludedTraffic(id: string, period: Period = 28) { return this.request<ExcludedTraffic>(`/sites/${id}/excluded-traffic?${dateQuery(period, this.zone(id))}`, {}, () => ({ total: 0, byReason: [] })); }
+  journeys(id: string, period: Period = 28) { return this.request<Journey[]>(`/sites/${id}/insights/journeys?${dateQuery(period, this.zone(id))}`, {}, () => []); }
+  attribution(id: string, period: Period = 28) { return this.request<Attribution[]>(`/sites/${id}/insights/attribution?${dateQuery(period, this.zone(id))}`, {}, () => []); }
+  anomalies(id: string, period: Period = 28) { return this.request<Anomaly[]>(`/sites/${id}/insights/anomalies?${dateQuery(period, this.zone(id))}`, {}, () => []); }
+  annotations(id: string, period: Period = 28) { return this.request<Annotation[]>(`/sites/${id}/annotations?${dateQuery(period, this.zone(id))}`, {}, () => []); }
   createAnnotation(id: string, annotation: Pick<Annotation, 'occurredOn' | 'label'>) { return this.request<Annotation>(`/sites/${id}/annotations`, { method: 'POST', body: JSON.stringify(annotation) }); }
   deleteAnnotation(id: string, annotationId: string) { return this.request<void>(`/sites/${id}/annotations/${annotationId}`, { method: 'DELETE' }); }
   funnels(id: string) { return this.request<Funnel[]>(`/sites/${id}/funnels`, {}, () => []); }
   createFunnel(id: string, funnel: Pick<Funnel, 'name' | 'steps'>) { return this.request<Funnel>(`/sites/${id}/funnels`, { method: 'POST', body: JSON.stringify(funnel) }); }
   deleteFunnel(id: string, funnelId: string) { return this.request<void>(`/sites/${id}/funnels/${funnelId}`, { method: 'DELETE' }); }
-  funnelReport(id: string, funnelId: string, days = 28) { return this.request<FunnelReport>(`/sites/${id}/funnels/${funnelId}/report?${dateQuery(days)}`, {}, () => ({ id: funnelId, name: 'Funnel', from: dates(days).from, to: dates(days).to, steps: [] })); }
-  searchConsoleStatus(id: string) { return this.request<SearchConsoleStatus>(`/sites/${id}/integrations/search-console`, {}, () => ({ configured: false, connected: false })); }
+  funnelReport(id: string, funnelId: string, period: Period = 28) { return this.request<FunnelReport>(`/sites/${id}/funnels/${funnelId}/report?${dateQuery(period, this.zone(id))}`, {}, () => ({ id: funnelId, name: 'Funnel', ...dates(period, this.zone(id)), steps: [] })); }
+  searchConsoleStatus(id: string) { return this.request<SearchConsoleStatus>(`/sites/${id}/integrations/search-console`, {}, () => ({ configured: true, connected: true, propertyUrl: 'sc-domain:docs.northstar.dev', lastSyncedAt: new Date().toISOString() })); }
   connectSearchConsole(id: string) { return this.request<{ authorizationUrl: string }>(`/sites/${id}/integrations/search-console/connect`, { method: 'POST' }); }
   disconnectSearchConsole(id: string) { return this.request<void>(`/sites/${id}/integrations/search-console`, { method: 'DELETE' }); }
-  syncSearchConsole(id: string, days = 28) { return this.request<{ status: string; rows: number }>(`/sites/${id}/integrations/search-console/sync?${dateQuery(days)}`, { method: 'POST' }); }
-  searchConsoleReport(id: string, dimension: 'query' | 'page' | 'country' | 'device' | 'date' = 'query', days = 28) { return this.request<SearchConsoleRow[]>(`/sites/${id}/reports/search-console?${dateQuery(days)}&dimension=${dimension}`, {}, () => []); }
+  syncSearchConsole(id: string, period: Period = 28) { return this.request<{ status: string; rows: number }>(`/sites/${id}/integrations/search-console/sync?${dateQuery(period, this.zone(id))}`, { method: 'POST' }); }
+  addSearchConsoleProperty(id: string) { return this.request<SearchConsoleProperty>(`/sites/${id}/integrations/search-console/property`, { method: 'POST' }); }
+  verifySearchConsoleProperty(id: string) { return this.request<{ propertyUrl: string; verified: boolean }>(`/sites/${id}/integrations/search-console/property/verify`, { method: 'POST' }); }
+  bingStatus(id: string) { return this.request<BingStatus>(`/sites/${id}/integrations/bing`, {}, () => ({ configured: true, connected: true, siteUrl: 'https://docs.northstar.dev/', lastSyncedAt: new Date().toISOString() })); }
+  connectBing(id: string, apiKey: string) { return this.request<BingStatus>(`/sites/${id}/integrations/bing`, { method: 'POST', body: JSON.stringify({ apiKey }) }); }
+  porkbunStatus() { return this.request<PorkbunStatus>('/account/integrations/porkbun', {}, () => ({ configured: true, connected: false })); }
+  savePorkbun(apiKey: string, secretApiKey: string) { return this.request<PorkbunStatus>('/account/integrations/porkbun', { method: 'PUT', body: JSON.stringify({ apiKey, secretApiKey }) }); }
+  deletePorkbun() { return this.request<void>('/account/integrations/porkbun', { method: 'DELETE' }); }
+  startBingOAuth(id: string) { return this.request<{ authorizationUrl: string; state: string }>(`/sites/${id}/integrations/bing/oauth`, { method: 'POST' }); }
+  completeBingOAuth(id: string, code: string, state: string) { return this.request<BingStatus>(`/sites/${id}/integrations/bing/oauth/complete`, { method: 'POST', body: JSON.stringify({ code, state }) }); }
+  addBingSite(id: string) { return this.request<BingSiteSetup>(`/sites/${id}/integrations/bing/site`, { method: 'POST' }); }
+  verifyBingSite(id: string) { return this.request<{ siteUrl: string; verified: boolean }>(`/sites/${id}/integrations/bing/site/verify`, { method: 'POST' }); }
+  disconnectBing(id: string) { return this.request<void>(`/sites/${id}/integrations/bing`, { method: 'DELETE' }); }
+  syncBing(id: string) { return this.request<{ status: string; rows: number }>(`/sites/${id}/integrations/bing/sync`, { method: 'POST' }); }
+  bingReport(id: string, dimension: BingDimension = 'query', period: Period = 28) { return this.request<BingRow[]>(`/sites/${id}/reports/bing?${dateQuery(period, this.zone(id))}&dimension=${dimension}`, {}, () => demoSearchConsole(dimension, periodDays(period)).map((row) => { const impressions = Math.round(row.impressions / 6); return { ...row, clicks: Math.round(row.clicks / 6), impressions, rankedImpressions: dimension === 'date' ? 0 : impressions }; })); }
+  searchConsoleReport(id: string, dimension: SearchConsoleDimension = 'query', period: Period = 28) { return this.request<SearchConsoleRow[]>(`/sites/${id}/reports/search-console?${dateQuery(period, this.zone(id))}&dimension=${dimension}`, {}, () => demoSearchConsole(dimension, periodDays(period))); }
   reportSubscriptions(id: string) { return this.request<ReportSubscription[]>(`/sites/${id}/report-subscriptions`, {}, () => []); }
   createReportSubscription(id: string, subscription: Omit<ReportSubscription, 'id' | 'siteId' | 'nextRunAt' | 'createdAt' | 'lastSentAt' | 'lastStatus' | 'lastError' | 'signingSecret'>) { return this.request<ReportSubscription>(`/sites/${id}/report-subscriptions`, { method: 'POST', body: JSON.stringify(subscription) }); }
   updateReportSubscription(id: string, subscription: ReportSubscription) { return this.request<ReportSubscription>(`/sites/${id}/report-subscriptions/${subscription.id}`, { method: 'PUT', body: JSON.stringify(subscription) }); }
   deleteReportSubscription(id: string, subscriptionId: string) { return this.request<void>(`/sites/${id}/report-subscriptions/${subscriptionId}`, { method: 'DELETE' }); }
   deliverReportSubscription(id: string, subscriptionId: string) { return this.request<{ status: string }>(`/sites/${id}/report-subscriptions/${subscriptionId}/deliver`, { method: 'POST' }); }
-  visitors(id: string, days = 28) { return this.request<Visitor[]>(`/sites/${id}/visitors?${dateQuery(days)}`, {}, () => [{ id: 'v1', country: 'United States', city: 'Portland', device: 'Desktop', browser: 'Firefox', page: '/docs', sessions: 4, lastSeen: new Date().toISOString() }]); }
-  events(id: string, days = 28) { return this.request<LiveEvent[]>(`/sites/${id}/events?${dateQuery(days)}`, {}, () => [{ id: 'e1', type: 'pageview', page: '/docs/getting-started', visitorId: 'v1', country: 'US', city: 'Portland', timestamp: new Date().toISOString(), referrer: 'Google' }]); }
-  async goals(id: string) { const rows = await this.request<WireGoal[]>(`/sites/${id}/goals`, {}, () => []); return rows.map((goal) => ({ id: goal.id, name: goal.name, type: 'event', target: goal.eventName ?? goal.event_name ?? '', conversions: goal.conversions ?? 0, conversionRate: goal.conversionRate ?? goal.conversion_rate ?? 0 })); }
+  visitors(id: string, period: Period = 28) { return this.request<Visitor[]>(`/sites/${id}/visitors?${dateQuery(period, this.zone(id))}`, {}, () => [{ id: 'v1', country: 'United States', city: 'Portland', device: 'Desktop', browser: 'Firefox', page: '/docs', sessions: 4, lastSeen: new Date().toISOString() }]); }
+  events(id: string, period: Period = 28) { return this.request<LiveEvent[]>(`/sites/${id}/events?${dateQuery(period, this.zone(id))}`, {}, () => [{ id: 'e1', type: 'pageview', page: '/docs/getting-started', visitorId: 'v1', country: 'US', city: 'Portland', timestamp: new Date().toISOString(), referrer: 'Google' }]); }
+  async goals(id: string, period: Period = 28) { const rows = await this.request<WireGoal[]>(`/sites/${id}/goals?${dateQuery(period, this.zone(id))}`, {}, () => []); return rows.map((goal) => ({ id: goal.id, name: goal.name, type: 'event', target: goal.eventName ?? goal.event_name ?? '', conversions: goal.conversions ?? 0, conversionRate: goal.conversionRate ?? goal.conversion_rate ?? 0 })); }
   async createGoal(id: string, goal: Omit<Goal, 'id'>) { const row = await this.request<WireGoal>(`/sites/${id}/goals`, { method: 'POST', body: JSON.stringify({ name: goal.name, eventName: goal.target }) }, () => ({ ...goal, id: crypto.randomUUID(), eventName: goal.target })); return { id: row.id, name: row.name, type: 'event', target: row.eventName ?? row.event_name ?? goal.target, conversions: 0, conversionRate: 0 }; }
-  exportUrl(id: string, days: number) { return `${this.base}/sites/${id}/export.csv?${dateQuery(days)}`; }
+  exportUrl(id: string, period: Period) { return `${this.base}/sites/${id}/export.csv?${dateQuery(period, this.zone(id))}`; }
   streamUrl(id: string, token?: string) { const query = token ? `?token=${encodeURIComponent(token)}` : ''; return `${this.base}/sites/${id}/stream${query}`; }
-  async downloadExport(id: string, days: number, attempts = 0): Promise<Blob> {
+  async downloadExport(id: string, period: Period, attempts = 0): Promise<Blob> {
     const sent = this.token;
-    const response = await this.fetcher(`${this.base}/sites/${id}/export.csv?${dateQuery(days)}`, { headers: sent ? { authorization: `Bearer ${sent}` } : {} });
+    const response = await this.fetcher(`${this.base}/sites/${id}/export.csv?${dateQuery(period, this.zone(id))}`, { headers: sent ? { authorization: `Bearer ${sent}` } : {} });
     if (response.status === 401 && sent && !this.demo) {
-      if (attempts < 2 && await this.refreshSession(sent)) return this.downloadExport(id, days, attempts + 1);
+      if (attempts < 2 && await this.refreshSession(sent)) return this.downloadExport(id, period, attempts + 1);
       this.onUnauthorized?.();
     }
     if (!response.ok) throw new ApiError(response.status, `Export failed (${response.status})`);

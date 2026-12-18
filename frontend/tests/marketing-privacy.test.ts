@@ -21,7 +21,7 @@ describe('marketing privacy and docs hub', () => {
     render(PrivacyPage);
     expect(screen.getByRole('heading', { name: /cookieless by default/i })).toBeInTheDocument();
     expect(screen.getAllByText(/no session replay/i).length).toBeGreaterThan(0);
-    expect(screen.getByRole('link', { name: /create free account/i })).toHaveAttribute(
+    expect(screen.getByRole('link', { name: /start free in the cloud/i })).toHaveAttribute(
       'href',
       '/register'
     );

@@ -134,12 +134,13 @@
     busy = false;
     if (!done) return;
     notice = label;
-    if (closeAfter) detail = null;
-    else {
-      const refreshed = await guarded(() => api.adminUser(id));
+    if (closeAfter) {
+      detail = null;
+      await loadAll();
+    } else {
+      const [refreshed] = await Promise.all([guarded(() => api.adminUser(id)), loadAll()]);
       if (refreshed) detail = refreshed;
     }
-    await loadAll();
   }
 
   const disable = () =>

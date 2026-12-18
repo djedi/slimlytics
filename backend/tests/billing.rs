@@ -241,6 +241,26 @@ async fn plans_limit_sites_and_stripe_subscriptions_drive_the_plan() {
         );
     }
 
+    // Manage billing lives on the account page, so Stripe's portal returns there.
+    let portal = body(
+        call(
+            &router,
+            "POST",
+            "/api/billing/portal",
+            Some(&token),
+            Value::Null,
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(portal["url"], "https://billing.stripe.test/portal");
+    {
+        let fake = stripe.lock().unwrap();
+        let portal_request = fake.requests.iter().find(|r| r.0 == "portal").unwrap();
+        assert_eq!(portal_request.1["customer"], "cus_test_1");
+        assert!(portal_request.1["return_url"].ends_with("/account"));
+    }
+
     // An attempt for another price that never got an answer is replayed with that price and
     // retired before the new checkout, which then uses the next key.
     sqlx::query("UPDATE account_billing SET checkout_pending_price='price_old', checkout_pending_since=now() WHERE user_id=$1")
