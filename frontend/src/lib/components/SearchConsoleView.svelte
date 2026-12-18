@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ArrowUpRight, ExternalLink, Eye, MousePointerClick, Percent, RefreshCw, Search, Settings } from '@lucide/svelte';
-  import type { SearchConsoleDimension, SearchConsoleRow, SearchConsoleStatus } from '$lib/api';
-  import { compactNumber } from '$lib/ui';
+  import type { SearchConsoleDimension, SearchConsoleRow, SearchConsoleStatus } from '#lib/api.ts';
+  import { compactNumber } from '#lib/ui.ts';
 
   let {
     status,

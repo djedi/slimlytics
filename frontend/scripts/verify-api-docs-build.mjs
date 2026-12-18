@@ -42,7 +42,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     : resolve(frontendRoot, '.svelte-kit/output/client');
   const generatedApp = positional[1]
     ? resolve(positional[1])
-    : resolve(frontendRoot, '.svelte-kit/generated/client-optimized/app.js');
+    : resolve(frontendRoot, '.svelte-kit/generated/build/client-optimized/app.js');
   const assets = verifyApiDocsBuild(clientOutput, generatedApp);
   if (jsonOutput) {
     console.log(JSON.stringify(assets));

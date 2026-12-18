@@ -1,6 +1,6 @@
 <script lang="ts">
-  import { siteIconUrl, type Site } from '$lib/api';
-  import { avatarHue } from '$lib/ui';
+  import { siteIconUrl, type Site } from '#lib/api.ts';
+  import { avatarHue } from '#lib/ui.ts';
 
   let {
     site,

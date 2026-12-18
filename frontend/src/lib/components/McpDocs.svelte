@@ -1,7 +1,7 @@
 <script lang="ts">
-  import MarketingHeader from '$lib/components/marketing/MarketingHeader.svelte';
-  import MarketingFooter from '$lib/components/marketing/MarketingFooter.svelte';
-  import CodeBlock from '$lib/components/marketing/CodeBlock.svelte';
+  import MarketingHeader from '#lib/components/marketing/MarketingHeader.svelte';
+  import MarketingFooter from '#lib/components/marketing/MarketingFooter.svelte';
+  import CodeBlock from '#lib/components/marketing/CodeBlock.svelte';
 
   const mcpUrl = 'https://slimlytics.com/api/mcp';
 

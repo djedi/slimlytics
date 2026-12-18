@@ -16,7 +16,7 @@
     periodOptions,
     shiftPeriod,
     type Period
-  } from '$lib/app-routes';
+  } from '#lib/app-routes.ts';
 
   let {
     period,

@@ -1,8 +1,8 @@
 <script lang="ts">
   import { ArrowRight, Settings } from '@lucide/svelte';
-  import type { Site } from '$lib/api';
-  import { appHref, compareText, periodText, type DateRange } from '$lib/app-routes';
-  import { avatarHue, compactNumber, duration, trendPaths } from '$lib/ui';
+  import type { Site } from '#lib/api.ts';
+  import { appHref, compareText, periodText, type DateRange } from '#lib/app-routes.ts';
+  import { avatarHue, compactNumber, duration, trendPaths } from '#lib/ui.ts';
   import SiteIcon from '../SiteIcon.svelte';
   import ChangeBadge from './ChangeBadge.svelte';
 

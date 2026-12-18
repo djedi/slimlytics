@@ -1,3 +1,5 @@
+import adapter from '@sveltejs/adapter-node';
+import { vitePreprocess } from '@sveltejs/vite-plugin-svelte';
 import { sveltekit } from '@sveltejs/kit/vite';
 import { defineConfig } from 'vitest/config';
 
@@ -8,7 +10,15 @@ const hmrClientPort = Number(process.env.VITE_HMR_CLIENT_PORT) || undefined;
 const usePolling = process.env.VITE_WATCH_POLLING === 'true';
 
 export default defineConfig({
-  plugins: [sveltekit()],
+  plugins: [
+    sveltekit({
+      preprocess: vitePreprocess(),
+      adapter: adapter(),
+      // Inline the shared app/marketing stylesheet so server-rendered pages paint without a
+      // render-blocking CSS request. The large API reference stylesheet stays external.
+      inlineStyleThreshold: 64 * 1024
+    })
+  ],
   resolve: { conditions: ['browser'] },
   server: {
     hmr: hmrClientPort ? { clientPort: hmrClientPort } : undefined,

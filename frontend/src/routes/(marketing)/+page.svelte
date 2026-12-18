@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { env } from '$env/dynamic/public';
+  import { PUBLIC_DEMO_MODE } from '$app/env/public';
   import {
     Activity,
     ArrowRight,
@@ -17,11 +17,11 @@
     TrendingUp,
     Users
   } from '@lucide/svelte';
-  import PricingCards from '$lib/components/marketing/PricingCards.svelte';
-  import { howItWorks, privacyHighlights, productFeatures } from '$lib/marketing/features';
-  import { sparklinePoints } from '$lib/ui';
+  import PricingCards from '#lib/components/marketing/PricingCards.svelte';
+  import { howItWorks, privacyHighlights, productFeatures } from '#lib/marketing/features.ts';
+  import { sparklinePoints } from '#lib/ui.ts';
 
-  const demo = env.PUBLIC_DEMO_MODE === 'true';
+  const demo = PUBLIC_DEMO_MODE === 'true';
   const trend = [42, 48, 45, 61, 58, 72, 68, 80, 76, 88, 84, 95];
   const previous = [38, 40, 44, 47, 46, 52, 55, 57, 60, 62, 61, 66];
   const featureIcons = [ShieldCheck, Radio, TrendingUp, Goal, Globe2, Server];

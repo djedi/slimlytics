@@ -2,8 +2,8 @@
   import '../app.css';
   import { onMount } from 'svelte';
   import { page } from '$app/state';
-  import { canonicalUrl } from '$lib/canonical';
-  import { applyTheme, type Theme } from '$lib/ui';
+  import { canonicalUrl } from '#lib/canonical.ts';
+  import { applyTheme, type Theme } from '#lib/ui.ts';
 
   let { children } = $props();
   const canonical = $derived(canonicalUrl(page.url.origin, page.url.pathname));

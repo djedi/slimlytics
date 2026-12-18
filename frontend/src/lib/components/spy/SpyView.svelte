@@ -5,8 +5,8 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { Activity, ExternalLink, Eye, FileText, Pause, Play, Search, Users, Zap } from '@lucide/svelte';
-  import type { LiveEvent, Visitor } from '$lib/api';
-  import { activeVisitorCount, countryLabel, flagEmoji, minuteBuckets, pageHref, relativeTime } from '$lib/ui';
+  import type { LiveEvent, Visitor } from '#lib/api.ts';
+  import { activeVisitorCount, countryLabel, flagEmoji, minuteBuckets, pageHref, relativeTime } from '#lib/ui.ts';
 
   let {
     events,

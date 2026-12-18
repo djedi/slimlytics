@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { env } from '$env/dynamic/public';
+  import { PUBLIC_API_BASE_URL } from '$app/env/public';
   import { KeyRound, LogOut, Search, ShieldAlert, ShieldCheck, Trash2, UserCheck, UserX, X } from '@lucide/svelte';
   import {
     ApiClient,
@@ -12,13 +12,13 @@
     type AdminUser,
     type AdminUserDetail,
     type User
-  } from '$lib/api';
-  import { getPasskey, passkeyErrorMessage } from '$lib/webauthn';
-  import { auditLabel, describeUserAgent, formatDate, formatDateTime } from '$lib/account';
-  import ConsoleBar from '$lib/components/account/ConsoleBar.svelte';
+  } from '#lib/api.ts';
+  import { getPasskey, passkeyErrorMessage } from '#lib/webauthn.ts';
+  import { auditLabel, describeUserAgent, formatDate, formatDateTime } from '#lib/account.ts';
+  import ConsoleBar from '#lib/components/account/ConsoleBar.svelte';
 
   const PAGE_SIZE = 50;
-  const api = new ApiClient(env.PUBLIC_API_BASE_URL || '/api', fetch, false);
+  const api = new ApiClient(PUBLIC_API_BASE_URL || '/api', fetch, false);
   api.onUnauthorized = () => {
     api.forgetSession();
     void goto('/login');

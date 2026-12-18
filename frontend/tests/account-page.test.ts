@@ -2,7 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/sv
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import Page from '../src/routes/account/+page.svelte';
 
-vi.mock('$env/dynamic/public', () => ({ env: {} }));
+vi.mock('$app/env/public', () => ({ PUBLIC_API_BASE_URL: undefined, PUBLIC_DEMO_MODE: undefined }));
 vi.mock('$app/navigation', () => ({ goto: vi.fn(() => Promise.resolve()) }));
 
 const unlimited = { id: 'unlimited', name: 'Unlimited', sites: null, dailyPageViews: null, monthlyPriceCents: 0, annualPriceCents: 0, currency: 'usd' };

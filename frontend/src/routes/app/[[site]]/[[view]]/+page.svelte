@@ -2,7 +2,7 @@
   import { onDestroy, onMount, untrack } from 'svelte';
   import { goto, replaceState } from '$app/navigation';
   import { page } from '$app/state';
-  import { env } from '$env/dynamic/public';
+  import { PUBLIC_API_BASE_URL, PUBLIC_DEMO_MODE } from '$app/env/public';
   import {
     Activity,
     ArrowRight,
@@ -73,8 +73,8 @@
     type BillingStatus,
     type Site,
     type Visitor
-  } from '$lib/api';
-  import { applyTheme, compactNumber, duration, flagEmoji, formatRate, ignoreVisitsLinks, portfolioTotals, sparklinePoints, type Theme } from '$lib/ui';
+  } from '#lib/api.ts';
+  import { applyTheme, compactNumber, duration, flagEmoji, formatRate, ignoreVisitsLinks, portfolioTotals, sparklinePoints, type Theme } from '#lib/ui.ts';
   import {
     DEFAULT_RANGE,
     appHref,
@@ -88,34 +88,34 @@
     rangeKey,
     type DateRange,
     type SiteView
-  } from '$lib/app-routes';
-  import ChangeBadge from '$lib/components/rollup/ChangeBadge.svelte';
-  import SiteCard from '$lib/components/rollup/SiteCard.svelte';
-  import { planAlert } from '$lib/billing';
-  import AntiAdblockSettingsPanel from '$lib/components/AntiAdblockSettings.svelte';
-  import ReportTable from '$lib/components/ReportTable.svelte';
-  import TrafficChart from '$lib/components/TrafficChart.svelte';
-  import DateRangePicker from '$lib/components/DateRangePicker.svelte';
-  import TrafficViewSwitch from '$lib/components/TrafficViewSwitch.svelte';
+  } from '#lib/app-routes.ts';
+  import ChangeBadge from '#lib/components/rollup/ChangeBadge.svelte';
+  import SiteCard from '#lib/components/rollup/SiteCard.svelte';
+  import { planAlert } from '#lib/billing.ts';
+  import AntiAdblockSettingsPanel from '#lib/components/AntiAdblockSettings.svelte';
+  import ReportTable from '#lib/components/ReportTable.svelte';
+  import TrafficChart from '#lib/components/TrafficChart.svelte';
+  import DateRangePicker from '#lib/components/DateRangePicker.svelte';
+  import TrafficViewSwitch from '#lib/components/TrafficViewSwitch.svelte';
   import {
     BOT_REASON_LABELS,
     TRAFFIC_VIEW_NOTICE,
     loadTrafficView,
     saveTrafficView,
     type TrafficView
-  } from '$lib/traffic-view';
-  import InsightsView from '$lib/components/insights/InsightsView.svelte';
-  import SearchConsoleView from '$lib/components/SearchConsoleView.svelte';
-  import BingWebmasterView from '$lib/components/BingWebmasterView.svelte';
-  import type { IconDimension } from '$lib/components/DimensionIcon.svelte';
-  import SiteIcon from '$lib/components/SiteIcon.svelte';
-  import SiteIconSettingsCard from '$lib/components/SiteIconSettings.svelte';
-  import SpyView, { type StreamState } from '$lib/components/spy/SpyView.svelte';
-  import VisitorDrawer from '$lib/components/spy/VisitorDrawer.svelte';
+  } from '#lib/traffic-view.ts';
+  import InsightsView from '#lib/components/insights/InsightsView.svelte';
+  import SearchConsoleView from '#lib/components/SearchConsoleView.svelte';
+  import BingWebmasterView from '#lib/components/BingWebmasterView.svelte';
+  import type { IconDimension } from '#lib/components/DimensionIcon.svelte';
+  import SiteIcon from '#lib/components/SiteIcon.svelte';
+  import SiteIconSettingsCard from '#lib/components/SiteIconSettings.svelte';
+  import SpyView, { type StreamState } from '#lib/components/spy/SpyView.svelte';
+  import VisitorDrawer from '#lib/components/spy/VisitorDrawer.svelte';
 
   type View = 'rollup' | SiteView;
-  const demo = env.PUBLIC_DEMO_MODE === 'true';
-  const apiBase = env.PUBLIC_API_BASE_URL || '/api';
+  const demo = PUBLIC_DEMO_MODE === 'true';
+  const apiBase = PUBLIC_API_BASE_URL || '/api';
   const api = new ApiClient(apiBase, fetch, demo);
   // An expired or revoked session must clear the stored token, or /login would bounce straight back here.
   api.onUnauthorized = () => {
@@ -438,7 +438,7 @@
   function changeRange(next: DateRange) {
     // A comparison the new period does not offer falls back to the previous period.
     const compare = compareOptions(next.period).some((option) => option.value === next.compare) ? next.compare : 'previous';
-    void goto(appHref(site?.id, site ? (view as SiteView) : null, { ...next, compare }), { keepFocus: true });
+    void goto(appHref(site?.id, site ? (view as SiteView) : null, { ...next, compare }), { reset: false });
   }
 
   async function logout() {

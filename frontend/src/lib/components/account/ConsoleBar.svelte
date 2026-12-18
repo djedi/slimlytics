@@ -1,5 +1,5 @@
 <script lang="ts">
-  import '$lib/console.css';
+  import '#lib/console.css';
 
   let { current, isAdmin = false }: { current: 'account' | 'admin'; isAdmin?: boolean } = $props();
 </script>

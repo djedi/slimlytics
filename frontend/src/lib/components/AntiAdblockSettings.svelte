@@ -1,13 +1,13 @@
 <script lang="ts">
   import { untrack } from 'svelte';
-  import type { AntiAdblockServer, AntiAdblockSettings, Site } from '$lib/api';
+  import type { AntiAdblockServer, AntiAdblockSettings, Site } from '#lib/api.ts';
   import {
     antiAdblockSnippet,
     proxyConfig,
     proxyTestLinks,
     validAntiAdblockPath,
     type AntiAdblockConfig
-  } from '$lib/anti-adblock';
+  } from '#lib/anti-adblock.ts';
 
   let { site, analyticsOrigin, save }: {
     site: Site;
