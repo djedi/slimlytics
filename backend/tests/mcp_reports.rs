@@ -2279,8 +2279,51 @@ async fn events_break_down_by_name_and_property_and_conversions_by_channel() {
             Some("signup"),
             None,
         ),
+        // e also comes from Google, but lands on /blog/ from a tagged campaign link.
+        Ev {
+            referrer_host: Some("www.google.com"),
+            utm_campaign: Some("fall"),
+            ..ev("2026-10-07T14:00:00Z", "e", "/blog/", None, None)
+        },
+        ev(
+            "2026-10-07T14:05:00Z",
+            "e",
+            "/signup/",
+            Some("signup"),
+            None,
+        ),
     ])
     .await;
+
+    // Property values filter both tools.
+    let compare_clicks = h
+        .call(
+            "analytics_summary",
+            range(json!({"propertyKey":"cluster",
+                         "filters":[{"dimension":"event_property","op":"eq","value":"compare"}]})),
+        )
+        .await;
+    assert_eq!(
+        compare_clicks["metrics"]["customEvents"]["current"], 1,
+        "{compare_clicks}"
+    );
+    assert_eq!(compare_clicks["propertyKey"], "cluster");
+    let by_page = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"event_name","propertyKey":"cluster",
+                         "filters":[{"dimension":"event_property","op":"in","value":["templates"]}]})),
+        )
+        .await;
+    assert_eq!(by_page["rows"][0]["value"], "signup_cta_click", "{by_page}");
+    assert_eq!(by_page["rows"].as_array().unwrap().len(), 1);
+    let unkeyed = h
+        .call_raw(
+            "analytics_summary",
+            range(json!({"filters":[{"dimension":"event_property","op":"eq","value":"compare"}]})),
+        )
+        .await;
+    assert!(unkeyed.to_string().contains("propertyKey"), "{unkeyed}");
 
     // A goal's conversions by first-touch channel and landing page.
     let created = h
@@ -2316,18 +2359,26 @@ async fn events_break_down_by_name_and_property_and_conversions_by_channel() {
     };
     assert_eq!(
         pick("topChannels", "channel"),
-        vec![("Organic Search".into(), 3, 2), ("Email".into(), 1, 1)],
+        vec![("Organic Search".into(), 4, 3), ("Email".into(), 1, 1)],
         "{report}"
     );
     assert_eq!(
         pick("topLandingPages", "landingPage"),
-        vec![("/compare/ynab/".into(), 3, 2), ("/pricing/".into(), 1, 1)]
+        vec![
+            ("/compare/ynab/".into(), 3, 2),
+            ("/blog/".into(), 1, 1),
+            ("/pricing/".into(), 1, 1)
+        ]
     );
     assert_eq!(
         pick("topSources", "source"),
-        vec![("www.google.com".into(), 3, 2), ("newsletter".into(), 1, 1)]
+        vec![
+            ("www.google.com".into(), 3, 2),
+            ("newsletter".into(), 1, 1),
+            ("www.google.com".into(), 1, 1)
+        ]
     );
     let recent = report["recentConversions"].as_array().unwrap();
-    assert_eq!(recent[0]["channel"], "Email", "{report}");
-    assert_eq!(recent[0]["landingPage"], "/pricing/");
+    assert_eq!(recent[0]["channel"], "Organic Search", "{report}");
+    assert_eq!(recent[0]["landingPage"], "/blog/");
 }

@@ -6296,6 +6296,7 @@ async fn mcp_analytics_summary(
           },
           "topPages":top_pages,
           "filters":describe_filters(&filters),
+          "propertyKey":(!property_key.is_empty()).then_some(&property_key),
           "definitions":{
             "filters":"Only events matching every filter are counted, in both periods; sessions, bounce rate and duration are computed from those events. With an entry_page, exit_page, entry_source or entry_channel filter, a session that has a matching page view bounces only if it had one page view in the whole range.",
             "pageViews":"Human page view events; dimension_report rows for the same dates, filters and stored events sum to it when not truncated.",
@@ -6569,9 +6570,10 @@ async fn mcp_dimension_report(
           "dimension":dimension,
           "secondaryDimension":secondary.map(|dimension| dimension.name),
           "filters":describe_filters(&filters),
+          "propertyKey":(!property_key.is_empty()).then_some(&property_key),
           "rows":rows,"truncated":truncated,
           "definitions":{
-            "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates, filters and stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls).",
+            "views":if events { "Not returned: event rows count custom events in events, ranked by that count." } else { "Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates, filters and stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls)." },
             "truncated":"True when more rows exist than limit returned. Raise limit (at most 500, or 9175 with a time dimension) or add filters to see more.",
             "secondary":"With secondaryDimension, each row is one pair of values; views and visitors count that pair.",
             "filters":if events { "Only custom events matching every filter are counted." } else { "Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series)." },
@@ -6581,7 +6583,7 @@ async fn mcp_dimension_report(
             "channel":"channel classifies each page view by its UTM source and medium and its referrer: Internal (navigation within the site), AI Assistants (chatgpt.com, perplexity.ai, claude.ai, gemini.google.com, copilot.microsoft.com and others), Paid Search, Paid Social and Paid Other (a paid utm_medium such as cpc), Email, Organic Search, Organic Social, Direct, Other Campaign (UTM tags without a recognisable source) and Referral. entry_channel is the channel of the session's first page view within the requested dates: use it for acquisition (a session that began before the range is judged by its first page view in the range). source_name names known platforms (Google for www.google.com and utm_source=google) and otherwise shows the source.",
             "internal":"referrer and source group referrals from the site's own domain, its subdomains, and its configured internal domains as (internal): navigation within the site, not an outside source.",
             "entryPage":"entry_page and exit_page are the first and last page viewed in the event's session within the requested dates, and entry_source the source of that first page view (the session's acquisition source: combine entry_page with entry_source, not source, to see where landings came from). With entry_page, views are all page views of sessions that started on that page, sessions count those sessions, and bounceRate is the percent of them with one page view. Sessions without page views have no entry page and are not counted.",
-            "bounceRate":"Present when an entry_page, exit_page, entry_source or entry_channel dimension or filter is used: percent of the row's sessions with a matching page view that had exactly one page view in the range.",
+            "bounceRate":if events { "Present with a session dimension or filter: percent of the row's sessions, among those with a page view in the range, that had exactly one page view." } else { "Present when an entry_page, exit_page, entry_source or entry_channel dimension or filter is used: percent of the row's sessions with a matching page view that had exactly one page view in the range." },
             "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00 with the UTC offset, so the hour repeated when clocks fall back stays separate) bucket by the site's timezone. The primary dimension decides the order: a time dimension lists rows in time order; any other ranks rows by views here, and by clicks then impressions in search_console_report. date as the primary dimension without a secondaryDimension lists every day of the range, with zeros for days without human events; as a secondaryDimension only days with matching page views appear."
           },
           "evidence":{
@@ -7581,7 +7583,7 @@ async fn conversions_report(
                FROM events WHERE site_id=$1 AND occurred_at < $3 \
                  AND traffic_class='human' \
                  AND visitor_id IN (SELECT visitor_id FROM conv) \
-               ORDER BY visitor_id,occurred_at)"
+               ORDER BY visitor_id,occurred_at,id)"
         )
     };
     let first_touch_sources = first_touch(CHANNEL_SQL_AT_4);
