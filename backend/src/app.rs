@@ -6372,15 +6372,15 @@ async fn mcp_dimension_report(
             "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates, filters and stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls).",
             "truncated":"True when more rows exist than limit returned. Raise limit (at most 500, or 9175 with a time dimension) or add filters to see more.",
             "secondary":"With secondaryDimension, each row is one pair of values; views and visitors count that pair.",
-            "filters":"Only page views matching every filter are counted.",
-            "visitors":"Distinct visitors with a human page view in the row; a visitor can appear in several rows.",
-            "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so they match a one-day summary, and a bucket can have visitors but no views.",
-            "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00 with the UTC offset, so the hour repeated when clocks fall back stays separate) bucket by the site's timezone. The primary dimension decides the order: a time dimension lists rows in time order, any other ranks them by views (in search_console_report too). date as the primary dimension without a secondaryDimension lists every day of the range, with zeros for days without human events; as a secondaryDimension only days with matching page views appear."
+            "filters":"Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series).",
+            "visitors":"Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows.",
+            "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary, and a bucket can have visitors but no views.",
+            "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00 with the UTC offset, so the hour repeated when clocks fall back stays separate) bucket by the site's timezone. The primary dimension decides the order: a time dimension lists rows in time order; any other ranks rows by views here, and by clicks then impressions in search_console_report. date as the primary dimension without a secondaryDimension lists every day of the range, with zeros for days without human events; as a secondaryDimension only days with matching page views appear."
           },
           "evidence":{
             "source":"Slimlytics event store",
             "trafficClass":"human",
-            "eventName":"pageview",
+            "eventName":if series { "pageview for views; all human events for visitors and sessions" } else { "pageview" },
             "dateBoundary":"site-local inclusive dates",
             "freshnessField":"dataThrough"
           }
