@@ -2956,7 +2956,8 @@ async fn report(
     } else {
         ""
     };
-    let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' {extra_filter} GROUP BY 1 ORDER BY views DESC LIMIT $4");
+    // Page views only, so a report's rows sum to the overview's page views.
+    let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND event_name='pageview' {extra_filter} GROUP BY 1 ORDER BY views DESC LIMIT $4");
     Ok(Json(
         sqlx::query_as(&q.traffic.apply(&sql))
             .bind(site)
@@ -5998,11 +5999,7 @@ async fn mcp_analytics_summary(
     .bind(end)
     .fetch_all(&state.pool)
     .await?;
-    let data_through: Option<DateTime<Utc>> =
-        sqlx::query_scalar("SELECT max(received_at) FROM events WHERE site_id=$1")
-            .bind(site)
-            .fetch_one(&state.pool)
-            .await?;
+    let data_through = data_through(&state.pool, site).await?;
     Ok((
         site,
         json!({
@@ -6018,6 +6015,8 @@ async fn mcp_analytics_summary(
           },
           "topPages":top_pages,
           "definitions":{
+            "pageViews":"Human page view events; dimension_report rows for the same dates sum to it.",
+            "customEvents":"Human events other than page views.",
             "visitor":"Distinct site-scoped rotating visitor identifier among human-classified events.",
             "session":"Distinct 30-minute-window session identifier among human-classified events.",
             "bounceRate":"Percent of human sessions with exactly one page view.",
@@ -6031,6 +6030,16 @@ async fn mcp_analytics_summary(
           }
         }),
     ))
+}
+
+/// When the newest stored event for a site arrived: the freshness every event report states.
+async fn data_through(pool: &PgPool, site: Uuid) -> Result<Option<DateTime<Utc>>, ApiError> {
+    Ok(
+        sqlx::query_scalar("SELECT max(received_at) FROM events WHERE site_id=$1")
+            .bind(site)
+            .fetch_one(pool)
+            .await?,
+    )
 }
 
 async fn mcp_dimension_report(
@@ -6062,12 +6071,13 @@ async fn mcp_dimension_report(
         .and_then(Value::as_i64)
         .unwrap_or(100)
         .clamp(1, 500);
+    // Page views only, like analytics_summary's pageViews and topPages, so rows reconcile.
     let sql = format!(
         "SELECT {column}::text value,count(*)::bigint views,
          count(DISTINCT visitor_id)::bigint visitors
          FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-           AND traffic_class='human'
-         GROUP BY 1 ORDER BY views DESC LIMIT $4"
+           AND traffic_class='human' AND event_name='pageview'
+         GROUP BY 1 ORDER BY views DESC,value LIMIT $4"
     );
     let rows: Vec<ReportRow> = sqlx::query_as(&sql)
         .bind(site)
@@ -6076,12 +6086,24 @@ async fn mcp_dimension_report(
         .bind(limit)
         .fetch_all(&state.pool)
         .await?;
+    let data_through = data_through(&state.pool, site).await?;
     Ok((
         site,
         json!({
           "siteId":site,"from":from,"to":to,"timezone":timezone,
-          "generatedAt":Utc::now(),"dimension":dimension,"rows":rows,
-          "evidence":{"source":"Slimlytics event store","trafficClass":"human"}
+          "generatedAt":Utc::now(),"dataThrough":data_through,
+          "dimension":dimension,"rows":rows,
+          "definitions":{
+            "views":"Human page views in the row; rows sum to analytics_summary pageViews for the same dates.",
+            "visitors":"Distinct visitors with a human page view in the row; a visitor can appear in several rows."
+          },
+          "evidence":{
+            "source":"Slimlytics event store",
+            "trafficClass":"human",
+            "eventName":"pageview",
+            "dateBoundary":"site-local inclusive dates",
+            "freshnessField":"dataThrough"
+          }
         }),
     ))
 }
