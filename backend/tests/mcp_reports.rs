@@ -1554,3 +1554,26 @@ async fn dimension_report_returns_a_time_series_in_the_site_timezone() {
         .await;
     assert_eq!(cut["truncated"], true, "{cut}");
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn time_buckets_follow_summer_time_for_zone_names_postgres_reads_as_abbreviations() {
+    let h = harness_with(plain_state, "CET").await;
+    // 22:30 UTC on 1 July is 00:30 on 2 July in CET summer time (UTC+2).
+    h.insert(&[Ev {
+        at: "2026-07-01T22:30:00Z",
+        visitor: "a",
+        path: "/",
+        ..Default::default()
+    }])
+    .await;
+    let report = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-07-02","to":"2026-07-02","dimension":"date"}),
+        )
+        .await;
+    assert_eq!(report["rows"].as_array().unwrap().len(), 1, "{report}");
+    assert_eq!(report["rows"][0]["value"], "2026-07-02");
+    assert_eq!(report["rows"][0]["views"], 1);
+}

@@ -35,7 +35,7 @@ use crate::{
     privacy::sanitize_url,
     report_query::{
         bind_all, conditions as filter_conditions, describe as describe_filters,
-        find as find_dimension, names as dimension_names, parse_filters, Bind as FilterBind,
+        find as find_dimension, names as dimension_names, parse_filters, sql_timezone, Bind as FilterBind,
         Dimension as ReportDimension, Filter as ReportFilter, EVENT_DIMENSIONS, MAX_FILTERS,
         MAX_VALUES as MAX_FILTER_VALUES, MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH,
         MAX_TIME_ROWS, OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
@@ -6070,7 +6070,7 @@ async fn mcp_analytics_summary(
                 .bind(site)
                 .bind(from)
                 .bind(to)
-                .bind(&timezone),
+                .bind(sql_timezone(&timezone)),
             &binds,
         )
         .fetch_one(&state.pool)
@@ -6092,7 +6092,7 @@ async fn mcp_analytics_summary(
             .bind(site)
             .bind(start)
             .bind(end)
-            .bind(&timezone),
+            .bind(sql_timezone(&timezone)),
         &binds,
     )
     .fetch_one(&state.pool)
@@ -6107,7 +6107,7 @@ async fn mcp_analytics_summary(
             .bind(site)
             .bind(start)
             .bind(end)
-            .bind(&timezone),
+            .bind(sql_timezone(&timezone)),
         &binds,
     )
     .fetch_all(&state.pool)
@@ -6324,7 +6324,7 @@ async fn mcp_dimension_report(
             .bind(site)
             .bind(start)
             .bind(end)
-            .bind(&timezone),
+            .bind(sql_timezone(&timezone)),
         &binds,
     )
     .bind(fetch_limit)
@@ -6374,8 +6374,8 @@ async fn mcp_dimension_report(
             "secondary":"With secondaryDimension, each row is one pair of values; views and visitors count that pair.",
             "filters":"Only page views matching every filter are counted.",
             "visitors":"Distinct visitors with a human page view in the row; a visitor can appear in several rows.",
-            "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so they match a one-day summary.",
-            "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00 with the UTC offset, so the hour repeated when clocks fall back stays separate) bucket by the site's timezone. As the primary dimension they list in time order, and date without a secondaryDimension lists every day of the range with zeros for days without page views; as a secondaryDimension rows keep ranking by views and only days with page views appear."
+            "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so they match a one-day summary, and a bucket can have visitors but no views.",
+            "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00 with the UTC offset, so the hour repeated when clocks fall back stays separate) bucket by the site's timezone. The primary dimension decides the order: a time dimension lists rows in time order, any other ranks them by views (in search_console_report too). date as the primary dimension without a secondaryDimension lists every day of the range, with zeros for days without human events; as a secondaryDimension only days with matching page views appear."
           },
           "evidence":{
             "source":"Slimlytics event store",

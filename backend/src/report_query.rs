@@ -139,6 +139,19 @@ pub const SEARCH_CONSOLE_DIMENSIONS: &[Dimension] = &[
     },
 ];
 
+/// The zone name to give PostgreSQL's `AT TIME ZONE` for a site timezone. A few IANA zones
+/// share their name with an abbreviation PostgreSQL resolves first as a fixed offset (CET is
+/// always UTC+1 there, though the zone observes summer time), so those use a region zone
+/// with the same rules.
+pub fn sql_timezone(name: &str) -> &str {
+    match name {
+        "CET" | "MET" => "Europe/Brussels",
+        "EET" => "Europe/Athens",
+        "WET" => "Europe/Lisbon",
+        other => other,
+    }
+}
+
 pub fn find(dimensions: &'static [Dimension], name: &str) -> Option<&'static Dimension> {
     dimensions.iter().find(|dimension| dimension.name == name)
 }
