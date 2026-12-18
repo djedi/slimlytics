@@ -1,11 +1,11 @@
 use argon2::{
-    password_hash::{rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString},
+    password_hash::{phc::PasswordHash, PasswordHasher, PasswordVerifier},
     Argon2,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
 use chrono::Utc;
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
-use rand::{rngs::OsRng as TokenRng, RngCore};
+use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -30,9 +30,10 @@ pub struct Claims {
 }
 
 pub fn hash_password(password: &str) -> Result<String, AuthError> {
-    let salt = SaltString::generate(&mut OsRng);
+    // Argon2id v19 with the crate defaults (m=19456, t=2, p=1) and a random 16-byte salt from
+    // the OS RNG, encoded as a PHC string: the same parameters and format as stored hashes.
     Argon2::default()
-        .hash_password(password.as_bytes(), &salt)
+        .hash_password(password.as_bytes())
         .map(|value| value.to_string())
         .map_err(|_| AuthError::Password)
 }
@@ -101,14 +102,14 @@ fn sign(
             exp: (now + ttl_seconds) as usize,
             sid,
         },
-        &EncodingKey::from_secret(secret.as_bytes()),
+        &EncodingKey::from_secret(secret.as_bytes())?,
     )?)
 }
 
 pub fn verify_token(token: &str, secret: &str) -> Result<Claims, AuthError> {
     Ok(decode::<Claims>(
         token,
-        &DecodingKey::from_secret(secret.as_bytes()),
+        &DecodingKey::from_secret(secret.as_bytes())?,
         &Validation::default(),
     )?
     .claims)
@@ -116,14 +117,14 @@ pub fn verify_token(token: &str, secret: &str) -> Result<Claims, AuthError> {
 
 pub fn generate_api_token() -> String {
     let mut bytes = [0_u8; 32];
-    TokenRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     format!("slyt_{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 
 /// An opaque refresh token. Only its SHA-256 hash (see [`hash_api_token`]) is stored.
 pub fn generate_refresh_token() -> String {
     let mut bytes = [0_u8; 32];
-    TokenRng.fill_bytes(&mut bytes);
+    UnwrapErr(SysRng).fill_bytes(&mut bytes);
     format!("slrt_{}", URL_SAFE_NO_PAD.encode(bytes))
 }
 

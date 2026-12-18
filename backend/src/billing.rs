@@ -9,7 +9,7 @@
 //!   Checkout, the Customer Portal, and webhook sync. Stripe prices are referenced by lookup
 //!   key, so the same plan file works in a sandbox and in live mode.
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::Sha256;

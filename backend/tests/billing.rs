@@ -5,7 +5,7 @@ use axum::{
     routing::{get, post},
     Form, Json, Router,
 };
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use slimlytics_backend::billing::{default_plans, BillingConfig, StripeConfig};

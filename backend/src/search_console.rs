@@ -4,7 +4,7 @@ use aes_gcm::{
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use chrono::{DateTime, Duration, NaiveDate, Utc};
-use rand::{rngs::OsRng, RngCore};
+use rand::{rand_core::UnwrapErr, rngs::SysRng, Rng};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -27,7 +27,7 @@ pub struct SearchConsoleConfig {
 
 pub fn oauth_state() -> String {
     let mut value = [0_u8; 32];
-    OsRng.fill_bytes(&mut value);
+    UnwrapErr(SysRng).fill_bytes(&mut value);
     URL_SAFE_NO_PAD.encode(value)
 }
 
@@ -55,9 +55,9 @@ pub fn authorization_url(config: &SearchConsoleConfig, state: &str) -> String {
 pub fn encrypt_token(key: &[u8; 32], token: &str) -> Result<String, &'static str> {
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "invalid encryption key")?;
     let mut nonce = [0_u8; 12];
-    OsRng.fill_bytes(&mut nonce);
+    UnwrapErr(SysRng).fill_bytes(&mut nonce);
     let ciphertext = cipher
-        .encrypt(Nonce::from_slice(&nonce), token.as_bytes())
+        .encrypt(&Nonce::from(nonce), token.as_bytes())
         .map_err(|_| "token encryption failed")?;
     let mut payload = nonce.to_vec();
     payload.extend(ciphertext);
@@ -72,8 +72,9 @@ pub fn decrypt_token(key: &[u8; 32], encrypted: &str) -> Result<String, &'static
         return Err("invalid encrypted token");
     }
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| "invalid encryption key")?;
+    let nonce = Nonce::try_from(&payload[..12]).map_err(|_| "invalid encrypted token")?;
     let plaintext = cipher
-        .decrypt(Nonce::from_slice(&payload[..12]), &payload[12..])
+        .decrypt(&nonce, &payload[12..])
         .map_err(|_| "token decryption failed")?;
     String::from_utf8(plaintext).map_err(|_| "invalid token encoding")
 }

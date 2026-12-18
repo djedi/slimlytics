@@ -1,0 +1,113 @@
+{
+  "discoverable_credential": {
+    "extensions": {
+      "appid": null,
+      "hmac_get_secret": null
+    },
+    "id": "YZkPqxl51tGeGJpH1IcBbsyZrPXVmPCi_Wdjf9OGKgM",
+    "rawId": "YZkPqxl51tGeGJpH1IcBbsyZrPXVmPCi_Wdjf9OGKgM",
+    "response": {
+      "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAQ",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoicWg5NV9JYWhnRGpoOWVNMnNBRzVCdUNRRlJUNHMyNkpiWW1FR2Y1U2RPbyIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6ODA4MC8iLCJ0b2tlbkJpbmRpbmciOm51bGx9",
+      "signature": "MEQCIHT-Ag8UM2kPDDa5xFoABJowsWFiTbdQ4IkVjryV8VJgAiBpgOScvpEpp6eg_1c2CKBOLeQImGQnfI3siL4WoPPRkA",
+      "userHandle": "ERERESIiQzOERFVVVVVVVQ"
+    },
+    "type": "public-key"
+  },
+  "discoverable_state": {
+    "ast": {
+      "allow_backup_eligible_upgrade": false,
+      "appid": null,
+      "challenge": "qh95_IahgDjh9eM2sAG5BuCQFRT4s26JbYmEGf5SdOo",
+      "credentials": [],
+      "policy": "required"
+    }
+  },
+  "passkey": {
+    "cred": {
+      "attestation": {
+        "data": "Self_",
+        "metadata": "None"
+      },
+      "attestation_format": "packed",
+      "backup_eligible": false,
+      "backup_state": false,
+      "counter": 0,
+      "cred": {
+        "key": {
+          "EC_EC2": {
+            "curve": "SECP256R1",
+            "x": "x2SaXhZF27Nodnx4497QVdo6ObME5tc4RxwZfR7tFE0",
+            "y": "nq8NRtuxLw1SSPmdGYoxuOqNBLDgsnQmzzRNNgvhCPE"
+          }
+        },
+        "type_": "ES256"
+      },
+      "cred_id": "YZkPqxl51tGeGJpH1IcBbsyZrPXVmPCi_Wdjf9OGKgM",
+      "extensions": {
+        "appid": "NotRequested",
+        "cred_props": "Ignored",
+        "cred_protect": "Ignored",
+        "hmac_create_secret": "NotRequested"
+      },
+      "registration_policy": "required",
+      "transports": null,
+      "user_verified": true
+    }
+  },
+  "passkey_auth_credential": {
+    "extensions": {
+      "appid": null,
+      "hmac_get_secret": null
+    },
+    "id": "YZkPqxl51tGeGJpH1IcBbsyZrPXVmPCi_Wdjf9OGKgM",
+    "rawId": "YZkPqxl51tGeGJpH1IcBbsyZrPXVmPCi_Wdjf9OGKgM",
+    "response": {
+      "authenticatorData": "SZYN5YgOjGh0NBcPZHZgW4_krrmihjLHmVzzuoMdl2MFAAAAAg",
+      "clientDataJSON": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiNzVvNFpGeHR3aDcwRGU2em50ZHF5OXRyZGpfQjBoU0RuRFRLckJtbWdldyIsIm9yaWdpbiI6Imh0dHA6Ly9sb2NhbGhvc3Q6ODA4MC8iLCJ0b2tlbkJpbmRpbmciOm51bGx9",
+      "signature": "MEUCIQCdCOVQV-k9rSWhg7puGR1MMJz2KndFOsSTSYSo6MHwNAIgUNia4OEqkFIJUoGcR6pRXJyI_zQQDdtTb1RZyJ-dOvM",
+      "userHandle": null
+    },
+    "type": "public-key"
+  },
+  "passkey_auth_state": {
+    "ast": {
+      "allow_backup_eligible_upgrade": true,
+      "appid": null,
+      "challenge": "75o4ZFxtwh70De6zntdqy9trdj_B0hSDnDTKrBmmgew",
+      "credentials": [
+        {
+          "attestation": {
+            "data": "Self_",
+            "metadata": "None"
+          },
+          "attestation_format": "packed",
+          "backup_eligible": false,
+          "backup_state": false,
+          "counter": 0,
+          "cred": {
+            "key": {
+              "EC_EC2": {
+                "curve": "SECP256R1",
+                "x": "x2SaXhZF27Nodnx4497QVdo6ObME5tc4RxwZfR7tFE0",
+                "y": "nq8NRtuxLw1SSPmdGYoxuOqNBLDgsnQmzzRNNgvhCPE"
+              }
+            },
+            "type_": "ES256"
+          },
+          "cred_id": "YZkPqxl51tGeGJpH1IcBbsyZrPXVmPCi_Wdjf9OGKgM",
+          "extensions": {
+            "appid": "NotRequested",
+            "cred_props": "Ignored",
+            "cred_protect": "Ignored",
+            "hmac_create_secret": "NotRequested"
+          },
+          "registration_policy": "required",
+          "transports": null,
+          "user_verified": true
+        }
+      ],
+      "policy": "required"
+    }
+  }
+}
