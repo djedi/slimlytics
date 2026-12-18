@@ -1645,9 +1645,8 @@ async fn entry_and_exit_pages_describe_sessions() {
         .call(
             "dimension_report",
             range(
-                json!({"dimension":"entry_page","secondaryDimension":"source",
-                         "filters":[{"dimension":"entry_page","op":"eq","value":"/blog/"},
-                                    {"dimension":"page","op":"eq","value":"/blog/"}]}),
+                json!({"dimension":"entry_page","secondaryDimension":"entry_source",
+                         "filters":[{"dimension":"entry_page","op":"eq","value":"/blog/"}]}),
             ),
         )
         .await;
@@ -1659,15 +1658,16 @@ async fn entry_and_exit_pages_describe_sessions() {
             (
                 row["value"].as_str().unwrap().to_owned(),
                 row["secondary"].as_str().unwrap().to_owned(),
-                row["sessions"].as_i64().unwrap(),
+                row["views"].as_i64().unwrap(),
             )
         })
         .collect();
     assert_eq!(
         pairs,
+        // The newsletter session's later /signup/ view stays with its landing source.
         vec![
-            ("/blog/".into(), "google".into(), 1),
-            ("/blog/".into(), "newsletter".into(), 1)
+            ("/blog/".into(), "newsletter".into(), 2),
+            ("/blog/".into(), "google".into(), 1)
         ],
         "{by_source}"
     );
@@ -1680,6 +1680,21 @@ async fn entry_and_exit_pages_describe_sessions() {
     assert_eq!(landed["metrics"]["pageViews"]["current"], 3, "{landed}");
     assert_eq!(landed["metrics"]["sessions"]["current"], 2);
     assert_eq!(landed["metrics"]["customEvents"]["current"], 1);
+
+    // Bounce counts whole sessions under a session filter, in both tools.
+    let both = json!([{"dimension":"entry_page","op":"eq","value":"/blog/"},
+                      {"dimension":"page","op":"eq","value":"/blog/"}]);
+    let summary = h
+        .call("analytics_summary", range(json!({"filters":both})))
+        .await;
+    assert_eq!(summary["metrics"]["bounceRate"], 50.0, "{summary}");
+    let report = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"entry_page","filters":both})),
+        )
+        .await;
+    assert_eq!(report["rows"][0]["bounceRate"], 50.0, "{report}");
 
     // Plain reports carry no bounce rate.
     let pages = h

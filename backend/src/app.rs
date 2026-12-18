@@ -5755,7 +5755,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"dimension_report",
-        "description":"Rank page views, visitors and sessions by a dimension (including entry_page and exit_page, the first and last page of each session, with bounceRate) for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
+        "description":"Rank page views, visitors and sessions by a dimension (including entry_page, exit_page and entry_source: each session's first and last page and its landing source, with bounceRate) for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
         "inputSchema":{
           "type":"object","required":["siteId","from","to","dimension"],"additionalProperties":false,
           "properties":{
@@ -6016,21 +6016,27 @@ fn mcp_event_scope(
     let mut next = 5;
     let (conditions, binds) = filter_conditions(filters, &mut next);
     let source = if mcp_needs_sessions(filters, dimensions) {
-        "(SELECT ev.*,s.entry_page,s.exit_page,COALESCE(s.page_views,0) session_page_views
-          FROM events ev
-          LEFT JOIN (
-            SELECT session_id,
-              (array_agg(path ORDER BY occurred_at,id))[1] entry_page,
-              (array_agg(path ORDER BY occurred_at DESC,id DESC))[1] exit_page,
-              count(*) page_views
-            FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-              AND traffic_class='human' AND event_name='pageview'
-            GROUP BY session_id
-          ) s ON s.session_id=ev.session_id
-          WHERE ev.site_id=$1 AND ev.occurred_at >= $2 AND ev.occurred_at < $3
-            AND ev.traffic_class='human') events"
+        // The session's landing source uses the same definition as the source dimension.
+        let source = find_dimension(EVENT_DIMENSIONS, "source").map_or("NULL", |d| d.sql);
+        format!(
+            "(SELECT ev.*,s.entry_page,s.exit_page,s.entry_source,
+                COALESCE(s.page_views,0) session_page_views
+              FROM events ev
+              LEFT JOIN (
+                SELECT session_id,
+                  (array_agg(path ORDER BY occurred_at,id))[1] entry_page,
+                  (array_agg(path ORDER BY occurred_at DESC,id DESC))[1] exit_page,
+                  (array_agg({source} ORDER BY occurred_at,id))[1] entry_source,
+                  count(*) page_views
+                FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
+                  AND traffic_class='human' AND event_name='pageview'
+                GROUP BY session_id
+              ) s ON s.session_id=ev.session_id
+              WHERE ev.site_id=$1 AND ev.occurred_at >= $2 AND ev.occurred_at < $3
+                AND ev.traffic_class='human') events"
+        )
     } else {
-        "events"
+        "events".to_owned()
     };
     (
         format!(
@@ -6088,6 +6094,13 @@ async fn mcp_analytics_summary(
     let filters = mcp_filters(EVENT_DIMENSIONS, arguments)?;
     let ((start, end, prior), timezone) = bounds(&state.pool, site, from, to).await?;
     let (scope, binds, _) = mcp_event_scope(&filters, &[]);
+    // With a session filter, a session's bounce counts all its page views in the range, not
+    // only those the filters keep, as dimension_report's bounceRate does.
+    let session_page_views = if mcp_needs_sessions(&filters, &[]) {
+        "max(session_page_views)"
+    } else {
+        "count(*) FILTER(WHERE event_name='pageview')"
+    };
     // Read before the counts, so every event up to dataThrough is counted.
     let data_through = data_through(&state.pool, site).await?;
     let counts_sql = format!(
@@ -6113,7 +6126,7 @@ async fn mcp_analytics_summary(
            COALESCE(100.0*count(*) FILTER(WHERE page_views=1)/NULLIF(count(*),0),0)::float8,
            COALESCE(avg(duration_seconds),0)::float8
          FROM (
-           SELECT session_id,count(*) FILTER(WHERE event_name='pageview') page_views,
+           SELECT session_id,{session_page_views} page_views,
              EXTRACT(EPOCH FROM max(occurred_at)-min(occurred_at)) duration_seconds
            {scope} GROUP BY session_id
          ) sessions WHERE page_views>0"
@@ -6421,8 +6434,8 @@ async fn mcp_dimension_report(
             "filters":"Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series).",
             "visitors":"Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows.",
             "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary, and a bucket can have visitors but no views.",
-            "entryPage":"entry_page and exit_page are the first and last page viewed in the event's session within the requested dates ((none) for sessions without page views). With entry_page, views are all page views of sessions that started on that page, sessions count those sessions, and bounceRate is the percent of them with one page view.",
-            "bounceRate":"Present when an entry_page or exit_page dimension or filter is used: percent of the row's sessions with exactly one page view.",
+            "entryPage":"entry_page and exit_page are the first and last page viewed in the event's session within the requested dates, and entry_source the source of that first page view (the session's acquisition source: combine entry_page with entry_source, not source, to see where landings came from). With entry_page, views are all page views of sessions that started on that page, sessions count those sessions, and bounceRate is the percent of them with one page view. Sessions without page views have no entry page and are not counted.",
+            "bounceRate":"Present when an entry_page, exit_page or entry_source dimension or filter is used: percent of the row's sessions with exactly one page view in the range.",
             "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00 with the UTC offset, so the hour repeated when clocks fall back stays separate) bucket by the site's timezone. The primary dimension decides the order: a time dimension lists rows in time order; any other ranks rows by views here, and by clicks then impressions in search_console_report. date as the primary dimension without a secondaryDimension lists every day of the range, with zeros for days without human events; as a secondaryDimension only days with matching page views appear."
           },
           "evidence":{
