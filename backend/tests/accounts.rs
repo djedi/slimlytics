@@ -16,7 +16,7 @@ use url::Url;
 use uuid::Uuid;
 use webauthn_authenticator_rs::{softpasskey::SoftPasskey, WebauthnAuthenticator};
 use webauthn_rs::prelude::{
-    Base64UrlSafeData, CreationChallengeResponse, PublicKeyCredential, RequestChallengeResponse,
+    CreationChallengeResponse, PublicKeyCredential, RequestChallengeResponse,
 };
 
 const PASSWORD: &str = "correct horse battery staple";
@@ -88,17 +88,12 @@ async fn register(router: &Router, email: &str) -> (Uuid, String, String) {
     (me["id"].as_str().unwrap().parse().unwrap(), token, refresh)
 }
 
-fn authenticator() -> WebauthnAuthenticator<SoftPasskey> {
-    WebauthnAuthenticator::new(SoftPasskey::new(true))
+fn authenticator() -> SoftPasskey {
+    SoftPasskey::new(true)
 }
 
 /// Adds a passkey through the API and returns its credential id.
-async fn add_passkey(
-    router: &Router,
-    token: &str,
-    auth: &mut WebauthnAuthenticator<SoftPasskey>,
-    body: Value,
-) -> Vec<u8> {
+async fn add_passkey(router: &Router, token: &str, auth: &mut SoftPasskey, body: Value) -> Vec<u8> {
     let (status, start) = call(
         router,
         "POST",
@@ -145,7 +140,7 @@ async fn add_passkey(
 /// so the soft authenticator is pointed at the known key and the user handle a real
 /// resident key would return is attached; neither is covered by the signature.
 fn sign(
-    auth: &mut WebauthnAuthenticator<SoftPasskey>,
+    auth: &mut SoftPasskey,
     options: Value,
     credential_id: &[u8],
     user: Option<Uuid>,
@@ -160,7 +155,7 @@ fn sign(
         .do_authentication(Url::parse(ORIGIN).unwrap(), options)
         .unwrap();
     if let Some(user) = user {
-        credential.response.user_handle = Some(Base64UrlSafeData::from(user.as_bytes().to_vec()));
+        credential.response.user_handle = Some(user.as_bytes().to_vec());
     }
     credential
 }
@@ -168,7 +163,7 @@ fn sign(
 async fn step_up(
     router: &Router,
     token: &str,
-    auth: &mut WebauthnAuthenticator<SoftPasskey>,
+    auth: &mut SoftPasskey,
     credential_id: &[u8],
 ) -> StatusCode {
     let (status, start) = call(router, "POST", "/api/auth/mfa/start", Some(token), None).await;

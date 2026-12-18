@@ -2,9 +2,8 @@
 //! that marks a session as MFA-verified.
 use super::*;
 use webauthn_rs::prelude::{
-    DiscoverableAuthentication, DiscoverableKey, Passkey, PasskeyAuthentication,
-    PasskeyRegistration, PublicKeyCredential, RegisterPublicKeyCredential, Webauthn,
-    WebauthnBuilder,
+    DiscoverableAuthentication, Passkey, PasskeyAuthentication, PasskeyRegistration,
+    PublicKeyCredential, RegisterPublicKeyCredential, Webauthn, WebauthnBuilder,
 };
 
 /// A WebAuthn ceremony must finish within this many seconds.
@@ -443,16 +442,16 @@ async fn finish_login(
             .await?
             .ok_or(ApiError::Unauthorized)?;
     let webauthn = webauthn(&state)?;
-    let (user, _) = webauthn
+    let (user, credential_id) = webauthn
         .identify_discoverable_authentication(&input.credential)
         .map_err(|_| ApiError::Unauthorized)?;
     let keys = user_passkeys(&state.pool, user).await?;
-    let discoverable: Vec<DiscoverableKey> = keys
+    let (_, passkey) = keys
         .iter()
-        .map(|(_, key)| DiscoverableKey::from(key))
-        .collect();
+        .find(|(_, key)| key.cred_id().as_slice() == credential_id)
+        .ok_or(ApiError::Unauthorized)?;
     let result = webauthn
-        .finish_discoverable_authentication(&input.credential, authentication, &discoverable)
+        .finish_discoverable_authentication_v2(&input.credential, authentication, passkey)
         .map_err(|_| ApiError::Unauthorized)?;
     // One transaction, account row first, then the passkey row: a concurrent disable or
     // passkey reset either blocks this sign-in or revokes the session it creates.
