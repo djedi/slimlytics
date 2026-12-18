@@ -3812,8 +3812,10 @@ pub async fn refresh_connected_search_console(state: &AppState) -> (usize, usize
         return (0, 0);
     }
     let (from, to) = refresh_date_range(Utc::now());
-    let integrations: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT site_id,connected_by FROM search_console_integrations WHERE property_url IS NOT NULL",
+    // The stored token ciphertext identifies the connection (each connect re-encrypts it).
+    let integrations: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT site_id,connected_by,refresh_token_encrypted
+         FROM search_console_integrations WHERE property_url IS NOT NULL",
     )
     .fetch_all(&state.pool)
     .await
@@ -3823,7 +3825,7 @@ pub async fn refresh_connected_search_console(state: &AppState) -> (usize, usize
     });
     let mut succeeded = 0;
     let mut failed = 0;
-    for (site, user) in integrations {
+    for (site, user, connection) in integrations {
         match sync_search_console(
             State(state.clone()),
             CurrentUser(user),
@@ -3843,15 +3845,18 @@ pub async fn refresh_connected_search_console(state: &AppState) -> (usize, usize
                 tracing::warn!(%site, %error, "scheduled Search Console refresh failed");
                 // A sync that reached Google records its own error; this covers the rest,
                 // such as the connecting user losing access to the site.
+                // Only for the connection listed above, not one made since.
                 if !matches!(error, ApiError::Forbidden | ApiError::NotFound) {
                     continue;
                 }
                 if let Err(update_error) = sqlx::query(
                     "UPDATE search_console_integrations
-                     SET last_error=$2,updated_at=now() WHERE site_id=$1",
+                     SET last_error=$2,updated_at=now()
+                     WHERE site_id=$1 AND refresh_token_encrypted=$3",
                 )
                 .bind(site)
                 .bind("Scheduled refresh failed; reconnect the integration if this persists")
+                .bind(&connection)
                 .execute(&state.pool)
                 .await
                 {
@@ -3867,8 +3872,9 @@ pub async fn refresh_connected_bing(state: &AppState) -> (usize, usize) {
     if state.bing.is_none() {
         return (0, 0);
     }
-    let integrations: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT site_id,connected_by FROM bing_webmaster_integrations WHERE site_url IS NOT NULL",
+    let integrations: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT site_id,connected_by,connection_id
+         FROM bing_webmaster_integrations WHERE site_url IS NOT NULL",
     )
     .fetch_all(&state.pool)
     .await
@@ -3878,7 +3884,7 @@ pub async fn refresh_connected_bing(state: &AppState) -> (usize, usize) {
     });
     let mut succeeded = 0;
     let mut failed = 0;
-    for (site, user) in integrations {
+    for (site, user, connection) in integrations {
         match sync_bing(State(state.clone()), CurrentUser(user), Path(site)).await {
             Ok(_) => succeeded += 1,
             Err(error) => {
@@ -3891,10 +3897,11 @@ pub async fn refresh_connected_bing(state: &AppState) -> (usize, usize) {
                 }
                 if let Err(update_error) = sqlx::query(
                     "UPDATE bing_webmaster_integrations
-                     SET last_error=$2,updated_at=now() WHERE site_id=$1",
+                     SET last_error=$2,updated_at=now() WHERE site_id=$1 AND connection_id=$3",
                 )
                 .bind(site)
                 .bind("Scheduled refresh failed; reconnect the integration if this persists")
+                .bind(connection)
                 .execute(&state.pool)
                 .await
                 {
