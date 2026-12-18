@@ -31,6 +31,7 @@ use crate::{
     identity::derive_ids,
     marketing::marketing_context,
     models::*,
+    path_rules::{normalize_pattern as normalize_path_pattern, path_excluded, MAX_EXCLUDED_PATHS},
     porkbun::{is_dns_label, key_hint, relative_name, zone_candidates, PorkbunConfig},
     privacy::sanitize_url,
     report_query::{
@@ -115,6 +116,7 @@ struct SiteCollectMeta {
     id: Uuid,
     allowed_origins: Vec<String>,
     proxy_key: Uuid,
+    excluded_paths: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -202,12 +204,13 @@ impl AppState {
                 return Ok(Some(entry.1.clone()));
             }
         }
-        let row: Option<(Uuid, Vec<String>, Uuid)> =
-            sqlx::query_as("SELECT id,allowed_origins,proxy_key FROM sites WHERE write_key=$1")
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?;
-        let Some((id, allowed_origins, proxy_key)) = row else {
+        let row: Option<(Uuid, Vec<String>, Uuid, Vec<String>)> = sqlx::query_as(
+            "SELECT id,allowed_origins,proxy_key,excluded_paths FROM sites WHERE write_key=$1",
+        )
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((id, allowed_origins, proxy_key, excluded_paths)) = row else {
             self.site_collect_cache.remove(&key);
             return Ok(None);
         };
@@ -215,6 +218,7 @@ impl AppState {
             id,
             allowed_origins,
             proxy_key,
+            excluded_paths,
         };
         if self.site_collect_cache.len() > SITE_COLLECT_CACHE_MAX {
             self.site_collect_cache.retain(|_, (cached_at, _)| {
@@ -539,6 +543,10 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/sites/{site_id}/internal-domains",
             put(update_internal_domains),
+        )
+        .route(
+            "/api/sites/{site_id}/excluded-paths",
+            put(update_excluded_paths),
         )
         .route("/api/sites/{site_id}/keys", post(site_keys))
         .route("/api/sites/{site_id}/rotate-key", post(rotate_key))
@@ -1188,7 +1196,7 @@ async fn list_sites(
     caller: Caller,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let user = caller.user_id;
-    let sites: Vec<Site> = sqlx::query_as("SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 ORDER BY s.created_at").bind(user).fetch_all(&state.pool).await?;
+    let sites: Vec<Site> = sqlx::query_as("SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.excluded_paths,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 ORDER BY s.created_at").bind(user).fetch_all(&state.pool).await?;
     let roles: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT site_id,role::text FROM site_memberships WHERE user_id=$1",
     )
@@ -1249,7 +1257,7 @@ async fn create_site(
     input.domain = canonical_domain(&input.domain)?;
     let mut tx = state.pool.begin().await?;
     billing_routes::ensure_site_allowance(&state, &mut tx, user).await?;
-    let site: Site = sqlx::query_as("INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,created_at")
+    let site: Site = sqlx::query_as("INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,created_at")
         .bind(input.name)
         .bind(input.domain)
         .bind(input.timezone)
@@ -1304,7 +1312,7 @@ async fn ensure_site(
         billing_routes::lock_account_sites(&mut tx, user).await?;
     }
     let inserted: Option<Site> = sqlx::query_as(
-        "INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) ON CONFLICT (lower(domain)) DO NOTHING RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,created_at",
+        "INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) ON CONFLICT (lower(domain)) DO NOTHING RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,created_at",
     )
     .bind(&input.name)
     .bind(&input.domain)
@@ -1325,7 +1333,7 @@ async fn ensure_site(
         (true, site)
     } else {
         let site = sqlx::query_as(
-            "SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 AND lower(s.domain)=lower($2)",
+            "SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.excluded_paths,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 AND lower(s.domain)=lower($2)",
         )
         .bind(user)
         .bind(&input.domain)
@@ -1462,6 +1470,36 @@ async fn update_internal_domains(
     Ok(Json(fetch_site(&state.pool, site).await?))
 }
 
+/// Sets the path patterns whose events the site never collects. Owners and admins only.
+async fn update_excluded_paths(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(site): Path<Uuid>,
+    Json(input): Json<ExcludedPathsInput>,
+) -> Result<Json<Site>, ApiError> {
+    require_site(&state.pool, user, site, true).await?;
+    if input.paths.len() > MAX_EXCLUDED_PATHS {
+        return Err(ApiError::BadRequest(format!(
+            "at most {MAX_EXCLUDED_PATHS} excluded paths are allowed"
+        )));
+    }
+    let mut paths = Vec::new();
+    for path in &input.paths {
+        let path = normalize_path_pattern(path)
+            .map_err(|message| ApiError::BadRequest(format!("{path}: {message}")))?;
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    sqlx::query("UPDATE sites SET excluded_paths=$2,updated_at=now() WHERE id=$1")
+        .bind(site)
+        .bind(&paths)
+        .execute(&state.pool)
+        .await?;
+    state.invalidate_site_collect_cache(site);
+    Ok(Json(fetch_site(&state.pool, site).await?))
+}
+
 /// Hosts whose referrals are internal navigation for a site: its domain (without a leading
 /// www.) and its configured internal domains. Subdomains of each also match.
 async fn internal_referrer_hosts(pool: &PgPool, site: Uuid) -> Result<Vec<String>, ApiError> {
@@ -1517,7 +1555,7 @@ async fn site_keys(
     })))
 }
 async fn fetch_site(pool: &PgPool, id: Uuid) -> Result<Site, ApiError> {
-    sqlx::query_as("SELECT id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,created_at FROM sites WHERE id=$1").bind(id).fetch_optional(pool).await?.ok_or(ApiError::NotFound)
+    sqlx::query_as("SELECT id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,created_at FROM sites WHERE id=$1").bind(id).fetch_optional(pool).await?.ok_or(ApiError::NotFound)
 }
 async fn update_site(
     State(state): State<AppState>,
@@ -1840,11 +1878,11 @@ async fn collect(
         .await?
         .ok_or(ApiError::NotFound)?;
     let site = meta.id;
-    let allowed = meta.allowed_origins;
+    let allowed = &meta.allowed_origins;
     let proxy_key = meta.proxy_key;
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let referer = headers.get(header::REFERER).and_then(|v| v.to_str().ok());
-    if !collection_origin_allowed(origin, referer, &allowed) {
+    if !collection_origin_allowed(origin, referer, allowed) {
         record_collection_rejection(&state.pool, site, "origin").await;
         return Err(ApiError::Forbidden);
     }
@@ -1878,6 +1916,21 @@ async fn collect(
     }
     let clean = sanitize_url(&input.url).map_err(|_| ApiError::BadRequest("invalid url".into()))?;
     let parsed = Url::parse(&input.url).map_err(|_| ApiError::BadRequest("invalid url".into()))?;
+    let mut response_headers = HeaderMap::new();
+    if let Some(origin) = origin {
+        response_headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            origin
+                .parse()
+                .map_err(|_| ApiError::BadRequest("invalid origin".into()))?,
+        );
+        response_headers.insert(header::VARY, "Origin".parse().unwrap());
+    }
+    // The site excludes this page: accept the event (so the tracker does not retry) but never
+    // store it.
+    if path_excluded(&meta.excluded_paths, parsed.path()) {
+        return Ok((response_headers, StatusCode::ACCEPTED));
+    }
     let ids = derive_ids(
         &state.identity_secret,
         &site.to_string(),
@@ -2058,16 +2111,6 @@ async fn collect(
         site_id: site,
         payload,
     });
-    let mut response_headers = HeaderMap::new();
-    if let Some(origin) = origin {
-        response_headers.insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            origin
-                .parse()
-                .map_err(|_| ApiError::BadRequest("invalid origin".into()))?,
-        );
-        response_headers.insert(header::VARY, "Origin".parse().unwrap());
-    }
     Ok((response_headers, StatusCode::ACCEPTED))
 }
 
@@ -2088,12 +2131,13 @@ async fn server_collect(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| Uuid::parse_str(value).ok())
         .ok_or(ApiError::Unauthorized)?;
-    let site: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id,domain FROM sites WHERE server_write_key=$1")
+    let site: Option<(Uuid, String, Vec<String>)> =
+        sqlx::query_as("SELECT id,domain,excluded_paths FROM sites WHERE server_write_key=$1")
             .bind(key)
             .fetch_optional(&state.pool)
             .await?;
-    let (site, domain) = site.ok_or(ApiError::Unauthorized)?;
+    let (site, domain, excluded_paths) = site.ok_or(ApiError::Unauthorized)?;
+    let mut excluded = 0_i64;
     if !state.limiter.check(&format!("server:{site}:{}", peer.ip())) {
         record_collection_rejection(&state.pool, site, "server_rate_limited").await;
         return Err(ApiError::RateLimited);
@@ -2137,6 +2181,11 @@ async fn server_collect(
     for raw in batch.events {
         let event = validate_server_event(raw, &domain)
             .map_err(|message| ApiError::BadRequest(message.into()))?;
+        // Events from excluded pages are acknowledged but never stored.
+        if path_excluded(&excluded_paths, event.url.path()) {
+            excluded += 1;
+            continue;
+        }
         let clean = sanitize_url(event.url.as_str())
             .map_err(|_| ApiError::BadRequest("invalid url".into()))?;
         let referrer = event
@@ -2300,13 +2349,13 @@ async fn server_collect(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    let duplicates = total_events - accepted;
+    let duplicates = total_events - excluded - accepted;
     if accepted > 0 {
         record_collection_acceptance_by(&state.pool, site, accepted, Some("server")).await;
     }
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({"accepted":accepted,"duplicates":duplicates})),
+        Json(json!({"accepted":accepted,"duplicates":duplicates,"excluded":excluded})),
     ))
 }
 
@@ -5829,7 +5878,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"dimension_report",
-        "description":"Rank page views, visitors and sessions by a dimension, or custom events by event_name or by an event_property value (with propertyKey), including channel, source_name, and entry_page, exit_page, entry_source and entry_channel: each session's first and last page and its landing source and channel, with bounceRate) for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
+        "description":"Rank page views, visitors and sessions by a dimension (such as page, hostname, source or country), or custom events by event_name or by an event_property value (with propertyKey), including channel, source_name, and entry_page, exit_page, entry_source and entry_channel: each session's first and last page and its landing source and channel, with bounceRate) for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
         "inputSchema":{
           "type":"object","required":["siteId","from","to","dimension"],"additionalProperties":false,
           "properties":{
@@ -6580,6 +6629,7 @@ async fn mcp_dimension_report(
             "visitors":if events { "Distinct visitors with a counted custom event in the row." } else { "Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows." },
             "sessions":if events { "Distinct sessions with a counted custom event in the row." } else { "Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary (except with an entry_page, exit_page, entry_source or entry_channel filter, whose sessions are taken over the whole requested range), and a bucket can have visitors but no views." },
             "events":"With event_name or event_property as the dimension, rows count custom events (events) instead of page views, with their visitors and sessions. event_property groups them by the propertyKey property's value ((not set) when absent).",
+            "hostname":"hostname is the page URL's host, for a site served on several hosts; to scope a report to part of the site, filter page with starts_with (for example /blog/) or hostname.",
             "channel":"channel classifies each page view by its UTM source and medium and its referrer: Internal (navigation within the site), AI Assistants (chatgpt.com, perplexity.ai, claude.ai, gemini.google.com, copilot.microsoft.com and others), Paid Search, Paid Social and Paid Other (a paid utm_medium such as cpc), Email, Organic Search, Organic Social, Direct, Other Campaign (UTM tags without a recognisable source) and Referral. entry_channel is the channel of the session's first page view within the requested dates: use it for acquisition (a session that began before the range is judged by its first page view in the range). source_name names known platforms (Google for www.google.com and utm_source=google) and otherwise shows the source.",
             "internal":"referrer and source group referrals from the site's own domain, its subdomains, and its configured internal domains as (internal): navigation within the site, not an outside source.",
             "entryPage":"entry_page and exit_page are the first and last page viewed in the event's session within the requested dates, and entry_source the source of that first page view (the session's acquisition source: combine entry_page with entry_source, not source, to see where landings came from). With entry_page, views are all page views of sessions that started on that page, sessions count those sessions, and bounceRate is the percent of them with one page view. Sessions without page views have no entry page and are not counted.",
@@ -7080,11 +7130,12 @@ async fn mcp(
                     i32,
                     Option<DateTime<Utc>>,
                     Vec<String>,
+                    Vec<String>,
                 );
                 let sites: Vec<SiteRow> = sqlx::query_as(
                     "SELECT s.id,s.name,s.domain,s.timezone,s.retention_days,
                    CASE WHEN $2 THEN (SELECT min(occurred_at) FROM events e WHERE e.site_id=s.id) END,
-                   s.internal_domains
+                   s.internal_domains,s.excluded_paths
                  FROM sites s
                  JOIN site_memberships m ON m.site_id=s.id
                  WHERE m.user_id=$1 ORDER BY s.created_at",
@@ -7097,9 +7148,11 @@ async fn mcp(
                     None,
                     json!({"sites":sites.into_iter().map(|row|json!({
                   "id":row.0,"name":row.1,"domain":row.2,"timezone":row.3,
-                  "retentionDays":row.4,"trackingStartedAt":row.5,"internalDomains":row.6
+                  "retentionDays":row.4,"trackingStartedAt":row.5,"internalDomains":row.6,
+                  "excludedPaths":row.7
                 })).collect::<Vec<_>>(),"generatedAt":Utc::now(),
                 "definitions":{
+                  "excludedPaths":"Path patterns (* matches any characters) whose events the site never collects, such as /admin-* or /app/*.",
                   "internalDomains":"Extra hosts whose referrals count as navigation within the site, besides its domain and subdomains; reports group them as (internal).",
                   "trackingStartedAt":"Earliest retained event for the site; ranges before it have no data. Null when no events are retained, or when the token lacks analytics:read."
                 }}),
