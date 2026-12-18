@@ -1,17 +1,17 @@
 <script lang="ts">
   import { onMount } from 'svelte';
   import { goto } from '$app/navigation';
-  import { env } from '$env/dynamic/public';
+  import { PUBLIC_API_BASE_URL, PUBLIC_DEMO_MODE } from '$app/env/public';
   import { CircleDot, Eye, EyeOff, KeyRound, ShieldCheck, TrendingUp, Zap } from '@lucide/svelte';
-  import { ApiClient, browserSession } from '$lib/api';
-  import { getPasskey, passkeyErrorMessage, passkeysSupported } from '$lib/webauthn';
+  import { ApiClient, browserSession } from '#lib/api.ts';
+  import { getPasskey, passkeyErrorMessage, passkeysSupported } from '#lib/webauthn.ts';
 
   type AuthMode = 'login' | 'register';
 
   let { mode = 'login' as AuthMode }: { mode?: AuthMode } = $props();
 
-  const demo = env.PUBLIC_DEMO_MODE === 'true';
-  const api = new ApiClient(env.PUBLIC_API_BASE_URL || '/api', fetch, demo);
+  const demo = PUBLIC_DEMO_MODE === 'true';
+  const api = new ApiClient(PUBLIC_API_BASE_URL || '/api', fetch, demo);
 
   let email = $state('');
   let password = $state('');

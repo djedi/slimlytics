@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
-import { canonicalUrl, canonicalPaths } from '$lib/canonical';
+import { canonicalUrl, canonicalPaths } from '#lib/canonical.ts';
 
 const sitemap = readFileSync(resolve(__dirname, '../static/sitemap.xml'), 'utf8');
 const sitemapPaths = [...sitemap.matchAll(/<loc>https:\/\/slimlytics\.com([^<]+)<\/loc>/g)].map(

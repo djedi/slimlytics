@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ArrowDownRight, ArrowUpRight, Minus } from '@lucide/svelte';
-  import { formatChange } from '$lib/ui';
+  import { formatChange } from '#lib/ui.ts';
 
   let { change, label = 'vs previous period' }: { change: number | undefined; label?: string } = $props();
   const formatted = $derived(formatChange(change));

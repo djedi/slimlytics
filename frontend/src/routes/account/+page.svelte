@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onMount, tick } from 'svelte';
   import { goto } from '$app/navigation';
-  import { env } from '$env/dynamic/public';
+  import { PUBLIC_API_BASE_URL } from '$app/env/public';
   import { Globe, KeyRound, Laptop, ShieldCheck, Trash2 } from '@lucide/svelte';
   import {
     ApiClient,
@@ -12,13 +12,13 @@
     type PasskeySummary,
     type PorkbunStatus,
     type User
-  } from '$lib/api';
-  import { createPasskey, getPasskey, passkeyErrorMessage, passkeysSupported } from '$lib/webauthn';
-  import { describeUserAgent, formatDate, formatDateTime, suggestedPasskeyName } from '$lib/account';
-  import ConsoleBar from '$lib/components/account/ConsoleBar.svelte';
-  import PlanCard from '$lib/components/billing/PlanCard.svelte';
+  } from '#lib/api.ts';
+  import { createPasskey, getPasskey, passkeyErrorMessage, passkeysSupported } from '#lib/webauthn.ts';
+  import { describeUserAgent, formatDate, formatDateTime, suggestedPasskeyName } from '#lib/account.ts';
+  import ConsoleBar from '#lib/components/account/ConsoleBar.svelte';
+  import PlanCard from '#lib/components/billing/PlanCard.svelte';
 
-  const api = new ApiClient(env.PUBLIC_API_BASE_URL || '/api', fetch, false);
+  const api = new ApiClient(PUBLIC_API_BASE_URL || '/api', fetch, false);
   api.onUnauthorized = () => {
     api.forgetSession();
     void goto('/login');

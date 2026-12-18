@@ -1,7 +1,7 @@
 <script lang="ts">
   import { ArrowUpRight, ExternalLink, Eye, MousePointerClick, Percent, RefreshCw, Search, Settings } from '@lucide/svelte';
-  import type { BingDimension, BingRow, BingStatus } from '$lib/api';
-  import { compactNumber } from '$lib/ui';
+  import type { BingDimension, BingRow, BingStatus } from '#lib/api.ts';
+  import { compactNumber } from '#lib/ui.ts';
 
   let {
     status,

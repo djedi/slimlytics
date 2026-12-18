@@ -11,9 +11,9 @@
     TrendingDown,
     TrendingUp
   } from '@lucide/svelte';
-  import type { Anomaly, Attribution, FunnelReport, Journey, ReportRow } from '$lib/api';
-  import { compactNumber } from '$lib/ui';
-  import ReportTable from '$lib/components/ReportTable.svelte';
+  import type { Anomaly, Attribution, FunnelReport, Journey, ReportRow } from '#lib/api.ts';
+  import { compactNumber } from '#lib/ui.ts';
+  import ReportTable from '#lib/components/ReportTable.svelte';
 
   type Section = 'attribution' | 'journeys' | 'anomalies' | 'funnels' | 'reports';
   let {

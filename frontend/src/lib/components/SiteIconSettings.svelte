@@ -1,6 +1,6 @@
 <script lang="ts">
   import { RotateCcw } from '@lucide/svelte';
-  import type { Site, SiteIconMode, SiteIconSettings } from '$lib/api';
+  import type { Site, SiteIconMode, SiteIconSettings } from '#lib/api.ts';
   import SiteIcon from './SiteIcon.svelte';
 
   let {

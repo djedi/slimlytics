@@ -214,14 +214,14 @@ export function parseView(segment: string | undefined): SiteView | null {
   return (siteViews as readonly string[]).includes(segment) ? (segment as SiteView) : null;
 }
 
-export function parseRange(params: URLSearchParams): DateRange {
+export function parseRange(params: Pick<URLSearchParams, 'get'>): DateRange {
   const period = parsePeriod(params) ?? DEFAULT_RANGE.period;
   const compare = compareOptions(period).find((option) => option.value === params.get('compare'))?.value ?? 'previous';
   return { period, compare };
 }
 
 /** The period a link names: custom ?from=&to= dates, else ?days= (a shortcut or a day count). */
-function parsePeriod(params: URLSearchParams): Period | null {
+function parsePeriod(params: Pick<URLSearchParams, 'get'>): Period | null {
   const from = params.get('from');
   const to = params.get('to');
   if (isDate(from) && isDate(to)) {
