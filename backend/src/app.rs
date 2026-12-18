@@ -3884,6 +3884,11 @@ pub async fn refresh_connected_bing(state: &AppState) -> (usize, usize) {
             Err(error) => {
                 failed += 1;
                 tracing::warn!(%site, %error, "scheduled Bing Webmaster refresh failed");
+                // A claimed sync records its own error against its connection and generation;
+                // this covers only a refresh refused before that, when its user lost access.
+                if !matches!(error, ApiError::Forbidden) {
+                    continue;
+                }
                 if let Err(update_error) = sqlx::query(
                     "UPDATE bing_webmaster_integrations
                      SET last_error=$2,updated_at=now() WHERE site_id=$1",
