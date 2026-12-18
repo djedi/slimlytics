@@ -165,3 +165,56 @@ pub fn forbidden_message(body: &str) -> String {
         format!("Google denied permission: {message}")
     }
 }
+
+/// Why a cached search report (Google Search Console or Bing Webmaster Tools) has rows or
+/// none, so an empty report is never mistaken for a property with no search traffic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum IntegrationStatus {
+    /// This deployment has no OAuth client or API settings for the provider, so nothing
+    /// syncs; rows cached before they were removed are still returned.
+    NotConfigured,
+    /// Nobody connected the provider for this site.
+    NotConnected,
+    /// Connected, but no verified property matches the site.
+    NoProperty,
+    /// Connected to a property; the first sync has not completed yet.
+    SyncPending,
+    /// The most recent sync failed; earlier cached rows may still be returned.
+    Error,
+    /// At least one sync succeeded and none has failed since; dates outside the synced
+    /// windows may still have no cached rows.
+    Ok,
+}
+
+impl IntegrationStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::NotConfigured => "not_configured",
+            Self::NotConnected => "not_connected",
+            Self::NoProperty => "no_property",
+            Self::SyncPending => "sync_pending",
+            Self::Error => "error",
+            Self::Ok => "ok",
+        }
+    }
+}
+
+/// Status of a site's search integration from its stored connection. Without the
+/// deployment's settings nothing syncs, so that wins even over a stored connection (whose
+/// cached rows are still served).
+pub fn integration_status(
+    configured: bool,
+    connected: bool,
+    has_property: bool,
+    synced: bool,
+    has_error: bool,
+) -> IntegrationStatus {
+    match (connected, has_property, synced, has_error) {
+        _ if !configured => IntegrationStatus::NotConfigured,
+        (false, ..) => IntegrationStatus::NotConnected,
+        (true, false, ..) => IntegrationStatus::NoProperty,
+        (true, true, _, true) => IntegrationStatus::Error,
+        (true, true, false, false) => IntegrationStatus::SyncPending,
+        (true, true, true, false) => IntegrationStatus::Ok,
+    }
+}

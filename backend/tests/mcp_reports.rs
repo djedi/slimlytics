@@ -1,0 +1,460 @@
+//! MCP analytics reports: what an agent reads back over `tools/call`.
+//! Requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database.
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Request, StatusCode},
+    Router,
+};
+use serde_json::{json, Value};
+use slimlytics_backend::bing_webmaster::BingConfig;
+use slimlytics_backend::search_console::SearchConsoleConfig;
+use slimlytics_backend::{app, AppState};
+use sqlx::{postgres::PgPoolOptions, PgPool};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+struct Harness {
+    router: Router,
+    pool: PgPool,
+    token: String,
+    user: Uuid,
+    site: Uuid,
+}
+
+fn json_request(method: &str, uri: &str, token: Option<&str>, body: Value) -> Request<Body> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(token) = token {
+        builder = builder.header(header::AUTHORIZATION, format!("Bearer {token}"));
+    }
+    builder.body(Body::from(body.to_string())).unwrap()
+}
+
+async fn body_json(body: Body) -> Value {
+    serde_json::from_slice(&to_bytes(body, usize::MAX).await.unwrap()).unwrap()
+}
+
+async fn pool() -> PgPool {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+    pool
+}
+
+/// A registered owner with an analytics token and one site in `timezone`.
+async fn harness_with(state: impl FnOnce(PgPool) -> AppState, timezone: &str) -> Harness {
+    let pool = pool().await;
+    let router = app(state(pool.clone()));
+    let email = format!("reports+{}@example.com", Uuid::new_v4());
+    let register = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/auth/register",
+            None,
+            json!({"email":email,"password":"long-enough-password"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(register.status(), StatusCode::CREATED);
+    let session = body_json(register.into_body()).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let minted = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/account/tokens",
+            Some(&session),
+            json!({"name":"reports agent","expiresInDays":1,
+                   "scopes":["sites:read","sites:write","analytics:read","integrations:read","integrations:write"]}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(minted.status(), StatusCode::CREATED);
+    let token = body_json(minted.into_body()).await["token"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let domain = format!("reports-{}.example.com", Uuid::new_v4().simple());
+    let created = router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/sites",
+            Some(&token),
+            json!({"name":"Reports","domain":domain,"timezone":timezone,
+                   "allowed_origins":[format!("https://{domain}")],"retention_days":365}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(created.status(), StatusCode::CREATED);
+    let site: Uuid = body_json(created.into_body()).await["id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let user = sqlx::query_scalar("SELECT id FROM users WHERE email=$1")
+        .bind(&email)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    Harness {
+        router,
+        pool,
+        token,
+        user,
+        site,
+    }
+}
+
+fn plain_state(pool: PgPool) -> AppState {
+    AppState::new(
+        pool,
+        "01234567890123456789012345678901".into(),
+        b"abcdefghijklmnopqrstuvwxyz012345".to_vec(),
+    )
+}
+
+impl Harness {
+    /// `tools/call` result's structured content; panics on a protocol or tool error.
+    async fn call(&self, name: &str, arguments: Value) -> Value {
+        let body = self.call_raw(name, arguments).await;
+        assert!(body["error"].is_null(), "{name} failed: {body}");
+        assert_eq!(body["result"]["isError"], false, "{name} failed: {body}");
+        body["result"]["structuredContent"].clone()
+    }
+
+    async fn call_raw(&self, name: &str, arguments: Value) -> Value {
+        let response = self
+            .router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/api/mcp",
+                Some(&self.token),
+                json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                       "params":{"name":name,"arguments":arguments}}),
+            ))
+            .await
+            .unwrap();
+        body_json(response.into_body()).await
+    }
+}
+
+fn google_config() -> SearchConsoleConfig {
+    SearchConsoleConfig {
+        client_id: "client".into(),
+        client_secret: "secret".into(),
+        redirect_uri: "https://app.example/callback".into(),
+        return_uri: "https://app.example/app".into(),
+        encryption_key: [1_u8; 32],
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn search_console_report_says_why_it_has_no_rows() {
+    let h = harness_with(
+        |pool| plain_state(pool).with_search_console(google_config()),
+        "UTC",
+    )
+    .await;
+    let range = json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08"});
+    let report = h.call("search_console_report", range.clone()).await;
+    assert_eq!(report["status"], "not_connected", "{report}");
+    assert!(report["statusMessage"]
+        .as_str()
+        .unwrap()
+        .contains("Connect"));
+    assert_eq!(report["rows"], json!([]));
+
+    sqlx::query(
+        "INSERT INTO search_console_integrations(site_id,refresh_token_encrypted,connected_by)
+         VALUES($1,'x',$2)",
+    )
+    .bind(h.site)
+    .bind(h.user)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let report = h.call("search_console_report", range.clone()).await;
+    assert_eq!(report["status"], "no_property", "{report}");
+
+    sqlx::query(
+        "UPDATE search_console_integrations SET property_url='sc-domain:example.com'
+         WHERE site_id=$1",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let report = h.call("search_console_report", range.clone()).await;
+    assert_eq!(report["status"], "sync_pending", "{report}");
+    assert_eq!(report["propertyUrl"], "sc-domain:example.com");
+    assert!(report["lastSyncedAt"].is_null());
+
+    sqlx::query(
+        "UPDATE search_console_integrations SET last_synced_at=now(),last_error='quota exceeded'
+         WHERE site_id=$1",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let report = h.call("search_console_report", range.clone()).await;
+    assert_eq!(report["status"], "error", "{report}");
+    assert_eq!(report["lastError"], "quota exceeded");
+    assert!(report["lastSyncedAt"].is_string());
+
+    sqlx::query("UPDATE search_console_integrations SET last_error=NULL WHERE site_id=$1")
+        .bind(h.site)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO search_console_metrics(
+           site_id,metric_date,query,page,country,device,clicks,impressions,ctr,position
+         ) VALUES($1,'2026-09-20','budget app','https://example.com/','usa','DESKTOP',3,40,0.075,6)",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    // Synced, but the cached data lies outside the requested dates: say so.
+    let report = h.call("search_console_report", range.clone()).await;
+    assert_eq!(report["status"], "ok", "{report}");
+    assert_eq!(report["rows"], json!([]));
+    assert_eq!(report["cachedRange"]["from"], "2026-09-20", "{report}");
+    assert_eq!(report["cachedRange"]["through"], "2026-09-20");
+    assert!(report["statusMessage"]
+        .as_str()
+        .unwrap()
+        .contains("2026-09-20"));
+
+    let report = h
+        .call(
+            "search_console_report",
+            json!({"siteId":h.site,"from":"2026-09-01","to":"2026-09-30"}),
+        )
+        .await;
+    assert_eq!(report["status"], "ok");
+    assert_eq!(report["rows"][0]["value"], "budget app", "{report}");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn search_reports_say_when_the_deployment_has_no_integration() {
+    let h = harness_with(plain_state, "UTC").await;
+    let range = json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08"});
+    let google = h.call("search_console_report", range.clone()).await;
+    assert_eq!(google["status"], "not_configured", "{google}");
+    let bing = h.call("bing_webmaster_report", range).await;
+    assert_eq!(bing["status"], "not_configured", "{bing}");
+    assert!(bing["statusMessage"].as_str().unwrap().contains("Bing"));
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn a_failed_manual_sync_is_reported_as_an_error() {
+    let h = harness_with(
+        |pool| plain_state(pool).with_search_console(google_config()),
+        "UTC",
+    )
+    .await;
+    // A stored token that cannot be decrypted fails the sync before any Google request.
+    sqlx::query(
+        "INSERT INTO search_console_integrations(
+           site_id,property_url,refresh_token_encrypted,connected_by
+         ) VALUES($1,'sc-domain:example.com','not-a-token',$2)",
+    )
+    .bind(h.site)
+    .bind(h.user)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let synced = h
+        .router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &format!(
+                "/api/sites/{}/integrations/search-console/sync?from=2026-10-01&to=2026-10-08",
+                h.site
+            ),
+            Some(&h.token),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert!(!synced.status().is_success());
+    let report = h
+        .call(
+            "search_console_report",
+            json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08"}),
+        )
+        .await;
+    assert_eq!(report["status"], "error", "{report}");
+    assert!(report["lastError"].is_string(), "{report}");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn bing_cached_range_follows_the_report_kind() {
+    let h = harness_with(
+        |pool| {
+            plain_state(pool).with_bing(BingConfig {
+                api_base: "https://bing.invalid".into(),
+                encryption_key: [2_u8; 32],
+                oauth: None,
+            })
+        },
+        "UTC",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO bing_webmaster_integrations(
+           site_id,site_url,api_key_encrypted,connected_by,last_synced_at
+         ) VALUES($1,'https://example.com/','x',$2,now())",
+    )
+    .bind(h.site)
+    .bind(h.user)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO bing_webmaster_metrics(site_id,metric_date,kind,value,clicks,impressions)
+         VALUES($1,'2026-10-05','total','',2,10),($1,'2026-09-28','query','budget',1,5)",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let range = |dimension| json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08","dimension":dimension});
+    let totals = h.call("bing_webmaster_report", range("date")).await;
+    assert_eq!(totals["status"], "ok", "{totals}");
+    assert_eq!(totals["cachedRange"]["through"], "2026-10-05", "{totals}");
+    let queries = h.call("bing_webmaster_report", range("query")).await;
+    assert_eq!(queries["rows"], json!([]), "{queries}");
+    assert_eq!(queries["cachedRange"]["from"], "2026-09-28", "{queries}");
+    assert_eq!(queries["cachedRange"]["through"], "2026-09-28");
+    assert!(queries["statusMessage"]
+        .as_str()
+        .unwrap()
+        .contains("2026-09-28"));
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn a_failed_manual_bing_sync_is_reported_and_empty_kinds_are_named() {
+    let h = harness_with(
+        |pool| {
+            plain_state(pool).with_bing(BingConfig {
+                api_base: "https://bing.invalid".into(),
+                encryption_key: [2_u8; 32],
+                oauth: None,
+            })
+        },
+        "UTC",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO bing_webmaster_integrations(
+           site_id,site_url,api_key_encrypted,connected_by,last_synced_at
+         ) VALUES($1,'https://example.com/','not-a-key',$2,now())",
+    )
+    .bind(h.site)
+    .bind(h.user)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO bing_webmaster_metrics(site_id,metric_date,kind,value,clicks,impressions)
+         VALUES($1,'2026-10-05','total','',2,10)",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let range = |dimension| json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08","dimension":dimension});
+    // Daily totals exist but no query rows: the message names the missing kind.
+    let queries = h.call("bing_webmaster_report", range("query")).await;
+    assert_eq!(queries["status"], "ok", "{queries}");
+    assert!(queries["cachedRange"].is_null(), "{queries}");
+    assert!(queries["statusMessage"]
+        .as_str()
+        .unwrap()
+        .contains("no query rows"));
+
+    let synced = h
+        .router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &format!("/api/sites/{}/integrations/bing/sync", h.site),
+            Some(&h.token),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert!(!synced.status().is_success());
+    let totals = h.call("bing_webmaster_report", range("date")).await;
+    assert_eq!(totals["status"], "error", "{totals}");
+    assert!(totals["lastError"].is_string());
+    // Rows from the earlier sync are still served.
+    assert_eq!(totals["rows"].as_array().unwrap().len(), 1, "{totals}");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn cached_rows_without_a_usable_connection_are_explained() {
+    let h = harness_with(
+        |pool| {
+            plain_state(pool)
+                .with_search_console(google_config())
+                .with_bing(BingConfig {
+                    api_base: "https://bing.invalid".into(),
+                    encryption_key: [2_u8; 32],
+                    oauth: None,
+                })
+        },
+        "UTC",
+    )
+    .await;
+    // Google metrics outlive a deleted connection.
+    sqlx::query(
+        "INSERT INTO search_console_metrics(
+           site_id,metric_date,query,page,country,device,clicks,impressions,ctr,position
+         ) VALUES($1,'2026-10-02','budget app','https://example.com/','usa','DESKTOP',3,40,0.075,6)",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let range = json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08"});
+    let google = h.call("search_console_report", range.clone()).await;
+    assert_eq!(google["status"], "not_connected", "{google}");
+    assert_eq!(google["cachedRange"]["from"], "2026-10-02", "{google}");
+    assert!(google["statusMessage"]
+        .as_str()
+        .unwrap()
+        .contains("no longer connected"));
+
+    // An OAuth Bing connection cannot sync once the deployment drops its OAuth client.
+    sqlx::query(
+        "INSERT INTO bing_webmaster_integrations(
+           site_id,site_url,api_key_encrypted,connected_by,last_synced_at,auth_kind
+         ) VALUES($1,'https://example.com/','x',$2,now(),'oauth')",
+    )
+    .bind(h.site)
+    .bind(h.user)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let bing = h.call("bing_webmaster_report", range).await;
+    assert_eq!(bing["status"], "not_configured", "{bing}");
+    assert!(bing["statusMessage"].as_str().unwrap().contains("API key"));
+}

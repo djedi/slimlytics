@@ -32,8 +32,8 @@ Slimlytics implements JSON-RPC 2.0 lifecycle and tools for the MCP `2025-03-26`,
 - `list_sites`
 - `analytics_summary`
 - `dimension_report`
-- `search_console_report`
-- `bing_webmaster_report`
+- `search_console_report` — cached Google Search Console rows, with a `status` (`not_configured`, `not_connected`, `no_property`, `sync_pending`, `error` or `ok`) and `statusMessage` that explain an empty result
+- `bing_webmaster_report` — cached Bing Webmaster Tools rows, with the same `status` fields
 - `marketing_brief`
 - `list_goals` — goals with all-time conversions
 - `create_goal` — create or reuse a conversion goal (`analytics:write`) and get the event instrumentation for the website

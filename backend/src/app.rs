@@ -38,8 +38,9 @@ use crate::{
     },
     search_console::{
         authorization_url, decrypt_token, domain_property, encrypt_token, forbidden_message,
-        missing_scopes, oauth_state, preferred_property, refresh_date_range, site_resource_url,
-        state_hash, verification_request, verified_property_urls, SearchConsoleConfig,
+        integration_status, missing_scopes, oauth_state, preferred_property, refresh_date_range,
+        site_resource_url, state_hash, verification_request, verified_property_urls,
+        IntegrationStatus, SearchConsoleConfig,
     },
     server_ingest::{
         server_event_classification, valid_server_event_name, validate_server_event,
@@ -3782,7 +3783,10 @@ async fn search_console_callback(
          ON CONFLICT(site_id) DO UPDATE SET
            property_url=EXCLUDED.property_url,
            refresh_token_encrypted=EXCLUDED.refresh_token_encrypted,
-           connected_by=EXCLUDED.connected_by,last_error=EXCLUDED.last_error,updated_at=now()",
+           connected_by=EXCLUDED.connected_by,last_error=EXCLUDED.last_error,
+           -- New credentials have not been synced yet.
+           last_synced_at=NULL,
+           updated_at=now()",
     )
     .bind(site)
     .bind(property)
@@ -3811,8 +3815,10 @@ pub async fn refresh_connected_search_console(state: &AppState) -> (usize, usize
         return (0, 0);
     }
     let (from, to) = refresh_date_range(Utc::now());
-    let integrations: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT site_id,connected_by FROM search_console_integrations WHERE property_url IS NOT NULL",
+    // The stored token ciphertext identifies the connection (each connect re-encrypts it).
+    let integrations: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+        "SELECT site_id,connected_by,refresh_token_encrypted
+         FROM search_console_integrations WHERE property_url IS NOT NULL",
     )
     .fetch_all(&state.pool)
     .await
@@ -3822,7 +3828,7 @@ pub async fn refresh_connected_search_console(state: &AppState) -> (usize, usize
     });
     let mut succeeded = 0;
     let mut failed = 0;
-    for (site, user) in integrations {
+    for (site, user, connection) in integrations {
         match sync_search_console(
             State(state.clone()),
             CurrentUser(user),
@@ -3840,12 +3846,20 @@ pub async fn refresh_connected_search_console(state: &AppState) -> (usize, usize
             Err(error) => {
                 failed += 1;
                 tracing::warn!(%site, %error, "scheduled Search Console refresh failed");
+                // A sync that reached Google records its own error; this covers the rest,
+                // such as the connecting user losing access to the site.
+                // Only for the connection listed above, not one made since.
+                if !matches!(error, ApiError::Forbidden | ApiError::NotFound) {
+                    continue;
+                }
                 if let Err(update_error) = sqlx::query(
                     "UPDATE search_console_integrations
-                     SET last_error=$2,updated_at=now() WHERE site_id=$1",
+                     SET last_error=$2,updated_at=now()
+                     WHERE site_id=$1 AND refresh_token_encrypted=$3",
                 )
                 .bind(site)
                 .bind("Scheduled refresh failed; reconnect the integration if this persists")
+                .bind(&connection)
                 .execute(&state.pool)
                 .await
                 {
@@ -3861,8 +3875,9 @@ pub async fn refresh_connected_bing(state: &AppState) -> (usize, usize) {
     if state.bing.is_none() {
         return (0, 0);
     }
-    let integrations: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "SELECT site_id,connected_by FROM bing_webmaster_integrations WHERE site_url IS NOT NULL",
+    let integrations: Vec<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "SELECT site_id,connected_by,connection_id
+         FROM bing_webmaster_integrations WHERE site_url IS NOT NULL",
     )
     .fetch_all(&state.pool)
     .await
@@ -3872,18 +3887,25 @@ pub async fn refresh_connected_bing(state: &AppState) -> (usize, usize) {
     });
     let mut succeeded = 0;
     let mut failed = 0;
-    for (site, user) in integrations {
+    for (site, user, connection) in integrations {
         match sync_bing(State(state.clone()), CurrentUser(user), Path(site)).await {
             Ok(_) => succeeded += 1,
             Err(error) => {
                 failed += 1;
                 tracing::warn!(%site, %error, "scheduled Bing Webmaster refresh failed");
+                // A claimed sync records its own error against its connection and generation;
+                // this covers only a refresh refused before that, when its user lost access
+                // (Forbidden) or membership (NotFound).
+                if !matches!(error, ApiError::Forbidden | ApiError::NotFound) {
+                    continue;
+                }
                 if let Err(update_error) = sqlx::query(
                     "UPDATE bing_webmaster_integrations
-                     SET last_error=$2,updated_at=now() WHERE site_id=$1",
+                     SET last_error=$2,updated_at=now() WHERE site_id=$1 AND connection_id=$3",
                 )
                 .bind(site)
                 .bind("Scheduled refresh failed; reconnect the integration if this persists")
+                .bind(connection)
                 .execute(&state.pool)
                 .await
                 {
@@ -3926,6 +3948,12 @@ async fn disconnect_search_console(
 ) -> Result<StatusCode, ApiError> {
     require_site(&s.pool, u, site, true).await?;
     let mut tx = s.pool.begin().await?;
+    // Lock the connection before the metrics, the order a sync takes them, so the two
+    // cannot deadlock.
+    sqlx::query("SELECT 1 FROM search_console_integrations WHERE site_id=$1 FOR UPDATE")
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM search_console_metrics WHERE site_id=$1")
         .bind(site)
         .execute(&mut *tx)
@@ -4107,7 +4135,13 @@ async fn verify_search_console_property(
     // domain change while Google was checking leaves it untouched.
     let updated = sqlx::query(
         "UPDATE search_console_integrations i
-         SET property_url=$2,last_error=NULL,updated_at=now()
+         SET property_url=$2,updated_at=now(),
+           -- A different property has not been synced yet; the same one keeps its last
+           -- sync's outcome.
+           last_error=CASE WHEN i.property_url IS DISTINCT FROM $2
+             THEN NULL ELSE i.last_error END,
+           last_synced_at=CASE WHEN i.property_url IS DISTINCT FROM $2
+             THEN NULL ELSE i.last_synced_at END
          FROM sites s
          WHERE i.site_id=$1 AND s.id=i.site_id AND i.refresh_token_encrypted=$3 AND s.domain=$4",
     )
@@ -4161,7 +4195,41 @@ async fn sync_search_console(
     let (property, encrypted) = integration.ok_or(ApiError::NotFound)?;
     let property = property
         .ok_or_else(|| ApiError::BadRequest("No matching Search Console property".into()))?;
-    let access_token = refresh_google_access_token(&s, &encrypted).await?;
+    let started = Utc::now();
+    let result = fetch_search_console_rows(&s, site, &q, &property, &encrypted).await;
+    if let Err(error) = &result {
+        // Recorded so reports can say the last sync failed (manual and scheduled alike).
+        let message = match error {
+            ApiError::BadRequest(message) => message.clone(),
+            _ => "Search Console sync failed; try again, and reconnect if this persists".into(),
+        };
+        // Only for the connection this sync ran on (a reconnect meanwhile re-encrypts the
+        // token), and not over a newer sync that has since succeeded.
+        sqlx::query(
+            "UPDATE search_console_integrations SET last_error=$4,updated_at=now()
+             WHERE site_id=$1 AND refresh_token_encrypted=$2 AND property_url=$3
+               AND (last_synced_at IS NULL OR last_synced_at < $5)",
+        )
+        .bind(site)
+        .bind(&encrypted)
+        .bind(&property)
+        .bind(message)
+        .bind(started)
+        .execute(&s.pool)
+        .await?;
+    }
+    result
+}
+
+/// Fetches `q`'s dates from Search Console and replaces the cached rows for them.
+async fn fetch_search_console_rows(
+    s: &AppState,
+    site: Uuid,
+    q: &RangeQuery,
+    property: &str,
+    encrypted: &str,
+) -> Result<Json<Value>, ApiError> {
+    let access_token = refresh_google_access_token(s, encrypted).await?;
     let url = format!(
         "https://www.googleapis.com/webmasters/v3/sites/{}/searchAnalytics/query",
         url::form_urlencoded::byte_serialize(property.as_bytes()).collect::<String>()
@@ -4199,6 +4267,26 @@ async fn sync_search_console(
         }
     }
     let mut tx = s.pool.begin().await?;
+    // Lock the site before the connection, the order site deletion and Bing syncs take them.
+    sqlx::query("SELECT 1 FROM sites WHERE id=$1 FOR SHARE")
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
+    // Rows fetched for one connection and property never land on a reconnected one.
+    let still_connected: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM search_console_integrations
+         WHERE site_id=$1 AND refresh_token_encrypted=$2 AND property_url=$3 FOR UPDATE",
+    )
+    .bind(site)
+    .bind(encrypted)
+    .bind(property)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if still_connected.is_none() {
+        return Err(ApiError::BadRequest(
+            "Search Console was reconnected during sync; sync again".into(),
+        ));
+    }
     sqlx::query(
         "DELETE FROM search_console_metrics
          WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3",
@@ -5366,7 +5454,37 @@ async fn sync_bing(
     .fetch_optional(&s.pool)
     .await?;
     let (generation, claimed_connection) = claimed.ok_or(ApiError::NotFound)?;
-    let connection = bing_connection(&s, config, site).await?;
+    let result = sync_bing_claimed(&s, config, site, generation, claimed_connection).await;
+    if let Err(error) = &result {
+        // Recorded so reports can say the last sync failed, unless a reconnect or a newer
+        // sync has since taken over the connection.
+        let message = match error {
+            ApiError::BadRequest(message) => message.clone(),
+            _ => "Bing Webmaster sync failed; try again, and reconnect if this persists".into(),
+        };
+        sqlx::query(
+            "UPDATE bing_webmaster_integrations SET last_error=$4,updated_at=now()
+             WHERE site_id=$1 AND connection_id=$2 AND sync_generation=$3",
+        )
+        .bind(site)
+        .bind(claimed_connection)
+        .bind(generation)
+        .bind(message)
+        .execute(&s.pool)
+        .await?;
+    }
+    result
+}
+
+/// The rest of a Bing sync, once it holds sync `generation` of `claimed_connection`.
+async fn sync_bing_claimed(
+    s: &AppState,
+    config: &BingConfig,
+    site: Uuid,
+    generation: i64,
+    claimed_connection: Uuid,
+) -> Result<Json<Value>, ApiError> {
+    let connection = bing_connection(s, config, site).await?;
     // The generation belongs to the connection that claimed it; a reconnect since then starts
     // its own count, so this sync must not run against (or save into) the new connection.
     if connection.connection_id != claimed_connection {
@@ -5382,9 +5500,9 @@ async fn sync_bing(
     let key = &credential;
     let url = Some(site_url.as_str());
     let (queries, pages, traffic) = tokio::try_join!(
-        bing_request::<Vec<BingStatsRow>>(&s, config, "GetQueryStats", key, url, None),
-        bing_request::<Vec<BingStatsRow>>(&s, config, "GetPageStats", key, url, None),
-        bing_request::<Vec<BingTrafficRow>>(&s, config, "GetRankAndTrafficStats", key, url, None),
+        bing_request::<Vec<BingStatsRow>>(s, config, "GetQueryStats", key, url, None),
+        bing_request::<Vec<BingStatsRow>>(s, config, "GetPageStats", key, url, None),
+        bing_request::<Vec<BingTrafficRow>>(s, config, "GetRankAndTrafficStats", key, url, None),
     )?;
     // An unreadable date means Bing's format changed; fail rather than replace the cache with less.
     let bucket = |value: &str| {
@@ -5643,7 +5761,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"search_console_report",
-        "description":"Get cached Google Search Console clicks, impressions, CTR, and weighted position with explicit dates.",
+        "description":"Get cached Google Search Console clicks, impressions, CTR, and weighted position with explicit dates. status says why rows may be empty (not_configured, not_connected, no_property, sync_pending, error, ok) and statusMessage says what to do; check it before reporting an empty result as no search traffic. lastSyncedAt, lastError, propertyUrl and cachedRange (the dates the cache holds) are included.",
         "inputSchema":{
           "type":"object","required":["siteId","from","to"],"additionalProperties":false,
           "properties":{
@@ -5659,7 +5777,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"bing_webmaster_report",
-        "description":"Get cached Bing Webmaster Tools clicks, impressions, CTR, and weighted position with explicit dates. Bing data also covers search engines built on Bing's index, such as DuckDuckGo, Yahoo, and Ecosia. Query and page rows come in roughly weekly buckets, so date ranges shorter than a week can be uneven; date rows are daily site totals.",
+        "description":"Get cached Bing Webmaster Tools clicks, impressions, CTR, and weighted position with explicit dates. Bing data also covers search engines built on Bing's index, such as DuckDuckGo, Yahoo, and Ecosia. Query and page rows come in roughly weekly buckets, so date ranges shorter than a week can be uneven; date rows are daily site totals. status says why rows may be empty (not_configured, not_connected, no_property, sync_pending, error, ok) and statusMessage says what to do; lastSyncedAt, lastError, siteUrl and cachedRange are included.",
         "inputSchema":{
           "type":"object","required":["siteId","from","to"],"additionalProperties":false,
           "properties":{
@@ -6006,24 +6124,25 @@ async fn mcp_search_console_report(
         .bind(limit)
         .fetch_all(&state.pool)
         .await?;
-    let last_synced_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT last_synced_at FROM search_console_integrations WHERE site_id=$1",
-    )
-    .bind(site)
-    .fetch_optional(&state.pool)
-    .await?
-    .flatten();
-    Ok((
+    let status = search_report_status(
+        state,
         site,
-        json!({
-          "siteId":site,"from":from,"to":to,"dimension":dimension,
-          "generatedAt":Utc::now(),"dataThrough":last_synced_at,
-          "rows":rows.into_iter().map(|row|json!({
-            "value":row.0,"clicks":row.1,"impressions":row.2,"ctr":row.3,"position":row.4
-          })).collect::<Vec<_>>(),
-          "evidence":{"source":"Google Search Console cached sync","freshnessField":"dataThrough"}
-        }),
-    ))
+        SearchProvider::Google,
+        dimension,
+        (from, to),
+        !rows.is_empty(),
+    )
+    .await?;
+    let mut report = json!({
+      "siteId":site,"from":from,"to":to,"dimension":dimension,
+      "generatedAt":Utc::now(),"dataThrough":status["lastSyncedAt"],
+      "rows":rows.into_iter().map(|row|json!({
+        "value":row.0,"clicks":row.1,"impressions":row.2,"ctr":row.3,"position":row.4
+      })).collect::<Vec<_>>(),
+      "evidence":{"source":"Google Search Console cached sync","freshnessField":"dataThrough"}
+    });
+    merge_json(&mut report, status);
+    Ok((site, report))
 }
 
 async fn mcp_bing_webmaster_report(
@@ -6043,21 +6162,165 @@ async fn mcp_bing_webmaster_report(
         .unwrap_or(100)
         .clamp(1, 500);
     let rows = bing_rows(&state.pool, site, from, to, dimension, limit).await?;
-    let last_synced_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT last_synced_at FROM bing_webmaster_integrations WHERE site_id=$1",
-    )
-    .bind(site)
-    .fetch_optional(&state.pool)
-    .await?
-    .flatten();
-    Ok((
+    let status = search_report_status(
+        state,
         site,
-        json!({
-          "siteId":site,"from":from,"to":to,"dimension":dimension,
-          "generatedAt":Utc::now(),"dataThrough":last_synced_at,"rows":rows,
-          "evidence":{"source":"Bing Webmaster Tools cached sync","freshnessField":"dataThrough"}
-        }),
-    ))
+        SearchProvider::Bing,
+        dimension,
+        (from, to),
+        !rows.is_empty(),
+    )
+    .await?;
+    let mut report = json!({
+      "siteId":site,"from":from,"to":to,"dimension":dimension,
+      "generatedAt":Utc::now(),"dataThrough":status["lastSyncedAt"],"rows":rows,
+      "evidence":{"source":"Bing Webmaster Tools cached sync","freshnessField":"dataThrough"}
+    });
+    merge_json(&mut report, status);
+    Ok((site, report))
+}
+
+/// Adds `extra`'s fields to the `target` object, replacing any with the same name.
+fn merge_json(target: &mut Value, extra: Value) {
+    if let (Some(target), Value::Object(extra)) = (target.as_object_mut(), extra) {
+        target.extend(extra);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchProvider {
+    Google,
+    Bing,
+}
+
+/// Why a cached search report has the rows it has: `status` and a `statusMessage` that says
+/// what to do next, the connected property, the last sync and its error, and the dates the
+/// cache holds. Lets an agent tell "not connected" or "not synced yet" from "no searches".
+async fn search_report_status(
+    state: &AppState,
+    site: Uuid,
+    provider: SearchProvider,
+    dimension: &str,
+    (from, to): (NaiveDate, NaiveDate),
+    has_rows: bool,
+) -> Result<Value, ApiError> {
+    type StatusRow = (
+        bool,
+        Option<String>,
+        Option<DateTime<Utc>>,
+        Option<String>,
+        Option<String>,
+        Option<NaiveDate>,
+        Option<NaiveDate>,
+    );
+    // Bing keeps query, page, and daily total rows in separate date buckets, so the cached
+    // dates are those of the report's own kind.
+    let kind = match (provider, dimension) {
+        (SearchProvider::Bing, "query" | "page") => dimension,
+        _ => "total",
+    };
+    // The cached dates come from the metrics themselves: Google metrics outlive a deleted
+    // connection.
+    let (name, configured, property_field, tab, sql) = match provider {
+        SearchProvider::Google => (
+            "Google Search Console",
+            state.search_console.is_some(),
+            "propertyUrl",
+            "search",
+            "SELECT i.site_id IS NOT NULL,i.property_url,i.last_synced_at,i.last_error,NULL::text,
+               (SELECT min(metric_date) FROM search_console_metrics m WHERE m.site_id=$1),
+               (SELECT max(metric_date) FROM search_console_metrics m WHERE m.site_id=$1)
+             FROM (SELECT 1) one
+             LEFT JOIN search_console_integrations i ON i.site_id=$1",
+        ),
+        SearchProvider::Bing => (
+            "Bing Webmaster Tools",
+            state.bing.is_some(),
+            "siteUrl",
+            "bing",
+            "SELECT i.site_id IS NOT NULL,i.site_url,i.last_synced_at,i.last_error,i.auth_kind,
+               (SELECT min(metric_date) FROM bing_webmaster_metrics m
+                WHERE m.site_id=$1 AND m.kind=$2),
+               (SELECT max(metric_date) FROM bing_webmaster_metrics m
+                WHERE m.site_id=$1 AND m.kind=$2)
+             FROM (SELECT 1) one
+             LEFT JOIN bing_webmaster_integrations i ON i.site_id=$1",
+        ),
+    };
+    let query = sqlx::query_as(sql).bind(site);
+    let query = match provider {
+        SearchProvider::Bing => query.bind(kind),
+        SearchProvider::Google => query,
+    };
+    let (connected, property, last_synced_at, last_error, auth_kind, cached_from, cached_through): StatusRow =
+        query.fetch_one(&state.pool).await?;
+    // A Bing connection made with OAuth cannot sync once the OAuth client is removed, even
+    // while API-key connections still can.
+    let oauth_missing = auth_kind.as_deref() == Some("oauth")
+        && state
+            .bing
+            .as_ref()
+            .is_some_and(|config| config.oauth.is_none());
+    let status = integration_status(
+        configured && !oauth_missing,
+        connected,
+        property.is_some(),
+        last_synced_at.is_some(),
+        last_error.is_some(),
+    );
+    let dashboard = format!("{}/app/{site}/{tab}", state.public_url);
+    let cached = cached_from.zip(cached_through);
+    let message = match status {
+        IntegrationStatus::NotConfigured if oauth_missing => format!(
+            "This site's {name} connection signed in with Microsoft, which this Slimlytics deployment no longer supports, so it cannot sync. Rows below, if any, were cached before. Reconnect with an API key in the Slimlytics dashboard: {dashboard}"
+        ),
+        IntegrationStatus::NotConfigured => format!(
+            "{name} is not set up on this Slimlytics deployment, so no search data syncs. Rows below, if any, were cached before. The deployment's operator must add its credentials."
+        ),
+        IntegrationStatus::NotConnected if cached.is_some() => format!(
+            "{name} is no longer connected for this site; rows below, if any, were cached while it was. Reconnect it in the Slimlytics dashboard: {dashboard}"
+        ),
+        IntegrationStatus::NotConnected => format!(
+            "{name} is not connected for this site. Connect it in the Slimlytics dashboard: {dashboard}"
+        ),
+        IntegrationStatus::NoProperty => format!(
+            "{name} is connected, but no verified property matches this site's domain yet.{} Add and verify it in the Slimlytics dashboard: {dashboard}",
+            if cached.is_some() { " Rows below, if any, were cached under an earlier connection." } else { "" }
+        ),
+        IntegrationStatus::SyncPending => format!(
+            "{name} is connected; its first sync has not finished. Rows below, if any, are from an earlier connection. Try again later."
+        ),
+        IntegrationStatus::Error => format!(
+            "The last {name} sync failed: {}. Rows below come from earlier syncs, if any. Reconnect in the Slimlytics dashboard if this persists: {dashboard}",
+            last_error.as_deref().unwrap_or("unknown error")
+        ),
+        IntegrationStatus::Ok if has_rows => format!("Synced from {name}."),
+        IntegrationStatus::Ok => match cached {
+            None if provider == SearchProvider::Bing => format!(
+                "Synced, but {name} has returned no {} rows for this site yet. New sites can take a few days to report.",
+                if kind == "total" { "daily total" } else { kind }
+            ),
+            None => format!(
+                "No {name} rows are cached for this property yet. Syncs fetch recent weeks, and new properties can take a few days to report; sync these dates from the Slimlytics dashboard if they should have data: {dashboard}"
+            ),
+            Some((first, last)) if to < first || from > last => format!(
+                "No cached rows for these dates: cached {name} data covers {first} to {last}. Search data arrives two to three days late."
+            ),
+            Some(_) => format!(
+                "No cached {name} rows for these dates (cached data covers {first} to {last}).",
+                first = cached_from.unwrap_or_default(),
+                last = cached_through.unwrap_or_default()
+            ),
+        },
+    };
+    Ok(json!({
+        "status":status.as_str(),
+        "statusMessage":message,
+        property_field:property,
+        "lastSyncedAt":last_synced_at,
+        "lastError":last_error,
+        "cachedRange":cached.map(|(first, last)| json!({"from":first,"through":last})),
+    }))
 }
 
 async fn record_agent_audit(
