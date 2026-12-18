@@ -181,7 +181,8 @@ pub enum IntegrationStatus {
     SyncPending,
     /// The most recent sync failed; earlier cached rows may still be returned.
     Error,
-    /// Synced; an empty report means the provider had no rows for those dates.
+    /// At least one sync succeeded and none has failed since; dates outside the synced
+    /// windows may still have no cached rows.
     Ok,
 }
 

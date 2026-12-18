@@ -3950,6 +3950,12 @@ async fn disconnect_search_console(
 ) -> Result<StatusCode, ApiError> {
     require_site(&s.pool, u, site, true).await?;
     let mut tx = s.pool.begin().await?;
+    // Lock the connection before the metrics, the order a sync takes them, so the two
+    // cannot deadlock.
+    sqlx::query("SELECT 1 FROM search_console_integrations WHERE site_id=$1 FOR UPDATE")
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
     sqlx::query("DELETE FROM search_console_metrics WHERE site_id=$1")
         .bind(site)
         .execute(&mut *tx)
@@ -4131,8 +4137,11 @@ async fn verify_search_console_property(
     // domain change while Google was checking leaves it untouched.
     let updated = sqlx::query(
         "UPDATE search_console_integrations i
-         SET property_url=$2,last_error=NULL,updated_at=now(),
-           -- A different property has not been synced yet.
+         SET property_url=$2,updated_at=now(),
+           -- A different property has not been synced yet; the same one keeps its last
+           -- sync's outcome.
+           last_error=CASE WHEN i.property_url IS DISTINCT FROM $2
+             THEN NULL ELSE i.last_error END,
            last_synced_at=CASE WHEN i.property_url IS DISTINCT FROM $2
              THEN NULL ELSE i.last_synced_at END
          FROM sites s
@@ -6288,7 +6297,7 @@ async fn search_report_status(
                 if kind == "total" { "daily total" } else { kind }
             ),
             None => format!(
-                "Synced, but {name} has returned no data for this property yet. New properties can take a few days to report."
+                "No {name} rows are cached for this property yet. Syncs fetch recent weeks, and new properties can take a few days to report; sync these dates from the Slimlytics dashboard if they should have data: {dashboard}"
             ),
             Some((first, last)) if to < first || from > last => format!(
                 "No cached rows for these dates: cached {name} data covers {first} to {last}. Search data arrives two to three days late."
