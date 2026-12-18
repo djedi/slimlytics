@@ -1337,6 +1337,67 @@ async fn dimension_report_returns_a_time_series_in_the_site_timezone() {
     );
     assert_eq!(report["truncated"], false);
 
+    // A day with only a custom event still has its visitor, as a one-day summary does.
+    h.insert(&[Ev {
+        at: "2026-10-07T18:00:00Z",
+        visitor: "e",
+        session: Some("e1"),
+        name: Some("signup"),
+        path: "/",
+        ..Default::default()
+    }])
+    .await;
+    let series = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07","dimension":"date"}),
+        )
+        .await;
+    let day = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"}),
+        )
+        .await;
+    assert_eq!(
+        series["rows"][0]["views"],
+        day["metrics"]["pageViews"]["current"]
+    );
+    assert_eq!(
+        series["rows"][0]["visitors"],
+        day["metrics"]["visitors"]["current"]
+    );
+    assert_eq!(
+        series["rows"][0]["sessions"],
+        day["metrics"]["sessions"]["current"]
+    );
+    assert_eq!(series["rows"][0]["visitors"], 2, "{series}");
+
+    // Without a limit, a whole hourly series comes back (more than 500 rows).
+    sqlx::query(
+        "INSERT INTO events(site_id,occurred_at,visitor_id,session_id,url,path)
+         SELECT $1,t,'h','h'||t,'https://example.com/','/'
+         FROM generate_series('2026-08-01T06:00:00Z'::timestamptz,
+                              '2026-08-26T05:00:00Z'::timestamptz,'1 hour') t",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let hourly = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-08-01","to":"2026-08-25","dimension":"hour"}),
+        )
+        .await;
+    assert_eq!(
+        hourly["rows"].as_array().unwrap().len(),
+        600,
+        "{}",
+        hourly["truncated"]
+    );
+    assert_eq!(hourly["truncated"], false);
+
     let hours = h
         .call(
             "dimension_report",
@@ -1465,6 +1526,25 @@ async fn dimension_report_returns_a_time_series_in_the_site_timezone() {
     assert_eq!(search["rows"][0]["value"], "2026-10-05", "{search}");
     assert_eq!(search["rows"][1]["value"], "2026-10-06");
     assert_eq!(search["truncated"], false);
+    // More than 100 days of Search Console dates come back without a limit.
+    sqlx::query(
+        "INSERT INTO search_console_metrics(
+           site_id,metric_date,query,page,country,device,clicks,impressions,ctr,position
+         ) SELECT $1,d::date,'q','p','usa','DESKTOP',1,10,0.1,3
+           FROM generate_series('2026-01-01'::date,'2026-05-31'::date,'1 day') d",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let long = h
+        .call(
+            "search_console_report",
+            json!({"siteId":h.site,"from":"2026-01-01","to":"2026-05-31","dimension":"date"}),
+        )
+        .await;
+    assert_eq!(long["rows"].as_array().unwrap().len(), 151);
+    assert_eq!(long["truncated"], false);
     let cut = h
         .call(
             "search_console_report",
