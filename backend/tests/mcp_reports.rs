@@ -1910,10 +1910,11 @@ async fn channels_group_sources() {
         .await
         .unwrap();
     let own: &'static str = Box::leak(domain.into_boxed_str());
-    let ev = |visitor, referrer: Option<&'static str>, source, medium| Ev {
+    // Each visitor views its own page, so each event's channel can be checked.
+    let ev = |visitor: &'static str, referrer: Option<&'static str>, source, medium| Ev {
         at: "2026-10-07T12:00:00Z",
         visitor,
-        path: "/",
+        path: Box::leak(format!("/{visitor}/").into_boxed_str()),
         referrer_host: referrer,
         utm_source: source,
         utm_medium: medium,
@@ -1975,6 +1976,19 @@ async fn channels_group_sources() {
             ev("u", None, Some("mailchimp-alternative"), None),
             "Other Campaign",
         ),
+        (ev("v", None, Some("partner"), Some("cpc")), "Paid Other"),
+        (
+            ev("w", None, Some("gemini.google.com"), None),
+            "AI Assistants",
+        ),
+        (
+            ev("x", None, Some("google.co.uk"), Some("cpc")),
+            "Paid Search",
+        ),
+        (
+            ev("y", Some("pinterest.example.com"), None, None),
+            "Referral",
+        ),
     ];
     h.insert(
         &cases
@@ -1984,6 +1998,24 @@ async fn channels_group_sources() {
     )
     .await;
     let range = json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"});
+    let mut by_page = range.clone();
+    by_page["dimension"] = json!("page");
+    by_page["secondaryDimension"] = json!("channel");
+    let report = h.call("dimension_report", by_page).await;
+    let assigned: std::collections::BTreeMap<String, String> = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["secondary"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    for (event, channel) in &cases {
+        assert_eq!(assigned[event.path], *channel, "{}", event.path);
+    }
     let mut arguments = range.clone();
     arguments["dimension"] = json!("channel");
     let report = h.call("dimension_report", arguments).await;
@@ -2014,7 +2046,7 @@ async fn channels_group_sources() {
         .iter()
         .find(|row| row["value"] == "Google")
         .unwrap();
-    assert_eq!(google["views"], 4, "{report}");
+    assert_eq!(google["views"], 5, "{report}");
 
     // The landing channel of a session.
     h.insert(&[
