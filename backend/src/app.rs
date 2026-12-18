@@ -6069,7 +6069,7 @@ fn coverage_json(
     let (effective_from, note) = match started_on {
         None => (
             None,
-            Some("No events have been recorded for this site yet.".to_owned()),
+            Some("No events are stored for this site: none have been recorded yet, or retention has removed them.".to_owned()),
         ),
         Some(start) if start > to => (
             None,
@@ -6107,7 +6107,7 @@ fn comparison_json(
     let (available, reason) = match started_on {
         None => (
             false,
-            Some("No events have been recorded for this site yet.".to_owned()),
+            Some("No events are stored for this site: none have been recorded yet, or retention has removed them.".to_owned()),
         ),
         Some(start) if start > prior_to => (
             false,
@@ -6637,15 +6637,18 @@ async fn mcp(
             }
             "list_sites" => {
                 principal.require(SITES_READ)?;
+                // When tracking began is analytics data: only for tokens that may read it.
+                let analytics = principal.require(ANALYTICS_READ).is_ok();
                 type SiteRow = (Uuid, String, String, String, i32, Option<DateTime<Utc>>);
                 let sites: Vec<SiteRow> = sqlx::query_as(
                     "SELECT s.id,s.name,s.domain,s.timezone,s.retention_days,
-                   (SELECT min(occurred_at) FROM events e WHERE e.site_id=s.id)
+                   CASE WHEN $2 THEN (SELECT min(occurred_at) FROM events e WHERE e.site_id=s.id) END
                  FROM sites s
                  JOIN site_memberships m ON m.site_id=s.id
                  WHERE m.user_id=$1 ORDER BY s.created_at",
                 )
                 .bind(principal.user_id)
+                .bind(analytics)
                 .fetch_all(&state.pool)
                 .await?;
                 Ok((
@@ -6655,7 +6658,7 @@ async fn mcp(
                   "retentionDays":row.4,"trackingStartedAt":row.5
                 })).collect::<Vec<_>>(),"generatedAt":Utc::now(),
                 "definitions":{
-                  "trackingStartedAt":"Earliest retained event for the site (null before the first event); ranges before it have no data."
+                  "trackingStartedAt":"Earliest retained event for the site; ranges before it have no data. Null when no events are retained, or when the token lacks analytics:read."
                 }}),
                 ))
             }
