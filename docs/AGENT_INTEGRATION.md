@@ -40,7 +40,7 @@ Slimlytics implements JSON-RPC 2.0 lifecycle and tools for the MCP `2025-03-26`,
 - `delete_goal` — delete a goal (`analytics:write`)
 - `conversions_report` — conversions per goal for explicit dates, with daily rows, sources, and the most recent conversions
 
-Every analytics call requires an explicit site ID and inclusive `from`/`to` dates. Results include a generation time, source evidence, definitions where metrics can be ambiguous, and a freshness field such as `dataThrough`.
+Every analytics call requires an explicit site ID and inclusive `from`/`to` dates. Results include a generation time, source evidence, definitions where metrics can be ambiguous, and a freshness field such as `dataThrough`. `list_sites` returns each site's `retentionDays` and `trackingStartedAt` (its earliest retained event; null without `analytics:read`). `analytics_summary` and `dimension_report` return `coverage` (`trackingStartedAt`, `requestedFrom`, `effectiveFrom` and a `note` when the range starts before tracking began), and `analytics_summary` returns `comparison` with the previous period's dates, whether it has data, and why change percentages are null when it does not. A single metric's `change_percent` is also null when its own previous value is zero.
 
 Tool calls are recorded in `agent_audit_log` with the account, token, site, request ID, inputs, action, outcome, and timestamp. Secrets and raw visitor addresses are not included.
 

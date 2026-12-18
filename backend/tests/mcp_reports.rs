@@ -16,6 +16,7 @@ use uuid::Uuid;
 struct Harness {
     router: Router,
     pool: PgPool,
+    session: String,
     token: String,
     user: Uuid,
     site: Uuid,
@@ -105,6 +106,7 @@ async fn harness_with(state: impl FnOnce(PgPool) -> AppState, timezone: &str) ->
     Harness {
         router,
         pool,
+        session,
         token,
         user,
         site,
@@ -120,6 +122,26 @@ fn plain_state(pool: PgPool) -> AppState {
 }
 
 impl Harness {
+    /// A fresh API token with only `scopes`.
+    async fn token_with(&self, scopes: Value) -> String {
+        let minted = self
+            .router
+            .clone()
+            .oneshot(json_request(
+                "POST",
+                "/api/account/tokens",
+                Some(&self.session),
+                json!({"name":"scoped","expiresInDays":1,"scopes":scopes}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(minted.status(), StatusCode::CREATED);
+        body_json(minted.into_body()).await["token"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    }
+
     /// `tools/call` result's structured content; panics on a protocol or tool error.
     async fn call(&self, name: &str, arguments: Value) -> Value {
         let body = self.call_raw(name, arguments).await;
@@ -679,4 +701,215 @@ async fn dimension_report_views_reconcile_with_the_summary() {
             .sum();
         assert_eq!(total, 4, "{dimension}: {rows}");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn reports_state_when_tracking_began_and_why_comparisons_are_missing() {
+    let h = harness_with(plain_state, "America/Denver").await;
+    let site_listed = |sites: &Value| {
+        sites["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|site| site["id"] == json!(h.site))
+            .cloned()
+            .unwrap()
+    };
+    let empty = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08"}),
+        )
+        .await;
+    assert!(empty["coverage"]["trackingStartedAt"].is_null(), "{empty}");
+    assert!(empty["coverage"]["effectiveFrom"].is_null());
+    assert!(empty["coverage"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("No events"));
+    assert_eq!(empty["comparison"]["available"], false, "{empty}");
+    assert!(empty["comparison"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("retention"));
+    assert!(empty["metrics"]["pageViews"]["change_percent"].is_null());
+    assert!(site_listed(&h.call("list_sites", json!({})).await)["trackingStartedAt"].is_null());
+
+    // 2026-10-06 03:00 UTC is still 2026-10-05 in Denver.
+    h.insert(&[
+        Ev {
+            at: "2026-10-06T03:00:00Z",
+            visitor: "a",
+            path: "/",
+            ..Default::default()
+        },
+        Ev {
+            at: "2026-10-07T18:00:00Z",
+            visitor: "b",
+            path: "/",
+            ..Default::default()
+        },
+    ])
+    .await;
+    // The earliest event counts whatever its traffic class.
+    h.insert(&[Ev {
+        at: "2026-10-06T02:00:00Z",
+        visitor: "bot",
+        path: "/",
+        class: Some("bot"),
+        ..Default::default()
+    }])
+    .await;
+    let listed = site_listed(&h.call("list_sites", json!({})).await);
+    assert_eq!(
+        listed["trackingStartedAt"], "2026-10-06T02:00:00Z",
+        "{listed}"
+    );
+    assert_eq!(listed["retentionDays"], 365);
+    sqlx::query("DELETE FROM events WHERE site_id=$1 AND visitor_id='bot'")
+        .bind(h.site)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let listed = site_listed(&h.call("list_sites", json!({})).await);
+    assert_eq!(
+        listed["trackingStartedAt"], "2026-10-06T03:00:00Z",
+        "{listed}"
+    );
+
+    // A token without analytics:read sees sites, not when their tracking began.
+    let sites_only = h.token_with(json!(["sites:read"])).await;
+    let response = h
+        .router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/mcp",
+            Some(&sites_only),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call",
+                   "params":{"name":"list_sites","arguments":{}}}),
+        ))
+        .await
+        .unwrap();
+    let body = body_json(response.into_body()).await;
+    let listed = site_listed(&body["result"]["structuredContent"]);
+    assert!(listed["trackingStartedAt"].is_null(), "{listed}");
+
+    // A range entirely before tracking began has no data at all.
+    let before = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-09-01","to":"2026-09-30"}),
+        )
+        .await;
+    assert!(before["coverage"]["effectiveFrom"].is_null(), "{before}");
+    assert!(before["coverage"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("after this range"));
+
+    let summary = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-09-01","to":"2026-10-08"}),
+        )
+        .await;
+    let coverage = &summary["coverage"];
+    assert_eq!(
+        coverage["trackingStartedAt"], "2026-10-06T03:00:00Z",
+        "{summary}"
+    );
+    assert_eq!(coverage["requestedFrom"], "2026-09-01");
+    assert_eq!(coverage["effectiveFrom"], "2026-10-05");
+    assert!(coverage["note"].as_str().unwrap().contains("2026-10-05"));
+    let comparison = &summary["comparison"];
+    assert_eq!(comparison["available"], false, "{summary}");
+    assert_eq!(comparison["from"], "2026-07-25");
+    assert_eq!(comparison["to"], "2026-08-31");
+    assert!(comparison["reason"]
+        .as_str()
+        .unwrap()
+        .contains("earliest retained event: 2026-10-05"));
+    assert!(summary["metrics"]["pageViews"]["change_percent"].is_null());
+
+    // Tracking began at 21:00 on 10-05, so 10-05 alone is a partial previous day.
+    let late = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-10-06","to":"2026-10-06"}),
+        )
+        .await;
+    assert_eq!(late["comparison"]["available"], true, "{late}");
+    assert!(late["comparison"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("partial"));
+
+    // The previous period (10-05..10-06) holds the first tracked day: comparable (partially).
+    let summary = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-08"}),
+        )
+        .await;
+    assert_eq!(summary["comparison"]["available"], true, "{summary}");
+    assert!(summary["coverage"]["note"].is_null(), "{summary}");
+    // Comparable, but no custom events before: that one change is null.
+    assert!(summary["metrics"]["customEvents"]["change_percent"].is_null());
+    assert!(summary["definitions"]["change_percent"].is_string());
+    assert_eq!(summary["coverage"]["effectiveFrom"], "2026-10-07");
+
+    // The previous period (10-04..10-05) began before tracking: partial.
+    let summary = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-10-06","to":"2026-10-07"}),
+        )
+        .await;
+    assert_eq!(summary["comparison"]["available"], true, "{summary}");
+    assert!(summary["comparison"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("partial"));
+
+    let report = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-09-01","to":"2026-10-08","dimension":"page"}),
+        )
+        .await;
+    assert_eq!(
+        report["coverage"]["effectiveFrom"], "2026-10-05",
+        "{report}"
+    );
+
+    // A previous period with only bot traffic cannot be compared.
+    h.insert(&[
+        Ev {
+            at: "2026-10-12T18:00:00Z",
+            visitor: "c",
+            path: "/",
+            ..Default::default()
+        },
+        Ev {
+            at: "2026-10-11T18:00:00Z",
+            visitor: "crawler",
+            path: "/",
+            class: Some("bot"),
+            ..Default::default()
+        },
+    ])
+    .await;
+    let summary = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-10-12","to":"2026-10-12"}),
+        )
+        .await;
+    assert_eq!(summary["comparison"]["available"], false, "{summary}");
+    assert!(summary["comparison"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("no human traffic"));
 }
