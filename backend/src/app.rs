@@ -6016,7 +6016,7 @@ async fn mcp_analytics_summary(
           },
           "topPages":top_pages,
           "definitions":{
-            "pageViews":"Human page view events; dimension_report rows for the same dates sum to it when not truncated.",
+            "pageViews":"Human page view events; dimension_report rows for the same dates and the same stored events sum to it when not truncated.",
             "customEvents":"Human events other than page views.",
             "visitor":"Distinct site-scoped rotating visitor identifier among human-classified events.",
             "session":"Distinct 30-minute-window session identifier among human-classified events.",
@@ -6099,7 +6099,7 @@ async fn mcp_dimension_report(
           "generatedAt":Utc::now(),"dataThrough":data_through,
           "dimension":dimension,"rows":rows,"truncated":truncated,
           "definitions":{
-            "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates.",
+            "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates and the same stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls).",
             "truncated":"True when more rows exist than limit returned. Raise limit (at most 500) to see more.",
             "visitors":"Distinct visitors with a human page view in the row; a visitor can appear in several rows."
           },
