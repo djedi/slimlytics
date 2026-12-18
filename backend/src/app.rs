@@ -6023,18 +6023,26 @@ fn filters_schema(dimensions: &[ReportDimension]) -> Value {
     json!({
       "type":"array","maxItems":MAX_FILTERS,
       "description":"Only count rows matching every filter. value is a string, or a list of strings for in and not_in. Values compare with what reports show, such as (direct) or unknown; contains and not_contains ignore case, other operators are exact.",
-      "items":{
-        "type":"object","required":["dimension","op","value"],"additionalProperties":false,
-        "properties":{
-          "dimension":{"type":"string","enum":dimension_names(dimensions)},
-          "op":{"type":"string","enum":FILTER_OPS},
-          "value":{"oneOf":[
-            {"type":"string","maxLength":MAX_FILTER_VALUE_LENGTH},
-            {"type":"array","items":{"type":"string","maxLength":MAX_FILTER_VALUE_LENGTH},
+      // in and not_in take a list; every other operator takes one string.
+      "items":{"oneOf":[
+        {
+          "type":"object","required":["dimension","op","value"],"additionalProperties":false,
+          "properties":{
+            "dimension":{"type":"string","enum":dimension_names(dimensions)},
+            "op":{"type":"string","enum":FILTER_OPS.iter().filter(|op| !matches!(**op, "in" | "not_in")).collect::<Vec<_>>()},
+            "value":{"type":"string","maxLength":MAX_FILTER_VALUE_LENGTH}
+          }
+        },
+        {
+          "type":"object","required":["dimension","op","value"],"additionalProperties":false,
+          "properties":{
+            "dimension":{"type":"string","enum":dimension_names(dimensions)},
+            "op":{"type":"string","enum":["in","not_in"]},
+            "value":{"type":"array","items":{"type":"string","maxLength":MAX_FILTER_VALUE_LENGTH},
              "minItems":1,"maxItems":MAX_FILTER_VALUES}
-          ]}
+          }
         }
-      }
+      ]}
     })
 }
 
@@ -6598,6 +6606,14 @@ async fn record_agent_audit(
     input: &Value,
     outcome: &str,
 ) {
+    // jsonb rejects NUL characters, which a refused argument can contain: keep the record
+    // with them replaced.
+    let text = input.to_string();
+    let sanitized = text
+        .contains("\\u0000")
+        .then(|| serde_json::from_str::<Value>(&text.replace("\\u0000", "\\ufffd")).ok())
+        .flatten();
+    let input = sanitized.as_ref().unwrap_or(input);
     if let Err(error) = sqlx::query(
         "INSERT INTO agent_audit_log(
            user_id,api_token_id,site_id,action,request_id,input,outcome

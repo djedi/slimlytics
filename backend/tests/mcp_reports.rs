@@ -1212,6 +1212,51 @@ async fn reports_take_filters_and_a_secondary_dimension() {
         "{unmatched}"
     );
 
+    // The refused NUL filter was still audited.
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_audit_log
+         WHERE user_id=$1 AND action='dimension_report' AND outcome='error'
+           AND input::text LIKE '%nul' || chr(65533) || '%'",
+    )
+    .bind(h.user)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+
+    // The schema ties the value's type to the operator.
+    let listed = h
+        .router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/mcp",
+            Some(&h.token),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        ))
+        .await
+        .unwrap();
+    let listed = body_json(listed.into_body()).await;
+    let report = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "dimension_report")
+        .unwrap();
+    let variants = report["inputSchema"]["properties"]["filters"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(variants[0]["properties"]["value"]["type"], "string");
+    assert!(!variants[0]["properties"]["op"]["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("in")));
+    assert_eq!(variants[1]["properties"]["value"]["type"], "array");
+    assert_eq!(
+        variants[1]["properties"]["op"]["enum"],
+        json!(["in", "not_in"])
+    );
+
     let backwards = h
         .call_raw(
             "search_console_report",
@@ -1224,7 +1269,7 @@ async fn reports_take_filters_and_a_secondary_dimension() {
     );
 
     // Value length counts characters, not bytes.
-    let accented = "é".repeat(512);
+    let accented = "é".repeat(256);
     h.call(
         "dimension_report",
         range(json!({"dimension":"page",
@@ -1235,7 +1280,7 @@ async fn reports_take_filters_and_a_secondary_dimension() {
         .call_raw(
             "dimension_report",
             range(json!({"dimension":"page",
-                         "filters":[{"dimension":"page","op":"eq","value":"é".repeat(513)}]})),
+                         "filters":[{"dimension":"page","op":"eq","value":"é".repeat(257)}]})),
         )
         .await;
     assert!(too_long.to_string().contains("too long"), "{too_long}");

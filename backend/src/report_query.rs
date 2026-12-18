@@ -171,8 +171,9 @@ pub struct Filter {
 
 pub const MAX_FILTERS: usize = 10;
 pub const MAX_VALUES: usize = 50;
-// Kept small enough that the largest valid filter list fits the 2 MiB request body limit.
-pub const MAX_VALUE_LENGTH: usize = 512;
+// Kept small enough that the largest valid filter list fits the 2 MiB request body limit
+// even when every character is a 12-byte JSON escape (10 x 50 x 256 x 12 ≈ 1.5 MiB).
+pub const MAX_VALUE_LENGTH: usize = 256;
 
 /// Reads `[{dimension, op, value}]`. `in` and `not_in` take a list of strings; the other
 /// operators take one string. Comparisons are exact, except `contains` and `not_contains`,
