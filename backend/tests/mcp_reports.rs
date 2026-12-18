@@ -1695,9 +1695,18 @@ async fn entry_and_exit_pages_describe_sessions() {
         )
         .await;
     assert_eq!(report["rows"][0]["bounceRate"], 50.0, "{report}");
-    // A session that matches only through a custom event is not in the engagement figures.
+    // A session that matches only through a custom event is not in the engagement figures:
+    // s5 lands on /blog/ and its only /promo/ event is a custom one.
+    h.insert(&[
+        pv("2026-10-07T13:00:00Z", "s5", "/blog/", None),
+        Ev {
+            name: Some("promo_click"),
+            ..pv("2026-10-07T13:01:00Z", "s5", "/promo/", None)
+        },
+    ])
+    .await;
     let with_signup = json!([{"dimension":"entry_page","op":"eq","value":"/blog/"},
-                             {"dimension":"page","op":"in","value":["/blog/one-off/","/signup/"]}]);
+                             {"dimension":"page","op":"in","value":["/promo/","/signup/"]}]);
     let summary = h
         .call("analytics_summary", range(json!({"filters":with_signup})))
         .await;
@@ -1707,10 +1716,15 @@ async fn entry_and_exit_pages_describe_sessions() {
             range(json!({"dimension":"entry_page","filters":with_signup})),
         )
         .await;
-    assert_eq!(
-        summary["metrics"]["bounceRate"], report["rows"][0]["bounceRate"],
-        "{summary} {report}"
-    );
+    assert_eq!(summary["metrics"]["bounceRate"], 0.0, "{summary}");
+    assert_eq!(report["rows"][0]["bounceRate"], 0.0, "{report}");
+    let daily = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"date","filters":with_signup})),
+        )
+        .await;
+    assert_eq!(daily["rows"][0]["bounceRate"], 0.0, "{daily}");
 
     // Plain reports carry no bounce rate.
     let pages = h

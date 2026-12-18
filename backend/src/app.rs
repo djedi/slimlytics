@@ -6350,8 +6350,9 @@ async fn mcp_dimension_report(
         secondary.map_or("NULL", |dimension| dimension.sql),
         // Sessions in the row with exactly one page view in the range.
         bounce = if sessions {
-            "(100.0*count(DISTINCT session_id) FILTER(WHERE session_page_views=1)
-              /NULLIF(count(DISTINCT session_id),0))::float8"
+            "(100.0*count(DISTINCT session_id)
+                FILTER(WHERE session_page_views=1 AND event_name='pageview')
+              /NULLIF(count(DISTINCT session_id) FILTER(WHERE event_name='pageview'),0))::float8"
         } else {
             "NULL::float8"
         },
@@ -6434,9 +6435,9 @@ async fn mcp_dimension_report(
             "secondary":"With secondaryDimension, each row is one pair of values; views and visitors count that pair.",
             "filters":"Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series).",
             "visitors":"Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows.",
-            "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary, and a bucket can have visitors but no views.",
+            "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary (except with an entry_page, exit_page or entry_source filter, whose sessions are taken over the whole requested range), and a bucket can have visitors but no views.",
             "entryPage":"entry_page and exit_page are the first and last page viewed in the event's session within the requested dates, and entry_source the source of that first page view (the session's acquisition source: combine entry_page with entry_source, not source, to see where landings came from). With entry_page, views are all page views of sessions that started on that page, sessions count those sessions, and bounceRate is the percent of them with one page view. Sessions without page views have no entry page and are not counted.",
-            "bounceRate":"Present when an entry_page, exit_page or entry_source dimension or filter is used: percent of the row's sessions with exactly one page view in the range.",
+            "bounceRate":"Present when an entry_page, exit_page or entry_source dimension or filter is used: percent of the row's sessions with a matching page view that had exactly one page view in the range.",
             "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00 with the UTC offset, so the hour repeated when clocks fall back stays separate) bucket by the site's timezone. The primary dimension decides the order: a time dimension lists rows in time order; any other ranks rows by views here, and by clicks then impressions in search_console_report. date as the primary dimension without a secondaryDimension lists every day of the range, with zeros for days without human events; as a secondaryDimension only days with matching page views appear."
           },
           "evidence":{
