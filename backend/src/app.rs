@@ -6109,7 +6109,7 @@ async fn mcp_analytics_summary(
           "siteId":site,"from":from,"to":to,"timezone":timezone,
           "generatedAt":Utc::now(),"dataThrough":data_through,
           "coverage":coverage_json(started, from, to),
-          "comparison":comparison_json(started, prior, from, to, previous_has_events),
+          "comparison":comparison_json(started, prior, from, to, previous_has_events, !filters.is_empty()),
           "metrics":{
             "pageViews":metric(current.0,previous.0),
             "visitors":metric(current.1,previous.1),
@@ -6204,6 +6204,7 @@ fn comparison_json(
     from: NaiveDate,
     to: NaiveDate,
     previous_has_events: bool,
+    filtered: bool,
 ) -> Value {
     let days = (to - from).num_days() + 1;
     let prior_from = from - ChronoDuration::days(days);
@@ -6218,6 +6219,10 @@ fn comparison_json(
             Some(format!(
                 "No data in the previous period (earliest retained event: {start}, when tracking started or retention cut off), so change percentages are null."
             )),
+        ),
+        _ if !previous_has_events && filtered => (
+            false,
+            Some("No human traffic in the previous period matches the filters, so change percentages are null.".to_owned()),
         ),
         _ if !previous_has_events => (
             false,

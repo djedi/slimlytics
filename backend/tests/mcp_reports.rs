@@ -955,6 +955,75 @@ async fn reports_take_filters_and_a_secondary_dimension() {
     assert_eq!(blog["filters"][0]["op"], "starts_with");
     assert_eq!(blog["topPages"].as_array().unwrap().len(), 2);
 
+    // Filters apply to the previous period too.
+    h.insert(&[
+        Ev {
+            at: "2026-10-06T12:00:00Z",
+            visitor: "p",
+            path: "/blog/one/",
+            ..Default::default()
+        },
+        Ev {
+            at: "2026-10-06T12:00:00Z",
+            visitor: "q",
+            path: "/pricing/",
+            ..Default::default()
+        },
+        Ev {
+            at: "2026-10-06T12:05:00Z",
+            visitor: "q",
+            path: "/about/",
+            ..Default::default()
+        },
+    ])
+    .await;
+    let blog = h
+        .call(
+            "analytics_summary",
+            range(json!({"filters":[{"dimension":"page","op":"starts_with","value":"/blog/"}]})),
+        )
+        .await;
+    assert_eq!(blog["metrics"]["pageViews"]["previous"], 1, "{blog}");
+    assert_eq!(blog["metrics"]["pageViews"]["change_percent"], 200.0);
+    let none_before = h
+        .call(
+            "analytics_summary",
+            range(json!({"filters":[{"dimension":"page","op":"eq","value":"/compare/ynab/"}]})),
+        )
+        .await;
+    assert_eq!(
+        none_before["comparison"]["available"], false,
+        "{none_before}"
+    );
+    assert!(none_before["comparison"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("matches the filters"));
+
+    // Several filters, scalar and list, with a secondary dimension and a limit.
+    let combined = h
+        .call(
+            "dimension_report",
+            range(
+                json!({"dimension":"page","secondaryDimension":"country","limit":1,
+                "filters":[
+                    {"dimension":"source","op":"in","value":["google","newsletter"]},
+                    {"dimension":"page","op":"starts_with","value":"/blog/"},
+                    {"dimension":"country","op":"neq","value":"DE"}
+                ]}),
+            ),
+        )
+        .await;
+    assert_eq!(
+        combined["filters"].as_array().unwrap().len(),
+        3,
+        "{combined}"
+    );
+    assert_eq!(combined["truncated"], true, "{combined}");
+    assert_eq!(combined["rows"][0]["value"], "/blog/one/");
+    assert_eq!(combined["rows"][0]["secondary"], "US");
+    assert_eq!(combined["rows"][0]["views"], 1);
+
     // Landing page by source: what did Google send to /compare/ynab/?
     let report = h
         .call(
