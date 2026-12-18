@@ -179,6 +179,7 @@ struct Ev {
     referrer_host: Option<&'static str>,
     utm_source: Option<&'static str>,
     utm_medium: Option<&'static str>,
+    utm_campaign: Option<&'static str>,
     country: Option<&'static str>,
     class: Option<&'static str>,
     properties: Option<Value>,
@@ -191,8 +192,8 @@ impl Harness {
             sqlx::query(
                 "INSERT INTO events(
                    site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer_host,
-                   utm_source,utm_medium,country_code,traffic_class,properties
-                 ) VALUES($1,$2::timestamptz,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::traffic_class,$13)",
+                   utm_source,utm_medium,country_code,traffic_class,properties,utm_campaign
+                 ) VALUES($1,$2::timestamptz,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::traffic_class,$13,$14)",
             )
             .bind(self.site)
             .bind(event.at)
@@ -207,6 +208,7 @@ impl Harness {
             .bind(event.country)
             .bind(event.class.unwrap_or("human"))
             .bind(event.properties.clone().unwrap_or_else(|| json!({})))
+            .bind(event.utm_campaign)
             .execute(&self.pool)
             .await
             .unwrap();
@@ -1941,6 +1943,38 @@ async fn channels_group_sources() {
         (ev("l", Some(own), None, None), "Internal"),
         (ev("m", Some("example.org"), None, None), "Referral"),
         (ev("n", None, Some("partner"), None), "Other Campaign"),
+        // Look-alike and non-search Google hosts are referrals.
+        (ev("o", Some("google.example.com"), None, None), "Referral"),
+        (ev("p", Some("docs.google.com"), None, None), "Referral"),
+        // A campaign tag alone is a campaign, not direct or internal.
+        (
+            Ev {
+                utm_campaign: Some("launch"),
+                ..ev("q", None, None, None)
+            },
+            "Other Campaign",
+        ),
+        (
+            Ev {
+                utm_campaign: Some("launch"),
+                ..ev("r", Some(own), None, None)
+            },
+            "Other Campaign",
+        ),
+        // A domain-form UTM source is recognised; the campaign source beats the referrer.
+        (
+            ev("s", None, Some("google.com"), Some("cpc")),
+            "Paid Search",
+        ),
+        (
+            ev("t", Some("www.google.com"), Some("facebook"), Some("paid")),
+            "Paid Social",
+        ),
+        // Email sources match whole names only.
+        (
+            ev("u", None, Some("mailchimp-alternative"), None),
+            "Other Campaign",
+        ),
     ];
     h.insert(
         &cases
@@ -1980,7 +2014,7 @@ async fn channels_group_sources() {
         .iter()
         .find(|row| row["value"] == "Google")
         .unwrap();
-    assert_eq!(google["views"], 3, "{report}");
+    assert_eq!(google["views"], 4, "{report}");
 
     // The landing channel of a session.
     h.insert(&[

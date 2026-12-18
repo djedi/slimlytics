@@ -54,12 +54,12 @@ macro_rules! ai_sources {
 }
 macro_rules! search_hosts {
     () => {
-        r"'^(www\.)?(google|bing|yandex|baidu|naver)\.[a-z.]+$|(^|\.)(duckduckgo\.com|ecosia\.org|startpage\.com|kagi\.com|qwant\.com|seznam\.cz)$|^(search\.yahoo|search\.brave|(www\.)?yahoo)\.com$'"
+        r"'^(www\.)?google\.(com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2})$|^(www\.)?bing\.com$|^(www\.)?yandex\.(ru|com|[a-z]{2})$|^(www\.|m\.)?baidu\.com$|^(search\.)?naver\.com$|^(www\.|html\.|lite\.)?duckduckgo\.com$|^(www\.)?(ecosia\.org|startpage\.com|kagi\.com|qwant\.com|seznam\.cz)$|^(search\.yahoo|search\.brave|(www\.)?yahoo)\.com$'"
     };
 }
 macro_rules! search_sources {
     () => {
-        r"'^(google|bing|duckduckgo|ddg|yahoo|ecosia|brave|yandex|baidu|startpage|kagi|qwant|naver)$'"
+        r"'^(google|bing|duckduckgo|ddg|yahoo|ecosia|brave|yandex|baidu|startpage|kagi|qwant|naver)(\.(com|org|ru))?$'"
     };
 }
 macro_rules! social_hosts {
@@ -69,7 +69,7 @@ macro_rules! social_hosts {
 }
 macro_rules! social_sources {
     () => {
-        r"'^(facebook|fb|meta|instagram|ig|twitter|x|linkedin|reddit|youtube|pinterest|tiktok|threads|bluesky|mastodon|hackernews|hn|quora|discord|telegram|whatsapp)$'"
+        r"'^(facebook|fb|meta|instagram|ig|twitter|x|linkedin|reddit|youtube|pinterest|tiktok|threads|bluesky|bsky|mastodon|hackernews|hn|quora|discord|telegram|whatsapp)(\.(com|net|app|in|social))?$'"
     };
 }
 macro_rules! email_hosts {
@@ -84,7 +84,7 @@ macro_rules! email_hosts {
 /// without a recognisable source) or Referral.
 pub const CHANNEL_SQL: &str = concat!(
     "CASE",
-    " WHEN utm_source IS NULL AND utm_medium IS NULL AND referrer_host IS NOT NULL AND ",
+    " WHEN utm_source IS NULL AND utm_medium IS NULL AND utm_campaign IS NULL AND referrer_host IS NOT NULL AND ",
     internal_referrer!(),
     " THEN 'Internal'",
     " WHEN lower(COALESCE(utm_source,'')) ~ ",
@@ -93,18 +93,21 @@ pub const CHANNEL_SQL: &str = concat!(
     ai_hosts!(),
     " THEN 'AI Assistants'",
     " WHEN lower(COALESCE(utm_medium,'')) ~ '^(cpc|ppc|cpm|cpv|cpa|paid|paid[_ -]?(search|social|media)|paidsearch|paidsocial|display|banner|retargeting|ads?)$' THEN CASE",
+    // A recognisable campaign source decides; the referrer is the fallback.
     " WHEN lower(COALESCE(utm_source,'')) ~ ",
     search_sources!(),
-    " OR lower(COALESCE(referrer_host,'')) ~ ",
-    search_hosts!(),
     " THEN 'Paid Search'",
     " WHEN lower(COALESCE(utm_source,'')) ~ ",
     social_sources!(),
-    " OR lower(COALESCE(referrer_host,'')) ~ ",
+    " THEN 'Paid Social'",
+    " WHEN lower(COALESCE(referrer_host,'')) ~ ",
+    search_hosts!(),
+    " THEN 'Paid Search'",
+    " WHEN lower(COALESCE(referrer_host,'')) ~ ",
     social_hosts!(),
     " THEN 'Paid Social' ELSE 'Paid Other' END",
     " WHEN lower(COALESCE(utm_medium,'')) ~ '^(e[-_ ]?mail|newsletter)$'",
-    " OR lower(COALESCE(utm_source,'')) ~ '(e[-_ ]?mail|newsletter|mailchimp|substack|convertkit|klaviyo|sendgrid|beehiiv)'",
+    " OR lower(COALESCE(utm_source,'')) ~ '^(e[-_ ]?mail|newsletter|mailchimp|substack|convertkit|kit|klaviyo|sendgrid|beehiiv|brevo|mailerlite|buttondown)$'",
     " OR lower(COALESCE(referrer_host,'')) ~ ",
     email_hosts!(),
     " THEN 'Email'",
@@ -118,7 +121,7 @@ pub const CHANNEL_SQL: &str = concat!(
     " OR lower(COALESCE(referrer_host,'')) ~ ",
     social_hosts!(),
     " THEN 'Organic Social'",
-    " WHEN utm_source IS NULL AND utm_medium IS NULL AND referrer_host IS NULL THEN 'Direct'",
+    " WHEN utm_source IS NULL AND utm_medium IS NULL AND utm_campaign IS NULL AND referrer_host IS NULL THEN 'Direct'",
     " WHEN referrer_host IS NULL OR ",
     internal_referrer!(),
     " THEN 'Other Campaign'",
@@ -134,7 +137,7 @@ pub const SOURCE_NAME_SQL: &str = concat!(
     r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(claude|claude\.ai)$' THEN 'Claude'",
     r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(gemini|gemini\.google\.com|bard\.google\.com)$' THEN 'Gemini'",
     r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(copilot|copilot\.microsoft\.com)$' THEN 'Copilot'",
-    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(google|(www\.)?google\.[a-z.]+)$' THEN 'Google'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(google|google\.com|(www\.)?google\.(com|[a-z]{2}|co\.[a-z]{2}|com\.[a-z]{2}))$' THEN 'Google'",
     r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(bing|(www\.)?bing\.com)$' THEN 'Bing'",
     r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(duckduckgo|ddg|(www\.)?duckduckgo\.com)$' THEN 'DuckDuckGo'",
     r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(yahoo|(search\.|www\.)?yahoo\.com)$' THEN 'Yahoo'",
