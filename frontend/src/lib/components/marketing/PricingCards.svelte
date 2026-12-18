@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Check } from '@lucide/svelte';
-  import { pricingPlans } from '$lib/marketing/pricing';
+  import { pricingPlans } from '#lib/marketing/pricing.ts';
 
   let { compact = false }: { compact?: boolean } = $props();
 </script>

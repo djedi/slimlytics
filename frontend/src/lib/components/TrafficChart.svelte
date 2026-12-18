@@ -1,6 +1,6 @@
 <script lang="ts">
-  import type { HourPoint, TrendPoint } from '$lib/api';
-  import { compactNumber, niceTicks, trendPaths } from '$lib/ui';
+  import type { HourPoint, TrendPoint } from '#lib/api.ts';
+  import { compactNumber, niceTicks, trendPaths } from '#lib/ui.ts';
 
   let {
     trend,

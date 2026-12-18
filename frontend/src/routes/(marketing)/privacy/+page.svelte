@@ -1,6 +1,6 @@
 <script lang="ts">
   import { Shield } from '@lucide/svelte';
-  import { privacyHighlights } from '$lib/marketing/features';
+  import { privacyHighlights } from '#lib/marketing/features.ts';
 </script>
 
 <svelte:head>

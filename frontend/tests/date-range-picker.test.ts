@@ -1,5 +1,5 @@
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import DateRangePicker from '../src/lib/components/DateRangePicker.svelte';
 import type { Period } from '../src/lib/app-routes';
 
@@ -12,6 +12,11 @@ function setup(period: Period = 28) {
 const day = (label: RegExp) => screen.getByRole('button', { name: label });
 
 describe('date range picker', () => {
+  // jsdom hides closed popovers but has no Popover API to open one, so show the panel outright.
+  const showPopovers = document.createElement('style');
+  showPopovers.textContent = '[popover] { display: block; }';
+  beforeAll(() => document.head.append(showPopovers));
+  afterAll(() => showPopovers.remove());
   afterEach(cleanup);
 
   it('names the current range on its button', () => {

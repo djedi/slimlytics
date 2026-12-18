@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { TRAFFIC_VIEWS, type TrafficView } from '$lib/traffic-view';
+  import { TRAFFIC_VIEWS, type TrafficView } from '#lib/traffic-view.ts';
 
   let { value, onchange }: { value: TrafficView; onchange: (view: TrafficView) => void } = $props();
   const name = `traffic-view-${Math.random().toString(36).slice(2)}`;

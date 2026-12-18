@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Eye, X, Zap } from '@lucide/svelte';
-  import type { LiveEvent, Visitor } from '$lib/api';
-  import { countryLabel, flagEmoji, relativeTime } from '$lib/ui';
+  import type { LiveEvent, Visitor } from '#lib/api.ts';
+  import { countryLabel, flagEmoji, relativeTime } from '#lib/ui.ts';
 
   let {
     visitor,

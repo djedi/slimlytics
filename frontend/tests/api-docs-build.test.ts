@@ -16,7 +16,7 @@ function fixture(css: string) {
   writeFileSync(generated, 'export const dictionary = { "/docs/api": [3] };');
   writeFileSync(
     join(client, '.vite/manifest.json'),
-    JSON.stringify({ '.svelte-kit/generated/client-optimized/nodes/3.js': { css: ['_app/immutable/assets/api.css'] } })
+    JSON.stringify({ '.svelte-kit/generated/build/client-optimized/nodes/3.js': { css: ['_app/immutable/assets/api.css'] } })
   );
   writeFileSync(join(client, '_app/immutable/assets/api.css'), css);
   return { client, generated };

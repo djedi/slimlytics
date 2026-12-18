@@ -1,9 +1,9 @@
 <script lang="ts">
   import { ExternalLink, KeyRound, Lock, ShieldCheck, Terminal } from '@lucide/svelte';
-  import MarketingHeader from '$lib/components/marketing/MarketingHeader.svelte';
-  import MarketingFooter from '$lib/components/marketing/MarketingFooter.svelte';
-  import CodeBlock from '$lib/components/marketing/CodeBlock.svelte';
-  import { cliCommands, installCommand } from '$lib/cli-docs';
+  import MarketingHeader from '#lib/components/marketing/MarketingHeader.svelte';
+  import MarketingFooter from '#lib/components/marketing/MarketingFooter.svelte';
+  import CodeBlock from '#lib/components/marketing/CodeBlock.svelte';
+  import { cliCommands, installCommand } from '#lib/cli-docs.ts';
 
   const toc = [
     ['install', 'Install'],

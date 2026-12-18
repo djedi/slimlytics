@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import type { RequestHandler } from './$types';
-import trackerBundle from '$lib/server/generated/tracker.iife.txt?raw';
-import { trackerBootstrapSource } from '$lib/anti-adblock';
+import trackerBundle from '#lib/server/generated/tracker.iife.txt?raw';
+import { trackerBootstrapSource } from '#lib/anti-adblock.ts';
 
 const MAX_CACHE_ENTRIES = 512;
 const CACHE_CONTROL = 'public, max-age=300, stale-while-revalidate=86400';

@@ -1,6 +1,6 @@
 <script lang="ts">
   import { ArrowUpRight, CreditCard, Sparkles } from '@lucide/svelte';
-  import type { BillingStatus } from '$lib/api';
+  import type { BillingStatus } from '#lib/api.ts';
 
   let {
     status,

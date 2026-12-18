@@ -1,7 +1,7 @@
 <script lang="ts">
   import { Bot, Check, GitFork, Minus, Zap } from '@lucide/svelte';
-  import PricingCards from '$lib/components/marketing/PricingCards.svelte';
-  import { pricingComparison, pricingFaqs } from '$lib/marketing/pricing';
+  import PricingCards from '#lib/components/marketing/PricingCards.svelte';
+  import { pricingComparison, pricingFaqs } from '#lib/marketing/pricing.ts';
 </script>
 
 <svelte:head>
