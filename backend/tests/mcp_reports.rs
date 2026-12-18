@@ -1897,3 +1897,112 @@ async fn self_referrals_are_grouped_as_internal() {
         .unwrap();
     assert_eq!(internal["views"], 6, "{rest}");
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn channels_group_sources() {
+    let h = harness_with(plain_state, "UTC").await;
+    let domain: String = sqlx::query_scalar("SELECT domain FROM sites WHERE id=$1")
+        .bind(h.site)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    let own: &'static str = Box::leak(domain.into_boxed_str());
+    let ev = |visitor, referrer: Option<&'static str>, source, medium| Ev {
+        at: "2026-10-07T12:00:00Z",
+        visitor,
+        path: "/",
+        referrer_host: referrer,
+        utm_source: source,
+        utm_medium: medium,
+        ..Default::default()
+    };
+    let cases = [
+        (
+            ev("a", Some("www.google.com"), None, None),
+            "Organic Search",
+        ),
+        (ev("b", Some("bing.com"), None, None), "Organic Search"),
+        (ev("c", None, Some("google"), None), "Organic Search"),
+        (
+            ev("d", Some("gemini.google.com"), None, None),
+            "AI Assistants",
+        ),
+        (ev("e", Some("chatgpt.com"), None, None), "AI Assistants"),
+        (ev("f", None, Some("google"), Some("cpc")), "Paid Search"),
+        (ev("g", None, Some("facebook"), Some("paid")), "Paid Social"),
+        (
+            ev("h", Some("m.facebook.com"), None, None),
+            "Organic Social",
+        ),
+        (ev("i", None, Some("weekly"), Some("email")), "Email"),
+        (ev("j", Some("mail.google.com"), None, None), "Email"),
+        (ev("k", None, None, None), "Direct"),
+        (ev("l", Some(own), None, None), "Internal"),
+        (ev("m", Some("example.org"), None, None), "Referral"),
+        (ev("n", None, Some("partner"), None), "Other Campaign"),
+    ];
+    h.insert(
+        &cases
+            .iter()
+            .map(|(event, _)| event.clone())
+            .collect::<Vec<_>>(),
+    )
+    .await;
+    let range = json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"});
+    let mut arguments = range.clone();
+    arguments["dimension"] = json!("channel");
+    let report = h.call("dimension_report", arguments).await;
+    let counts: std::collections::BTreeMap<String, i64> = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["views"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    let mut expected = std::collections::BTreeMap::<String, i64>::new();
+    for (_, channel) in &cases {
+        *expected.entry((*channel).to_owned()).or_default() += 1;
+    }
+    assert_eq!(counts, expected);
+
+    // www.google.com and utm_source=google are both Google.
+    let mut arguments = range.clone();
+    arguments["dimension"] = json!("source_name");
+    let report = h.call("dimension_report", arguments).await;
+    let google = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["value"] == "Google")
+        .unwrap();
+    assert_eq!(google["views"], 3, "{report}");
+
+    // The landing channel of a session.
+    h.insert(&[
+        Ev {
+            at: "2026-10-07T13:00:00Z",
+            visitor: "z",
+            path: "/",
+            referrer_host: Some("chatgpt.com"),
+            ..Default::default()
+        },
+        Ev {
+            at: "2026-10-07T13:01:00Z",
+            visitor: "z",
+            path: "/pricing/",
+            referrer_host: Some(own),
+            ..Default::default()
+        },
+    ])
+    .await;
+    let mut arguments = range.clone();
+    arguments["dimension"] = json!("entry_channel");
+    arguments["filters"] = json!([{"dimension":"page","op":"eq","value":"/pricing/"}]);
+    let report = h.call("dimension_report", arguments).await;
+    assert_eq!(report["rows"][0]["value"], "AI Assistants", "{report}");
+}

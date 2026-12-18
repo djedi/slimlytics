@@ -5827,7 +5827,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"dimension_report",
-        "description":"Rank page views, visitors and sessions by a dimension (including entry_page, exit_page and entry_source: each session's first and last page and its landing source, with bounceRate) for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
+        "description":"Rank page views, visitors and sessions by a dimension (including channel, source_name, and entry_page, exit_page, entry_source and entry_channel: each session's first and last page and its landing source and channel, with bounceRate) for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
         "inputSchema":{
           "type":"object","required":["siteId","from","to","dimension"],"additionalProperties":false,
           "properties":{
@@ -6090,8 +6090,9 @@ fn mcp_event_scope(
     let source = if mcp_needs_sessions(filters, dimensions) {
         // The session's landing source uses the same definition as the source dimension.
         let source = find_dimension(EVENT_DIMENSIONS, "source").map_or("NULL", |d| d.sql);
+        let channel = find_dimension(EVENT_DIMENSIONS, "channel").map_or("NULL", |d| d.sql);
         format!(
-            "(SELECT ev.*,s.entry_page,s.exit_page,s.entry_source,
+            "(SELECT ev.*,s.entry_page,s.exit_page,s.entry_source,s.entry_channel,
                 COALESCE(s.page_views,0) session_page_views
               FROM events ev
               LEFT JOIN (
@@ -6099,6 +6100,7 @@ fn mcp_event_scope(
                   (array_agg(path ORDER BY occurred_at,id))[1] entry_page,
                   (array_agg(path ORDER BY occurred_at DESC,id DESC))[1] exit_page,
                   (array_agg({source} ORDER BY occurred_at,id))[1] entry_source,
+                  (array_agg({channel} ORDER BY occurred_at,id))[1] entry_channel,
                   count(*) page_views
                 FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
                   AND traffic_class='human' AND event_name='pageview'
@@ -6515,6 +6517,7 @@ async fn mcp_dimension_report(
             "filters":"Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series).",
             "visitors":"Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows.",
             "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary (except with an entry_page, exit_page or entry_source filter, whose sessions are taken over the whole requested range), and a bucket can have visitors but no views.",
+            "channel":"channel classifies each page view by its UTM source and medium and its referrer: Internal (navigation within the site), AI Assistants (chatgpt.com, perplexity.ai, claude.ai, gemini.google.com, copilot.microsoft.com and others), Paid Search, Paid Social and Paid Other (a paid utm_medium such as cpc), Email, Organic Search, Organic Social, Direct, Other Campaign (UTM tags without a recognisable source) and Referral. entry_channel is the channel of the session's first page view: use it for acquisition. source_name names known platforms (Google for www.google.com and utm_source=google) and otherwise shows the source.",
             "internal":"referrer and source group referrals from the site's own domain, its subdomains, and its configured internal domains as (internal): navigation within the site, not an outside source.",
             "entryPage":"entry_page and exit_page are the first and last page viewed in the event's session within the requested dates, and entry_source the source of that first page view (the session's acquisition source: combine entry_page with entry_source, not source, to see where landings came from). With entry_page, views are all page views of sessions that started on that page, sessions count those sessions, and bounceRate is the percent of them with one page view. Sessions without page views have no entry page and are not counted.",
             "bounceRate":"Present when an entry_page, exit_page or entry_source dimension or filter is used: percent of the row's sessions with a matching page view that had exactly one page view in the range.",

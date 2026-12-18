@@ -41,6 +41,118 @@ pub const SOURCE_SQL: &str = concat!(
     " THEN '(internal)' ELSE referrer_host END)"
 );
 
+// Channel and platform patterns (PostgreSQL regular expressions over lowercased values).
+macro_rules! ai_hosts {
+    () => {
+        r"'^(www\.)?(chatgpt\.com|chat\.openai\.com|perplexity\.ai|claude\.ai|gemini\.google\.com|bard\.google\.com|copilot\.microsoft\.com|you\.com|phind\.com|poe\.com|chat\.deepseek\.com|grok\.com|meta\.ai|chat\.mistral\.ai)$'"
+    };
+}
+macro_rules! ai_sources {
+    () => {
+        r"'^(chatgpt(\.com)?|openai|perplexity(\.ai)?|claude(\.ai)?|gemini|copilot|deepseek|grok)$'"
+    };
+}
+macro_rules! search_hosts {
+    () => {
+        r"'^(www\.)?(google|bing|yandex|baidu|naver)\.[a-z.]+$|(^|\.)(duckduckgo\.com|ecosia\.org|startpage\.com|kagi\.com|qwant\.com|seznam\.cz)$|^(search\.yahoo|search\.brave|(www\.)?yahoo)\.com$'"
+    };
+}
+macro_rules! search_sources {
+    () => {
+        r"'^(google|bing|duckduckgo|ddg|yahoo|ecosia|brave|yandex|baidu|startpage|kagi|qwant|naver)$'"
+    };
+}
+macro_rules! social_hosts {
+    () => {
+        r"'(^|\.)(facebook\.com|fb\.com|instagram\.com|t\.co|twitter\.com|x\.com|linkedin\.com|lnkd\.in|reddit\.com|youtube\.com|youtu\.be|pinterest\.[a-z.]+|tiktok\.com|threads\.net|bsky\.app|mastodon\.social|news\.ycombinator\.com|quora\.com|tumblr\.com|vk\.com|weibo\.com|discord\.com|t\.me|whatsapp\.com)$'"
+    };
+}
+macro_rules! social_sources {
+    () => {
+        r"'^(facebook|fb|meta|instagram|ig|twitter|x|linkedin|reddit|youtube|pinterest|tiktok|threads|bluesky|mastodon|hackernews|hn|quora|discord|telegram|whatsapp)$'"
+    };
+}
+macro_rules! email_hosts {
+    () => {
+        r"'^(mail\.google\.com|outlook\.(live|office|office365)\.com|mail\.yahoo\.com|mail\.proton\.me)$'"
+    };
+}
+
+/// The marketing channel of an event, from its UTM source and medium and its referrer: Internal
+/// (a referral from the site itself, see `internal_referrer!`), AI Assistants, Paid Search, Paid
+/// Social, Paid Other, Email, Organic Search, Organic Social, Direct, Other Campaign (UTM tags
+/// without a recognisable source) or Referral.
+pub const CHANNEL_SQL: &str = concat!(
+    "CASE",
+    " WHEN utm_source IS NULL AND utm_medium IS NULL AND referrer_host IS NOT NULL AND ",
+    internal_referrer!(),
+    " THEN 'Internal'",
+    " WHEN lower(COALESCE(utm_source,'')) ~ ",
+    ai_sources!(),
+    " OR lower(COALESCE(referrer_host,'')) ~ ",
+    ai_hosts!(),
+    " THEN 'AI Assistants'",
+    " WHEN lower(COALESCE(utm_medium,'')) ~ '^(cpc|ppc|cpm|cpv|cpa|paid|paid[_ -]?(search|social|media)|paidsearch|paidsocial|display|banner|retargeting|ads?)$' THEN CASE",
+    " WHEN lower(COALESCE(utm_source,'')) ~ ",
+    search_sources!(),
+    " OR lower(COALESCE(referrer_host,'')) ~ ",
+    search_hosts!(),
+    " THEN 'Paid Search'",
+    " WHEN lower(COALESCE(utm_source,'')) ~ ",
+    social_sources!(),
+    " OR lower(COALESCE(referrer_host,'')) ~ ",
+    social_hosts!(),
+    " THEN 'Paid Social' ELSE 'Paid Other' END",
+    " WHEN lower(COALESCE(utm_medium,'')) ~ '^(e[-_ ]?mail|newsletter)$'",
+    " OR lower(COALESCE(utm_source,'')) ~ '(e[-_ ]?mail|newsletter|mailchimp|substack|convertkit|klaviyo|sendgrid|beehiiv)'",
+    " OR lower(COALESCE(referrer_host,'')) ~ ",
+    email_hosts!(),
+    " THEN 'Email'",
+    " WHEN lower(COALESCE(utm_source,'')) ~ ",
+    search_sources!(),
+    " OR lower(COALESCE(referrer_host,'')) ~ ",
+    search_hosts!(),
+    " THEN 'Organic Search'",
+    " WHEN lower(COALESCE(utm_source,'')) ~ ",
+    social_sources!(),
+    " OR lower(COALESCE(referrer_host,'')) ~ ",
+    social_hosts!(),
+    " THEN 'Organic Social'",
+    " WHEN utm_source IS NULL AND utm_medium IS NULL AND referrer_host IS NULL THEN 'Direct'",
+    " WHEN referrer_host IS NULL OR ",
+    internal_referrer!(),
+    " THEN 'Other Campaign'",
+    " ELSE 'Referral' END"
+);
+
+/// A source by platform name, so www.google.com and utm_source=google are both Google;
+/// unrecognised sources fall back to the source dimension.
+pub const SOURCE_NAME_SQL: &str = concat!(
+    "CASE",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(chatgpt(\.com)?|openai|chat\.openai\.com|(www\.)?chatgpt\.com)$' THEN 'ChatGPT'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(perplexity|(www\.)?perplexity\.ai)$' THEN 'Perplexity'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(claude|claude\.ai)$' THEN 'Claude'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(gemini|gemini\.google\.com|bard\.google\.com)$' THEN 'Gemini'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(copilot|copilot\.microsoft\.com)$' THEN 'Copilot'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(google|(www\.)?google\.[a-z.]+)$' THEN 'Google'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(bing|(www\.)?bing\.com)$' THEN 'Bing'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(duckduckgo|ddg|(www\.)?duckduckgo\.com)$' THEN 'DuckDuckGo'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(yahoo|(search\.|www\.)?yahoo\.com)$' THEN 'Yahoo'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(ecosia|(www\.)?ecosia\.org)$' THEN 'Ecosia'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(brave|search\.brave\.com)$' THEN 'Brave Search'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(facebook|fb|([a-z]+\.)?facebook\.com)$' THEN 'Facebook'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(instagram|ig|([a-z]+\.)?instagram\.com)$' THEN 'Instagram'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(twitter|x|t\.co|(www\.)?(twitter|x)\.com)$' THEN 'X'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(linkedin|lnkd\.in|([a-z]+\.)?linkedin\.com)$' THEN 'LinkedIn'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(reddit|([a-z]+\.)?reddit\.com)$' THEN 'Reddit'",
+    r" WHEN lower(COALESCE(utm_source,referrer_host,'')) ~ '^(youtube|youtu\.be|([a-z]+\.)?youtube\.com)$' THEN 'YouTube'",
+    " ELSE ",
+    "COALESCE(utm_source,CASE WHEN referrer_host IS NULL THEN '(direct)' WHEN ",
+    internal_referrer!(),
+    " THEN '(internal)' ELSE referrer_host END)",
+    " END"
+);
+
 /// Event dimensions, in the order tool schemas list them.
 pub const EVENT_DIMENSIONS: &[Dimension] = &[
     Dimension {
@@ -94,6 +206,16 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
         time: false,
     },
     Dimension {
+        name: "channel",
+        sql: CHANNEL_SQL,
+        time: false,
+    },
+    Dimension {
+        name: "source_name",
+        sql: SOURCE_NAME_SQL,
+        time: false,
+    },
+    Dimension {
         name: "medium",
         sql: "COALESCE(utm_medium,'(none)')",
         time: false,
@@ -118,6 +240,11 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
     Dimension {
         name: "entry_source",
         sql: "COALESCE(entry_source,'(none)')",
+        time: false,
+    },
+    Dimension {
+        name: "entry_channel",
+        sql: "COALESCE(entry_channel,'(none)')",
         time: false,
     },
     // Time buckets in the site's timezone, bound as $4 by every event report.
@@ -196,7 +323,10 @@ pub fn sql_timezone(name: &str) -> &str {
 /// Whether a dimension describes the event's session (its entry or exit page), which a
 /// report computes by joining each session's page views in the range.
 pub fn is_session(dimension: &Dimension) -> bool {
-    matches!(dimension.name, "entry_page" | "exit_page" | "entry_source")
+    matches!(
+        dimension.name,
+        "entry_page" | "exit_page" | "entry_source" | "entry_channel"
+    )
 }
 
 pub fn find(dimensions: &'static [Dimension], name: &str) -> Option<&'static Dimension> {
