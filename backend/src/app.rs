@@ -1438,6 +1438,17 @@ async fn update_internal_domains(
         let domain = canonical_domain(domain).map_err(|_| {
             ApiError::BadRequest(format!("{domain} is not a domain such as app.example.com"))
         })?;
+        // DNS labels: 1 to 63 characters, not starting or ending with a hyphen.
+        if domain.len() > 253
+            || domain.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+            })
+        {
+            return Err(invalid());
+        }
         if !domains.contains(&domain) {
             domains.push(domain);
         }

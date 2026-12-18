@@ -10,9 +10,11 @@
   let error = $state('');
   let saved = $state(false);
 
-  // Reset the form whenever a different site (or a saved update) comes in.
+  // Reset the draft only when the site or its saved domains change, so saving another
+  // setting does not discard unsaved edits.
+  const persisted = $derived(`${site.id}|${(site.internalDomains ?? []).join('\n')}`);
   $effect(() => {
-    text = (site.internalDomains ?? []).join('\n');
+    text = persisted.slice(persisted.indexOf('|') + 1);
   });
 
   async function submit(event: SubmitEvent) {

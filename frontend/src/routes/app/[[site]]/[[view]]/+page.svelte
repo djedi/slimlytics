@@ -1871,7 +1871,7 @@
             </dl>
           </div>
           <SiteIconSettingsCard {site} {apiBase} save={saveSiteIcon} />
-          <InternalDomainsSettingsCard {site} save={saveInternalDomains} />
+          {#key site.id}<InternalDomainsSettingsCard {site} save={saveInternalDomains} />{/key}
           <div class="panel settings-card">
             <p class="eyebrow">Collection</p>
             <h2>{collectionHealth?.lastAcceptedAt ? 'Receiving events' : 'Waiting for events'}</h2>

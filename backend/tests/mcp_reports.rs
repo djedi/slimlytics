@@ -1807,6 +1807,8 @@ async fn self_referrals_are_grouped_as_internal() {
         "checkout.stripe.com?x=1",
         "checkout.stripe.com#top",
         "checkout.stripe.com:443",
+        "-checkout.stripe.com",
+        "checkout-.stripe.com",
         "checkout.stripe.com\\",
     ] {
         let refused = set(json!([bad])).await;
