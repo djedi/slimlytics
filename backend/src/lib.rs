@@ -13,6 +13,7 @@ pub mod marketing;
 pub mod models;
 pub mod porkbun;
 pub mod privacy;
+pub mod report_query;
 pub mod reporting;
 pub mod search_console;
 pub mod server_ingest;

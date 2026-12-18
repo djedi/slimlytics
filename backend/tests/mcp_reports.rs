@@ -913,3 +913,150 @@ async fn reports_state_when_tracking_began_and_why_comparisons_are_missing() {
         .unwrap()
         .contains("no human traffic"));
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn reports_take_filters_and_a_secondary_dimension() {
+    let h = harness_with(plain_state, "UTC").await;
+    let pv = |visitor, path, source: Option<&'static str>, country| Ev {
+        at: "2026-10-07T12:00:00Z",
+        visitor,
+        path,
+        utm_source: source,
+        country: Some(country),
+        ..Default::default()
+    };
+    h.insert(&[
+        pv("a", "/blog/one/", Some("google"), "US"),
+        pv("a", "/blog/two/", Some("google"), "US"),
+        pv("b", "/blog/one/", Some("newsletter"), "DE"),
+        pv("c", "/compare/ynab/", Some("google"), "US"),
+        pv("d", "/", None, "SG"),
+        // 100%_off must match literally, not as a pattern.
+        pv("e", "/100%_off/", Some("Google"), "US"),
+    ])
+    .await;
+    let range = |extra: Value| {
+        let mut arguments = json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"});
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        arguments
+    };
+
+    let blog = h
+        .call(
+            "analytics_summary",
+            range(json!({"filters":[{"dimension":"page","op":"starts_with","value":"/blog/"}]})),
+        )
+        .await;
+    assert_eq!(blog["metrics"]["pageViews"]["current"], 3, "{blog}");
+    assert_eq!(blog["metrics"]["visitors"]["current"], 2);
+    assert_eq!(blog["filters"][0]["op"], "starts_with");
+    assert_eq!(blog["topPages"].as_array().unwrap().len(), 2);
+
+    // Landing page by source: what did Google send to /compare/ynab/?
+    let report = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page","secondaryDimension":"source",
+                         "filters":[{"dimension":"source","op":"eq","value":"google"}]})),
+        )
+        .await;
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{report}");
+    assert!(rows.iter().all(|row| row["secondary"] == "google"));
+    assert_eq!(report["secondaryDimension"], "source");
+    assert!(rows
+        .iter()
+        .any(|row| row["value"] == "/compare/ynab/" && row["views"] == 1));
+
+    // contains ignores case; in takes a list; neq keeps rows whose value is missing.
+    let total = |report: &Value| -> i64 {
+        report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["views"].as_i64().unwrap())
+            .sum()
+    };
+    let google = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"country",
+                         "filters":[{"dimension":"source","op":"contains","value":"GOOG"}]})),
+        )
+        .await;
+    assert_eq!(total(&google), 4, "{google}");
+    let listed = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"country","op":"in","value":["DE","SG"]}]})),
+        )
+        .await;
+    assert_eq!(total(&listed), 2, "{listed}");
+    let not_google = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"source","op":"neq","value":"google"}]})),
+        )
+        .await;
+    assert_eq!(total(&not_google), 3, "{not_google}");
+    let literal = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"page","op":"starts_with","value":"/100%_"}]})),
+        )
+        .await;
+    assert_eq!(total(&literal), 1, "{literal}");
+
+    for (arguments, message) in [
+        (
+            json!({"dimension":"page","secondaryDimension":"page"}),
+            "must differ",
+        ),
+        (
+            json!({"dimension":"page","filters":[{"dimension":"nope","op":"eq","value":"x"}]}),
+            "filter dimension",
+        ),
+        (
+            json!({"dimension":"page","filters":[{"dimension":"page","op":"like","value":"x"}]}),
+            "filter op",
+        ),
+        (
+            json!({"dimension":"page","filters":[{"dimension":"page","op":"in","value":"x"}]}),
+            "list",
+        ),
+    ] {
+        let refused = h.call_raw("dimension_report", range(arguments)).await;
+        let text = refused.to_string();
+        assert!(text.contains(message), "{text}");
+    }
+
+    sqlx::query(
+        "INSERT INTO search_console_metrics(
+           site_id,metric_date,query,page,country,device,clicks,impressions,ctr,position
+         ) VALUES
+           ($1,'2026-10-07','ynab alternative','https://example.com/compare/ynab/','usa','DESKTOP',5,50,0.1,4),
+           ($1,'2026-10-07','ynab alternative','https://example.com/blog/one/','usa','DESKTOP',1,30,0.03,9),
+           ($1,'2026-10-07','envelope budget','https://example.com/','usa','MOBILE',9,20,0.45,1)",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let search = h
+        .call(
+            "search_console_report",
+            range(json!({"dimension":"query","secondaryDimension":"page",
+                         "filters":[{"dimension":"query","op":"contains","value":"YNAB"}]})),
+        )
+        .await;
+    let rows = search["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{search}");
+    assert_eq!(rows[0]["secondary"], "https://example.com/compare/ynab/");
+    assert_eq!(rows[0]["clicks"], 5.0);
+}
