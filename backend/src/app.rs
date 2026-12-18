@@ -37,7 +37,7 @@ use crate::{
         bind_all, conditions as filter_conditions, describe as describe_filters,
         find as find_dimension, names as dimension_names, parse_filters, Bind as FilterBind,
         Dimension as ReportDimension, Filter as ReportFilter, EVENT_DIMENSIONS, MAX_FILTERS,
-        OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
+        MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH, OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
     },
     reporting::{
         compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, HourSlot, TrafficView,
@@ -6031,8 +6031,9 @@ fn filters_schema(dimensions: &[ReportDimension]) -> Value {
           "dimension":{"type":"string","enum":dimension_names(dimensions)},
           "op":{"type":"string","enum":FILTER_OPS},
           "value":{"oneOf":[
-            {"type":"string"},
-            {"type":"array","items":{"type":"string"},"minItems":1,"maxItems":100}
+            {"type":"string","maxLength":MAX_FILTER_VALUE_LENGTH},
+            {"type":"array","items":{"type":"string","maxLength":MAX_FILTER_VALUE_LENGTH},
+             "minItems":1,"maxItems":100}
           ]}
         }
       }
@@ -6122,7 +6123,7 @@ async fn mcp_analytics_summary(
           "filters":describe_filters(&filters),
           "definitions":{
             "filters":"Only events matching every filter are counted, in both periods; sessions, bounce rate and duration are computed from those events.",
-            "pageViews":"Human page view events; dimension_report rows for the same dates and the same stored events sum to it when not truncated.",
+            "pageViews":"Human page view events; dimension_report rows for the same dates, filters and stored events sum to it when not truncated.",
             "customEvents":"Human events other than page views.",
             "visitor":"Distinct site-scoped rotating visitor identifier among human-classified events.",
             "session":"Distinct 30-minute-window session identifier among human-classified events.",
@@ -6373,6 +6374,7 @@ async fn mcp_search_console_report(
         dimension,
         (from, to),
         !rows.is_empty(),
+        !filters.is_empty(),
     )
     .await?;
     let mut report = json!({
@@ -6419,6 +6421,7 @@ async fn mcp_bing_webmaster_report(
         dimension,
         (from, to),
         !rows.is_empty(),
+        false,
     )
     .await?;
     let mut report = json!({
@@ -6453,6 +6456,7 @@ async fn search_report_status(
     dimension: &str,
     (from, to): (NaiveDate, NaiveDate),
     has_rows: bool,
+    filtered: bool,
 ) -> Result<Value, ApiError> {
     type StatusRow = (
         bool,
@@ -6545,6 +6549,9 @@ async fn search_report_status(
             last_error.as_deref().unwrap_or("unknown error")
         ),
         IntegrationStatus::Ok if has_rows => format!("Synced from {name}."),
+        IntegrationStatus::Ok if filtered && cached.is_some_and(|(first, last)| from <= last && to >= first) => format!(
+            "Synced from {name}; no cached rows for these dates match the filters."
+        ),
         IntegrationStatus::Ok => match cached {
             None if provider == SearchProvider::Bing => format!(
                 "Synced, but {name} has returned no {} rows for this site yet. New sites can take a few days to report.",

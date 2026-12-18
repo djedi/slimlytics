@@ -171,7 +171,7 @@ pub struct Filter {
 
 pub const MAX_FILTERS: usize = 10;
 const MAX_VALUES: usize = 100;
-const MAX_VALUE_LENGTH: usize = 2048;
+pub const MAX_VALUE_LENGTH: usize = 2048;
 
 /// Reads `[{dimension, op, value}]`. `in` and `not_in` take a list of strings; the other
 /// operators take one string. Comparisons are exact, except `contains` and `not_contains`,
@@ -204,7 +204,7 @@ pub fn parse_filters(
                     .as_str()
                     .ok_or("filter values must be strings")?
                     .to_owned();
-                if value.len() > MAX_VALUE_LENGTH {
+                if value.chars().count() > MAX_VALUE_LENGTH {
                     return Err("filter value is too long".into());
                 }
                 Ok(value)

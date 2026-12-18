@@ -917,7 +917,11 @@ async fn reports_state_when_tracking_began_and_why_comparisons_are_missing() {
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
 async fn reports_take_filters_and_a_secondary_dimension() {
-    let h = harness_with(plain_state, "UTC").await;
+    let h = harness_with(
+        |pool| plain_state(pool).with_search_console(google_config()),
+        "UTC",
+    )
+    .await;
     let pv = |visitor, path, source: Option<&'static str>, country| Ev {
         at: "2026-10-07T12:00:00Z",
         visitor,
@@ -1128,4 +1132,47 @@ async fn reports_take_filters_and_a_secondary_dimension() {
     assert_eq!(rows.len(), 2, "{search}");
     assert_eq!(rows[0]["secondary"], "https://example.com/compare/ynab/");
     assert_eq!(rows[0]["clicks"], 5.0);
+
+    // Synced rows exist for the dates, but none match: say so, not "no cached rows".
+    sqlx::query(
+        "INSERT INTO search_console_integrations(
+           site_id,property_url,refresh_token_encrypted,connected_by,last_synced_at
+         ) VALUES($1,'sc-domain:example.com','x',$2,now())",
+    )
+    .bind(h.site)
+    .bind(h.user)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let unmatched = h
+        .call(
+            "search_console_report",
+            range(json!({"filters":[{"dimension":"query","op":"eq","value":"nothing like it"}]})),
+        )
+        .await;
+    assert_eq!(unmatched["rows"], json!([]));
+    assert!(
+        unmatched["statusMessage"]
+            .as_str()
+            .unwrap()
+            .contains("match the filters"),
+        "{unmatched}"
+    );
+
+    // Value length counts characters, not bytes.
+    let accented = "é".repeat(2048);
+    h.call(
+        "dimension_report",
+        range(json!({"dimension":"page",
+                     "filters":[{"dimension":"page","op":"eq","value":accented}]})),
+    )
+    .await;
+    let too_long = h
+        .call_raw(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"page","op":"eq","value":"é".repeat(2049)}]})),
+        )
+        .await;
+    assert!(too_long.to_string().contains("too long"), "{too_long}");
 }
