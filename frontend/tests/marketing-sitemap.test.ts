@@ -6,6 +6,13 @@ const sitemap = readFileSync(resolve(__dirname, '../static/sitemap.xml'), 'utf8'
 const robots = readFileSync(resolve(__dirname, '../static/robots.txt'), 'utf8');
 const locs = [...sitemap.matchAll(/<loc>([^<]+)<\/loc>/g)].map((match) => match[1]);
 
+describe('page descriptions', () => {
+  it('leaves descriptions to individual routes instead of adding a shared fallback', () => {
+    const appTemplate = readFileSync(resolve(__dirname, '../src/app.html'), 'utf8');
+    expect(appTemplate).not.toMatch(/<meta\s+name="description"/i);
+  });
+});
+
 describe('sitemap.xml', () => {
   it('lists the public marketing and docs pages', () => {
     for (const path of ['/', '/pricing', '/privacy', '/terms', '/about', '/docs', '/docs/mcp', '/docs/cli', '/docs/api']) {
