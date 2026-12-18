@@ -35,10 +35,11 @@ use crate::{
     privacy::sanitize_url,
     report_query::{
         bind_all, conditions as filter_conditions, describe as describe_filters,
-        find as find_dimension, names as dimension_names, parse_filters, sql_timezone,
-        Bind as FilterBind, Dimension as ReportDimension, Filter as ReportFilter, EVENT_DIMENSIONS,
-        MAX_FILTERS, MAX_TIME_ROWS, MAX_VALUES as MAX_FILTER_VALUES,
-        MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH, OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
+        find as find_dimension, is_session as is_session_dimension, names as dimension_names,
+        parse_filters, sql_timezone, Bind as FilterBind, Dimension as ReportDimension,
+        Filter as ReportFilter, EVENT_DIMENSIONS, MAX_FILTERS, MAX_TIME_ROWS,
+        MAX_VALUES as MAX_FILTER_VALUES, MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH,
+        OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
     },
     reporting::{
         compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, HourSlot, TrafficView,
@@ -5754,7 +5755,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"dimension_report",
-        "description":"Rank page views, visitors and sessions by a dimension for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
+        "description":"Rank page views, visitors and sessions by a dimension (including entry_page and exit_page, the first and last page of each session, with bounceRate) for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
         "inputSchema":{
           "type":"object","required":["siteId","from","to","dimension"],"additionalProperties":false,
           "properties":{
@@ -6005,18 +6006,48 @@ fn mcp_secondary_dimension(
 
 /// `FROM … WHERE …` for a site's human events in [$2, $3) (site $1) that match `filters`.
 /// $4 is the site's timezone, which time dimensions bucket by; filter placeholders follow from
-/// $5. Returns the clause, its binds, and the next placeholder.
-fn mcp_event_scope(filters: &[ReportFilter]) -> (String, Vec<FilterBind>, usize) {
+/// $5. When a filter or one of `dimensions` is about sessions, each event also carries its
+/// session's `entry_page`, `exit_page` and `session_page_views` (from the session's page views
+/// in the range). Returns the clause, its binds, and the next placeholder.
+fn mcp_event_scope(
+    filters: &[ReportFilter],
+    dimensions: &[&ReportDimension],
+) -> (String, Vec<FilterBind>, usize) {
     let mut next = 5;
     let (conditions, binds) = filter_conditions(filters, &mut next);
+    let source = if mcp_needs_sessions(filters, dimensions) {
+        "(SELECT ev.*,s.entry_page,s.exit_page,COALESCE(s.page_views,0) session_page_views
+          FROM events ev
+          LEFT JOIN (
+            SELECT session_id,
+              (array_agg(path ORDER BY occurred_at,id))[1] entry_page,
+              (array_agg(path ORDER BY occurred_at DESC,id DESC))[1] exit_page,
+              count(*) page_views
+            FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
+              AND traffic_class='human' AND event_name='pageview'
+            GROUP BY session_id
+          ) s ON s.session_id=ev.session_id
+          WHERE ev.site_id=$1 AND ev.occurred_at >= $2 AND ev.occurred_at < $3
+            AND ev.traffic_class='human') events"
+    } else {
+        "events"
+    };
     (
         format!(
-            "FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
+            "FROM {source} WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
                AND traffic_class='human' AND $4::text IS NOT NULL{conditions}"
         ),
         binds,
         next,
     )
+}
+
+fn mcp_needs_sessions(filters: &[ReportFilter], dimensions: &[&ReportDimension]) -> bool {
+    filters
+        .iter()
+        .map(|filter| filter.dimension)
+        .chain(dimensions.iter().copied())
+        .any(is_session_dimension)
 }
 
 /// The JSON schema of a `filters` argument over `dimensions`.
@@ -6056,7 +6087,7 @@ async fn mcp_analytics_summary(
     require_site(&state.pool, user, site, false).await?;
     let filters = mcp_filters(EVENT_DIMENSIONS, arguments)?;
     let ((start, end, prior), timezone) = bounds(&state.pool, site, from, to).await?;
-    let (scope, binds, _) = mcp_event_scope(&filters);
+    let (scope, binds, _) = mcp_event_scope(&filters, &[]);
     // Read before the counts, so every event up to dataThrough is counted.
     let data_through = data_through(&state.pool, site).await?;
     let counts_sql = format!(
@@ -6287,7 +6318,9 @@ async fn mcp_dimension_report(
         .and_then(Value::as_i64)
         .unwrap_or(default_limit)
         .clamp(1, max_limit);
-    let (scope, binds, next) = mcp_event_scope(&filters);
+    let dimensions: Vec<&ReportDimension> = std::iter::once(column).chain(secondary).collect();
+    let sessions = mcp_needs_sessions(&filters, &dimensions);
+    let (scope, binds, next) = mcp_event_scope(&filters, &dimensions);
     // Rows count page views, like analytics_summary's pageViews and topPages, so they
     // reconcile. A plain time series stands in for a daily summary, so its visitors and
     // sessions count every human event, as the summary's do.
@@ -6295,11 +6328,19 @@ async fn mcp_dimension_report(
     let sql = format!(
         "SELECT ({})::text value,({})::text secondary,
          count(*) FILTER(WHERE event_name='pageview')::bigint views,
-         count(DISTINCT visitor_id)::bigint visitors,count(DISTINCT session_id)::bigint sessions
+         count(DISTINCT visitor_id)::bigint visitors,count(DISTINCT session_id)::bigint sessions,
+         {bounce} bounce_rate
          {scope}{pageviews}
          GROUP BY 1,2 ORDER BY {order} LIMIT ${next}",
         column.sql,
         secondary.map_or("NULL", |dimension| dimension.sql),
+        // Sessions in the row with exactly one page view in the range.
+        bounce = if sessions {
+            "(100.0*count(DISTINCT session_id) FILTER(WHERE session_page_views=1)
+              /NULLIF(count(DISTINCT session_id),0))::float8"
+        } else {
+            "NULL::float8"
+        },
         pageviews = if series {
             ""
         } else {
@@ -6319,7 +6360,9 @@ async fn mcp_dimension_report(
     let zero_fill = column.name == "date" && secondary.is_none();
     // Otherwise one row past the limit says whether the result was cut short.
     let fetch_limit = if zero_fill { MAX_TIME_ROWS } else { limit + 1 };
-    let mut rows: Vec<(String, Option<String>, i64, i64, i64)> = bind_all(
+    // value, secondary, views, visitors, sessions, bounce rate.
+    type Row = (String, Option<String>, i64, i64, i64, Option<f64>);
+    let mut rows: Vec<Row> = bind_all(
         sqlx::query_as(&sql)
             .bind(site)
             .bind(start)
@@ -6338,7 +6381,7 @@ async fn mcp_dimension_report(
         while day <= to {
             let value = day.to_string();
             if !seen.contains(&value) {
-                rows.push((value, None, 0, 0, 0));
+                rows.push((value, None, 0, 0, 0, sessions.then_some(0.0)));
             }
             day = day.succ_opt().unwrap_or(to + ChronoDuration::days(1));
         }
@@ -6348,11 +6391,14 @@ async fn mcp_dimension_report(
     rows.truncate(limit as usize);
     let rows: Vec<Value> = rows
         .into_iter()
-        .map(|(value, second, views, visitors, sessions)| {
+        .map(|(value, second, views, visitors, session_count, bounce_rate)| {
             let mut row =
-                json!({"value":value,"views":views,"visitors":visitors,"sessions":sessions});
+                json!({"value":value,"views":views,"visitors":visitors,"sessions":session_count});
             if secondary.is_some() {
                 row["secondary"] = json!(second);
+            }
+            if let Some(bounce_rate) = bounce_rate {
+                row["bounceRate"] = json!(bounce_rate);
             }
             row
         })
@@ -6375,6 +6421,8 @@ async fn mcp_dimension_report(
             "filters":"Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series).",
             "visitors":"Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows.",
             "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary, and a bucket can have visitors but no views.",
+            "entryPage":"entry_page and exit_page are the first and last page viewed in the event's session within the requested dates ((none) for sessions without page views). With entry_page, views are all page views of sessions that started on that page, sessions count those sessions, and bounceRate is the percent of them with one page view.",
+            "bounceRate":"Present when an entry_page or exit_page dimension or filter is used: percent of the row's sessions with exactly one page view.",
             "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00 with the UTC offset, so the hour repeated when clocks fall back stays separate) bucket by the site's timezone. The primary dimension decides the order: a time dimension lists rows in time order; any other ranks rows by views here, and by clicks then impressions in search_console_report. date as the primary dimension without a secondaryDimension lists every day of the range, with zeros for days without human events; as a secondaryDimension only days with matching page views appear."
           },
           "evidence":{
