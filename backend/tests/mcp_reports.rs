@@ -346,3 +346,64 @@ async fn bing_cached_range_follows_the_report_kind() {
         .unwrap()
         .contains("2026-09-28"));
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn a_failed_manual_bing_sync_is_reported_and_empty_kinds_are_named() {
+    let h = harness_with(
+        |pool| {
+            plain_state(pool).with_bing(BingConfig {
+                api_base: "https://bing.invalid".into(),
+                encryption_key: [2_u8; 32],
+                oauth: None,
+            })
+        },
+        "UTC",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO bing_webmaster_integrations(
+           site_id,site_url,api_key_encrypted,connected_by,last_synced_at
+         ) VALUES($1,'https://example.com/','not-a-key',$2,now())",
+    )
+    .bind(h.site)
+    .bind(h.user)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO bing_webmaster_metrics(site_id,metric_date,kind,value,clicks,impressions)
+         VALUES($1,'2026-10-05','total','',2,10)",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let range = |dimension| json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08","dimension":dimension});
+    // Daily totals exist but no query rows: the message names the missing kind.
+    let queries = h.call("bing_webmaster_report", range("query")).await;
+    assert_eq!(queries["status"], "ok", "{queries}");
+    assert!(queries["cachedRange"].is_null(), "{queries}");
+    assert!(queries["statusMessage"]
+        .as_str()
+        .unwrap()
+        .contains("no query rows"));
+
+    let synced = h
+        .router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &format!("/api/sites/{}/integrations/bing/sync", h.site),
+            Some(&h.token),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert!(!synced.status().is_success());
+    let totals = h.call("bing_webmaster_report", range("date")).await;
+    assert_eq!(totals["status"], "error", "{totals}");
+    assert!(totals["lastError"].is_string());
+    // Rows from the earlier sync are still served.
+    assert_eq!(totals["rows"].as_array().unwrap().len(), 1, "{totals}");
+}

@@ -4174,10 +4174,14 @@ async fn sync_search_console(
             ApiError::BadRequest(message) => message.clone(),
             _ => "Search Console sync failed; try again, and reconnect if this persists".into(),
         };
+        // Only for the connection this sync ran on: a reconnect meanwhile re-encrypts the token.
         sqlx::query(
-            "UPDATE search_console_integrations SET last_error=$2,updated_at=now() WHERE site_id=$1",
+            "UPDATE search_console_integrations SET last_error=$4,updated_at=now()
+             WHERE site_id=$1 AND refresh_token_encrypted=$2 AND property_url=$3",
         )
         .bind(site)
+        .bind(&encrypted)
+        .bind(&property)
         .bind(message)
         .execute(&s.pool)
         .await?;
@@ -5398,7 +5402,37 @@ async fn sync_bing(
     .fetch_optional(&s.pool)
     .await?;
     let (generation, claimed_connection) = claimed.ok_or(ApiError::NotFound)?;
-    let connection = bing_connection(&s, config, site).await?;
+    let result = sync_bing_claimed(&s, config, site, generation, claimed_connection).await;
+    if let Err(error) = &result {
+        // Recorded so reports can say the last sync failed, unless a reconnect or a newer
+        // sync has since taken over the connection.
+        let message = match error {
+            ApiError::BadRequest(message) => message.clone(),
+            _ => "Bing Webmaster sync failed; try again, and reconnect if this persists".into(),
+        };
+        sqlx::query(
+            "UPDATE bing_webmaster_integrations SET last_error=$4,updated_at=now()
+             WHERE site_id=$1 AND connection_id=$2 AND sync_generation=$3",
+        )
+        .bind(site)
+        .bind(claimed_connection)
+        .bind(generation)
+        .bind(message)
+        .execute(&s.pool)
+        .await?;
+    }
+    result
+}
+
+/// The rest of a Bing sync, once it holds sync `generation` of `claimed_connection`.
+async fn sync_bing_claimed(
+    s: &AppState,
+    config: &BingConfig,
+    site: Uuid,
+    generation: i64,
+    claimed_connection: Uuid,
+) -> Result<Json<Value>, ApiError> {
+    let connection = bing_connection(s, config, site).await?;
     // The generation belongs to the connection that claimed it; a reconnect since then starts
     // its own count, so this sync must not run against (or save into) the new connection.
     if connection.connection_id != claimed_connection {
@@ -5414,9 +5448,9 @@ async fn sync_bing(
     let key = &credential;
     let url = Some(site_url.as_str());
     let (queries, pages, traffic) = tokio::try_join!(
-        bing_request::<Vec<BingStatsRow>>(&s, config, "GetQueryStats", key, url, None),
-        bing_request::<Vec<BingStatsRow>>(&s, config, "GetPageStats", key, url, None),
-        bing_request::<Vec<BingTrafficRow>>(&s, config, "GetRankAndTrafficStats", key, url, None),
+        bing_request::<Vec<BingStatsRow>>(s, config, "GetQueryStats", key, url, None),
+        bing_request::<Vec<BingStatsRow>>(s, config, "GetPageStats", key, url, None),
+        bing_request::<Vec<BingTrafficRow>>(s, config, "GetRankAndTrafficStats", key, url, None),
     )?;
     // An unreadable date means Bing's format changed; fail rather than replace the cache with less.
     let bucket = |value: &str| {
@@ -6191,6 +6225,10 @@ async fn search_report_status(
         ),
         IntegrationStatus::Ok if has_rows => format!("Synced from {name}."),
         IntegrationStatus::Ok => match cached {
+            None if provider == SearchProvider::Bing => format!(
+                "Synced, but {name} has returned no {} rows for this site yet. New sites can take a few days to report.",
+                if kind == "total" { "daily total" } else { kind }
+            ),
             None => format!(
                 "Synced, but {name} has returned no data for this property yet. New properties can take a few days to report."
             ),
