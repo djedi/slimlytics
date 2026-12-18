@@ -4131,7 +4131,10 @@ async fn verify_search_console_property(
     // domain change while Google was checking leaves it untouched.
     let updated = sqlx::query(
         "UPDATE search_console_integrations i
-         SET property_url=$2,last_error=NULL,updated_at=now()
+         SET property_url=$2,last_error=NULL,updated_at=now(),
+           -- A different property has not been synced yet.
+           last_synced_at=CASE WHEN i.property_url IS DISTINCT FROM $2
+             THEN NULL ELSE i.last_synced_at END
          FROM sites s
          WHERE i.site_id=$1 AND s.id=i.site_id AND i.refresh_token_encrypted=$3 AND s.domain=$4",
     )
@@ -4185,6 +4188,7 @@ async fn sync_search_console(
     let (property, encrypted) = integration.ok_or(ApiError::NotFound)?;
     let property = property
         .ok_or_else(|| ApiError::BadRequest("No matching Search Console property".into()))?;
+    let started = Utc::now();
     let result = fetch_search_console_rows(&s, site, &q, &property, &encrypted).await;
     if let Err(error) = &result {
         // Recorded so reports can say the last sync failed (manual and scheduled alike).
@@ -4192,15 +4196,18 @@ async fn sync_search_console(
             ApiError::BadRequest(message) => message.clone(),
             _ => "Search Console sync failed; try again, and reconnect if this persists".into(),
         };
-        // Only for the connection this sync ran on: a reconnect meanwhile re-encrypts the token.
+        // Only for the connection this sync ran on (a reconnect meanwhile re-encrypts the
+        // token), and not over a newer sync that has since succeeded.
         sqlx::query(
             "UPDATE search_console_integrations SET last_error=$4,updated_at=now()
-             WHERE site_id=$1 AND refresh_token_encrypted=$2 AND property_url=$3",
+             WHERE site_id=$1 AND refresh_token_encrypted=$2 AND property_url=$3
+               AND (last_synced_at IS NULL OR last_synced_at < $5)",
         )
         .bind(site)
         .bind(&encrypted)
         .bind(&property)
         .bind(message)
+        .bind(started)
         .execute(&s.pool)
         .await?;
     }
@@ -4253,6 +4260,21 @@ async fn fetch_search_console_rows(
         }
     }
     let mut tx = s.pool.begin().await?;
+    // Rows fetched for one connection and property never land on a reconnected one.
+    let still_connected: Option<i32> = sqlx::query_scalar(
+        "SELECT 1 FROM search_console_integrations
+         WHERE site_id=$1 AND refresh_token_encrypted=$2 AND property_url=$3 FOR UPDATE",
+    )
+    .bind(site)
+    .bind(encrypted)
+    .bind(property)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if still_connected.is_none() {
+        return Err(ApiError::BadRequest(
+            "Search Console was reconnected during sync; sync again".into(),
+        ));
+    }
     sqlx::query(
         "DELETE FROM search_console_metrics
          WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3",
