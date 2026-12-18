@@ -2451,6 +2451,16 @@ async fn excluded_paths_are_never_collected_and_hostnames_report() {
     browser(format!("https://{domain}/admin-google/")).await;
     browser(format!("https://app.{domain}/app/budgets/1")).await;
     browser(format!("https://www.{domain}/blog/")).await;
+    // The host is parsed past credentials; an IPv6 literal stays whole.
+    sqlx::query(
+        "INSERT INTO events(site_id,occurred_at,visitor_id,session_id,url,path)
+         VALUES($1,now(),'v6','v6','https://[2001:db8::1]:8443/x','/x'),
+               ($1,now(),'ui','ui','https://user:secret@Docs.Example.com/y','/y')",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
 
     let mut server = json_request(
         "POST",
@@ -2507,7 +2517,7 @@ async fn excluded_paths_are_never_collected_and_hostnames_report() {
             .fetch_all(&h.pool)
             .await
             .unwrap();
-    assert_eq!(paths, vec!["/blog/", "/pricing/", "/thanks/"]);
+    assert_eq!(paths, vec!["/blog/", "/pricing/", "/thanks/", "/x", "/y"]);
 
     let today = chrono::Utc::now().date_naive().to_string();
     let hosts = h
@@ -2523,7 +2533,12 @@ async fn excluded_paths_are_never_collected_and_hostnames_report() {
         .map(|row| row["value"].as_str().unwrap().to_owned())
         .collect();
     values.sort();
-    let mut expected = vec![domain.clone(), format!("www.{domain}")];
+    let mut expected = vec![
+        domain.clone(),
+        format!("www.{domain}"),
+        "[2001:db8::1]".to_owned(),
+        "docs.example.com".to_owned(),
+    ];
     expected.sort();
     assert_eq!(values, expected, "{hosts}");
 
