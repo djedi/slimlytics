@@ -283,7 +283,7 @@ hermes mcp test slimlytics`;
               <tr><td><code>create_goal</code></td><td>Create or reuse a goal, such as a <code>signup</code> event, and get the code that sends the event from the website. Requires analytics:write.</td></tr>
               <tr><td><code>delete_goal</code></td><td>Delete a goal. Requires analytics:write.</td></tr>
               <tr><td><code>conversions_report</code></td><td>Conversions per goal for inclusive from/to dates, with daily rows, sources, and the most recent conversions.</td></tr>
-              <tr><td><code>search_console_report</code></td><td>Read connected Search Console data with integrations:read permission.</td></tr>
+              <tr><td><code>search_console_report</code></td><td>Read connected Search Console data with integrations:read permission. A <code>status</code> field says whether Search Console is connected, syncing, failing, or synced, so an empty result is never mistaken for no searches.</td></tr>
             </tbody>
           </table>
         </div>

@@ -132,3 +132,22 @@ fn recurring_refresh_reloads_a_safe_overlapping_window() {
     assert_eq!(from, NaiveDate::from_ymd_opt(2026, 11, 15).unwrap());
     assert_eq!(to, NaiveDate::from_ymd_opt(2026, 12, 12).unwrap());
 }
+
+#[test]
+fn integration_status_explains_why_a_report_can_be_empty() {
+    use slimlytics_backend::search_console::{integration_status, IntegrationStatus as S};
+    let status = |configured, connected, property, synced, error| {
+        integration_status(configured, connected, property, synced, error)
+    };
+    assert_eq!(status(false, false, false, false, false), S::NotConfigured);
+    assert_eq!(status(true, false, false, false, false), S::NotConnected);
+    assert_eq!(status(true, true, false, false, false), S::NoProperty);
+    assert_eq!(status(true, true, true, false, false), S::SyncPending);
+    assert_eq!(status(true, true, true, true, false), S::Ok);
+    assert_eq!(status(true, true, true, true, true), S::Error);
+    assert_eq!(status(true, true, true, false, true), S::Error);
+    // Cached data stays readable after the deployment loses its OAuth client.
+    assert_eq!(status(false, true, true, true, false), S::Ok);
+    assert_eq!(S::SyncPending.as_str(), "sync_pending");
+    assert_eq!(S::NotConnected.as_str(), "not_connected");
+}

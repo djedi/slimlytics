@@ -38,8 +38,9 @@ use crate::{
     },
     search_console::{
         authorization_url, decrypt_token, domain_property, encrypt_token, forbidden_message,
-        missing_scopes, oauth_state, preferred_property, refresh_date_range, site_resource_url,
-        state_hash, verification_request, verified_property_urls, SearchConsoleConfig,
+        integration_status, missing_scopes, oauth_state, preferred_property, refresh_date_range,
+        site_resource_url, state_hash, verification_request, verified_property_urls,
+        IntegrationStatus, SearchConsoleConfig,
     },
     server_ingest::{
         server_event_classification, valid_server_event_name, validate_server_event,
@@ -5643,7 +5644,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"search_console_report",
-        "description":"Get cached Google Search Console clicks, impressions, CTR, and weighted position with explicit dates.",
+        "description":"Get cached Google Search Console clicks, impressions, CTR, and weighted position with explicit dates. status says why rows may be empty (not_configured, not_connected, no_property, sync_pending, error, ok) and statusMessage says what to do; check it before reporting an empty result as no search traffic. lastSyncedAt, lastError, propertyUrl and cachedRange (the dates the cache holds) are included.",
         "inputSchema":{
           "type":"object","required":["siteId","from","to"],"additionalProperties":false,
           "properties":{
@@ -5659,7 +5660,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"bing_webmaster_report",
-        "description":"Get cached Bing Webmaster Tools clicks, impressions, CTR, and weighted position with explicit dates. Bing data also covers search engines built on Bing's index, such as DuckDuckGo, Yahoo, and Ecosia. Query and page rows come in roughly weekly buckets, so date ranges shorter than a week can be uneven; date rows are daily site totals.",
+        "description":"Get cached Bing Webmaster Tools clicks, impressions, CTR, and weighted position with explicit dates. Bing data also covers search engines built on Bing's index, such as DuckDuckGo, Yahoo, and Ecosia. Query and page rows come in roughly weekly buckets, so date ranges shorter than a week can be uneven; date rows are daily site totals. status says why rows may be empty (not_configured, not_connected, no_property, sync_pending, error, ok) and statusMessage says what to do; lastSyncedAt, lastError, siteUrl and cachedRange are included.",
         "inputSchema":{
           "type":"object","required":["siteId","from","to"],"additionalProperties":false,
           "properties":{
@@ -6006,24 +6007,24 @@ async fn mcp_search_console_report(
         .bind(limit)
         .fetch_all(&state.pool)
         .await?;
-    let last_synced_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT last_synced_at FROM search_console_integrations WHERE site_id=$1",
-    )
-    .bind(site)
-    .fetch_optional(&state.pool)
-    .await?
-    .flatten();
-    Ok((
+    let status = search_report_status(
+        state,
         site,
-        json!({
-          "siteId":site,"from":from,"to":to,"dimension":dimension,
-          "generatedAt":Utc::now(),"dataThrough":last_synced_at,
-          "rows":rows.into_iter().map(|row|json!({
-            "value":row.0,"clicks":row.1,"impressions":row.2,"ctr":row.3,"position":row.4
-          })).collect::<Vec<_>>(),
-          "evidence":{"source":"Google Search Console cached sync","freshnessField":"dataThrough"}
-        }),
-    ))
+        SearchProvider::Google,
+        (from, to),
+        !rows.is_empty(),
+    )
+    .await?;
+    let mut report = json!({
+      "siteId":site,"from":from,"to":to,"dimension":dimension,
+      "generatedAt":Utc::now(),"dataThrough":status["lastSyncedAt"],
+      "rows":rows.into_iter().map(|row|json!({
+        "value":row.0,"clicks":row.1,"impressions":row.2,"ctr":row.3,"position":row.4
+      })).collect::<Vec<_>>(),
+      "evidence":{"source":"Google Search Console cached sync","freshnessField":"dataThrough"}
+    });
+    merge_json(&mut report, status);
+    Ok((site, report))
 }
 
 async fn mcp_bing_webmaster_report(
@@ -6043,21 +6044,126 @@ async fn mcp_bing_webmaster_report(
         .unwrap_or(100)
         .clamp(1, 500);
     let rows = bing_rows(&state.pool, site, from, to, dimension, limit).await?;
-    let last_synced_at: Option<DateTime<Utc>> = sqlx::query_scalar(
-        "SELECT last_synced_at FROM bing_webmaster_integrations WHERE site_id=$1",
-    )
-    .bind(site)
-    .fetch_optional(&state.pool)
-    .await?
-    .flatten();
-    Ok((
+    let status = search_report_status(
+        state,
         site,
-        json!({
-          "siteId":site,"from":from,"to":to,"dimension":dimension,
-          "generatedAt":Utc::now(),"dataThrough":last_synced_at,"rows":rows,
-          "evidence":{"source":"Bing Webmaster Tools cached sync","freshnessField":"dataThrough"}
-        }),
-    ))
+        SearchProvider::Bing,
+        (from, to),
+        !rows.is_empty(),
+    )
+    .await?;
+    let mut report = json!({
+      "siteId":site,"from":from,"to":to,"dimension":dimension,
+      "generatedAt":Utc::now(),"dataThrough":status["lastSyncedAt"],"rows":rows,
+      "evidence":{"source":"Bing Webmaster Tools cached sync","freshnessField":"dataThrough"}
+    });
+    merge_json(&mut report, status);
+    Ok((site, report))
+}
+
+/// Adds `extra`'s fields to the `target` object, replacing any with the same name.
+fn merge_json(target: &mut Value, extra: Value) {
+    if let (Some(target), Value::Object(extra)) = (target.as_object_mut(), extra) {
+        target.extend(extra);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SearchProvider {
+    Google,
+    Bing,
+}
+
+/// Why a cached search report has the rows it has: `status` and a `statusMessage` that says
+/// what to do next, the connected property, the last sync and its error, and the dates the
+/// cache holds. Lets an agent tell "not connected" or "not synced yet" from "no searches".
+async fn search_report_status(
+    state: &AppState,
+    site: Uuid,
+    provider: SearchProvider,
+    (from, to): (NaiveDate, NaiveDate),
+    has_rows: bool,
+) -> Result<Value, ApiError> {
+    type StatusRow = (
+        Option<String>,
+        Option<DateTime<Utc>>,
+        Option<String>,
+        Option<NaiveDate>,
+        Option<NaiveDate>,
+    );
+    let (name, configured, property_field, tab, sql) = match provider {
+        SearchProvider::Google => (
+            "Google Search Console",
+            state.search_console.is_some(),
+            "propertyUrl",
+            "search",
+            "SELECT i.property_url,i.last_synced_at,i.last_error,
+               (SELECT min(metric_date) FROM search_console_metrics m WHERE m.site_id=i.site_id),
+               (SELECT max(metric_date) FROM search_console_metrics m WHERE m.site_id=i.site_id)
+             FROM search_console_integrations i WHERE i.site_id=$1",
+        ),
+        SearchProvider::Bing => (
+            "Bing Webmaster Tools",
+            state.bing.is_some(),
+            "siteUrl",
+            "bing",
+            "SELECT i.site_url,i.last_synced_at,i.last_error,
+               (SELECT min(metric_date) FROM bing_webmaster_metrics m WHERE m.site_id=i.site_id),
+               (SELECT max(metric_date) FROM bing_webmaster_metrics m WHERE m.site_id=i.site_id)
+             FROM bing_webmaster_integrations i WHERE i.site_id=$1",
+        ),
+    };
+    let row: Option<StatusRow> = sqlx::query_as(sql)
+        .bind(site)
+        .fetch_optional(&state.pool)
+        .await?;
+    let (property, last_synced_at, last_error, cached_from, cached_through) =
+        row.clone().unwrap_or_default();
+    let status = integration_status(
+        configured,
+        row.is_some(),
+        property.is_some(),
+        last_synced_at.is_some(),
+        last_error.is_some(),
+    );
+    let dashboard = format!("{}/app/{site}/{tab}", state.public_url);
+    let cached = cached_from.zip(cached_through);
+    let message = match status {
+        IntegrationStatus::NotConfigured => format!(
+            "{name} is not set up on this Slimlytics deployment, so there is no search data. The deployment's operator must add its credentials."
+        ),
+        IntegrationStatus::NotConnected => format!(
+            "{name} is not connected for this site. Connect it in the Slimlytics dashboard: {dashboard}"
+        ),
+        IntegrationStatus::NoProperty => format!(
+            "{name} is connected, but no verified property matches this site's domain yet. Add and verify it in the Slimlytics dashboard: {dashboard}"
+        ),
+        IntegrationStatus::SyncPending => format!(
+            "{name} is connected; the first sync has not finished, so there are no rows yet. Try again later."
+        ),
+        IntegrationStatus::Error => format!(
+            "The last {name} sync failed: {}. Rows below come from earlier syncs, if any. Reconnect in the Slimlytics dashboard if this persists: {dashboard}",
+            last_error.as_deref().unwrap_or("unknown error")
+        ),
+        IntegrationStatus::Ok if has_rows => format!("Synced from {name}."),
+        IntegrationStatus::Ok => match cached {
+            None => format!(
+                "Synced, but {name} has returned no data for this property yet. New properties can take a few days to report."
+            ),
+            Some((first, last)) if to < first || from > last => format!(
+                "No cached rows for these dates: cached {name} data covers {first} to {last}. Search data arrives two to three days late."
+            ),
+            Some(_) => format!("Synced; {name} reported no rows for these dates."),
+        },
+    };
+    Ok(json!({
+        "status":status.as_str(),
+        "statusMessage":message,
+        property_field:property,
+        "lastSyncedAt":last_synced_at,
+        "lastError":last_error,
+        "cachedRange":cached.map(|(first, last)| json!({"from":first,"through":last})),
+    }))
 }
 
 async fn record_agent_audit(
