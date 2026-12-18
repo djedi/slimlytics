@@ -547,6 +547,16 @@ async fn dimension_report_views_reconcile_with_the_summary() {
             name: Some("landing_view"),
             ..pv("2026-10-07T16:00:06Z", "b", "/", Some("www.google.com"))
         },
+        // A visitor who only sent a custom event, from a page with no page views.
+        Ev {
+            name: Some("newsletter_signup"),
+            ..pv(
+                "2026-10-07T17:00:00Z",
+                "e",
+                "/newsletter/",
+                Some("news.example"),
+            )
+        },
         // Bots never count.
         Ev {
             class: Some("bot"),
@@ -561,7 +571,7 @@ async fn dimension_report_views_reconcile_with_the_summary() {
     let range = json!({"siteId":h.site,"from":"2026-10-06","to":"2026-10-08"});
     let summary = h.call("analytics_summary", range.clone()).await;
     assert_eq!(summary["metrics"]["pageViews"]["current"], 4, "{summary}");
-    assert_eq!(summary["metrics"]["customEvents"]["current"], 2);
+    assert_eq!(summary["metrics"]["customEvents"]["current"], 3);
     for dimension in ["page", "referrer", "source", "country", "device"] {
         let mut arguments = range.clone();
         arguments["dimension"] = json!(dimension);
@@ -593,4 +603,56 @@ async fn dimension_report_views_reconcile_with_the_summary() {
         );
     }
     assert_eq!(pages["/"], (2, 2));
+    assert!(!pages.contains_key("/newsletter/"), "{pages:?}");
+    assert_eq!(
+        h.call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-10-06",
+            "to":"2026-10-08","dimension":"page"})
+        )
+        .await["truncated"],
+        false
+    );
+    let cut = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-10-06","to":"2026-10-08",
+                   "dimension":"page","limit":1}),
+        )
+        .await;
+    assert_eq!(cut["truncated"], true, "{cut}");
+    assert_eq!(cut["rows"].as_array().unwrap().len(), 1);
+
+    // The dashboard's dimension reports count the same page views.
+    let rest = |dimension: &'static str| {
+        let h = &h;
+        async move {
+            let response = h
+                .router
+                .clone()
+                .oneshot(json_request(
+                    "GET",
+                    &format!(
+                        "/api/sites/{}/reports/{dimension}?from=2026-10-06&to=2026-10-08",
+                        h.site
+                    ),
+                    Some(&h.token),
+                    json!({}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            body_json(response.into_body()).await
+        }
+    };
+    for dimension in ["pages", "referrers", "sources", "countries"] {
+        let rows = rest(dimension).await;
+        let total: i64 = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["views"].as_i64().unwrap())
+            .sum();
+        assert_eq!(total, 4, "{dimension}: {rows}");
+    }
 }

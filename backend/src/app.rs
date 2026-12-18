@@ -6015,7 +6015,7 @@ async fn mcp_analytics_summary(
           },
           "topPages":top_pages,
           "definitions":{
-            "pageViews":"Human page view events; dimension_report rows for the same dates sum to it.",
+            "pageViews":"Human page view events; dimension_report rows for the same dates sum to it when not truncated.",
             "customEvents":"Human events other than page views.",
             "visitor":"Distinct site-scoped rotating visitor identifier among human-classified events.",
             "session":"Distinct 30-minute-window session identifier among human-classified events.",
@@ -6079,22 +6079,26 @@ async fn mcp_dimension_report(
            AND traffic_class='human' AND event_name='pageview'
          GROUP BY 1 ORDER BY views DESC,value LIMIT $4"
     );
-    let rows: Vec<ReportRow> = sqlx::query_as(&sql)
+    // One row past the limit says whether the result was cut short.
+    let mut rows: Vec<ReportRow> = sqlx::query_as(&sql)
         .bind(site)
         .bind(start)
         .bind(end)
-        .bind(limit)
+        .bind(limit + 1)
         .fetch_all(&state.pool)
         .await?;
+    let truncated = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
     let data_through = data_through(&state.pool, site).await?;
     Ok((
         site,
         json!({
           "siteId":site,"from":from,"to":to,"timezone":timezone,
           "generatedAt":Utc::now(),"dataThrough":data_through,
-          "dimension":dimension,"rows":rows,
+          "dimension":dimension,"rows":rows,"truncated":truncated,
           "definitions":{
-            "views":"Human page views in the row; rows sum to analytics_summary pageViews for the same dates.",
+            "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates.",
+            "truncated":"True when more rows exist than limit returned; raise limit to see them.",
             "visitors":"Distinct visitors with a human page view in the row; a visitor can appear in several rows."
           },
           "evidence":{
