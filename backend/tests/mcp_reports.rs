@@ -584,7 +584,15 @@ async fn dimension_report_views_reconcile_with_the_summary() {
             total, 4,
             "{dimension} views must sum to pageViews: {report}"
         );
-        assert!(report.get("dataThrough").is_some(), "{report}");
+        let latest: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT max(received_at) FROM events WHERE site_id=$1")
+                .bind(h.site)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        let reported: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(report["dataThrough"].clone()).unwrap();
+        assert_eq!(reported, latest, "{report}");
         assert_eq!(report["evidence"]["eventName"], "pageview", "{report}");
         assert_eq!(report["evidence"]["trafficClass"], "human");
     }

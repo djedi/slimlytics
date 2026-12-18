@@ -6079,6 +6079,8 @@ async fn mcp_dimension_report(
            AND traffic_class='human' AND event_name='pageview'
          GROUP BY 1 ORDER BY views DESC,value LIMIT $4"
     );
+    // Read before the rows, so every event up to dataThrough is counted.
+    let data_through = data_through(&state.pool, site).await?;
     // One row past the limit says whether the result was cut short.
     let mut rows: Vec<ReportRow> = sqlx::query_as(&sql)
         .bind(site)
@@ -6089,7 +6091,6 @@ async fn mcp_dimension_report(
         .await?;
     let truncated = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
-    let data_through = data_through(&state.pool, site).await?;
     Ok((
         site,
         json!({
@@ -6098,7 +6099,7 @@ async fn mcp_dimension_report(
           "dimension":dimension,"rows":rows,"truncated":truncated,
           "definitions":{
             "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates.",
-            "truncated":"True when more rows exist than limit returned; raise limit to see them.",
+            "truncated":"True when more rows exist than limit returned. Raise limit (at most 500) to see more.",
             "visitors":"Distinct visitors with a human page view in the row; a visitor can appear in several rows."
           },
           "evidence":{
