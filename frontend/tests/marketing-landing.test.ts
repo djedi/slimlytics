@@ -75,4 +75,12 @@ describe('marketing landing page', () => {
     render(Page);
     expect(screen.getByRole('link', { name: /read the tracking setup guide/i })).toHaveAttribute('href', '/docs#tracking-setup');
   });
+
+  it('links the first-party install claim to the tracking setup guide', () => {
+    render(Page);
+    expect(screen.getByRole('link', { name: /1 tag first-party script install/i })).toHaveAttribute(
+      'href',
+      '/docs#tracking-setup'
+    );
+  });
 });
