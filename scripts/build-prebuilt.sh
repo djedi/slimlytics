@@ -13,8 +13,16 @@ out="${1:-.prebuilt}"
 rm -rf "$out"
 mkdir -p "$out/backend" "$out/frontend"
 
-docker build --quiet -f docker/backend-cross.Dockerfile --output "type=local,dest=$out/backend" . >/dev/null &
-backend_pid=$!
+if [[ "${NATIVE_AMD64:-0}" == 1 ]]; then
+  [[ $(uname -sm) == 'Linux x86_64' ]]
+  # Keep the cold release compile and Node build sequential in a small guest.
+  cargo build --manifest-path backend/Cargo.toml --locked --release --target x86_64-unknown-linux-gnu
+  strip --strip-debug -o "$out/backend/slimlytics-backend" \
+    backend/target/x86_64-unknown-linux-gnu/release/slimlytics-backend
+else
+  docker build --quiet -f docker/backend-cross.Dockerfile --output "type=local,dest=$out/backend" . >/dev/null &
+  backend_pid=$!
+fi
 
 npm --prefix tracker ci --no-audit --no-fund
 npm --prefix tracker run build
@@ -30,7 +38,7 @@ cp -R frontend/build "$out/frontend/build"
 cp frontend/package.json frontend/package-lock.json docker/prebuilt/frontend.Dockerfile "$out/frontend/"
 mv "$out/frontend/frontend.Dockerfile" "$out/frontend/Dockerfile"
 
-wait "$backend_pid"
+if [[ -n "${backend_pid:-}" ]]; then wait "$backend_pid"; fi
 cp -R migrations "$out/backend/migrations"
 cp docker/prebuilt/backend.Dockerfile "$out/backend/Dockerfile"
 test -x "$out/backend/slimlytics-backend"
