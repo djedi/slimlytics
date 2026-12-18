@@ -6473,12 +6473,18 @@ async fn mcp_dimension_report(
         column.sql,
         secondary.map_or("NULL", |dimension| dimension.sql),
         // Sessions in the row with exactly one page view in the range.
-        bounce = if sessions {
-            "(100.0*count(DISTINCT session_id)
-                FILTER(WHERE session_page_views=1 AND event_name='pageview')
-              /NULLIF(count(DISTINCT session_id) FILTER(WHERE event_name='pageview'),0))::float8"
-        } else {
-            "NULL::float8"
+        // Rows of custom events judge their sessions by their page views in the range.
+        bounce = match (sessions, events) {
+            (false, _) => "NULL::float8",
+            (true, true) => {
+                "(100.0*count(DISTINCT session_id) FILTER(WHERE session_page_views=1)
+                  /NULLIF(count(DISTINCT session_id) FILTER(WHERE session_page_views>0),0))::float8"
+            }
+            (true, false) => {
+                "(100.0*count(DISTINCT session_id)
+                    FILTER(WHERE session_page_views=1 AND event_name='pageview')
+                  /NULLIF(count(DISTINCT session_id) FILTER(WHERE event_name='pageview'),0))::float8"
+            }
         },
         counted = if events {
             "event_name<>'pageview'"
@@ -6568,9 +6574,9 @@ async fn mcp_dimension_report(
             "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates, filters and stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls).",
             "truncated":"True when more rows exist than limit returned. Raise limit (at most 500, or 9175 with a time dimension) or add filters to see more.",
             "secondary":"With secondaryDimension, each row is one pair of values; views and visitors count that pair.",
-            "filters":"Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series).",
-            "visitors":"Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows.",
-            "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary (except with an entry_page, exit_page, entry_source or entry_channel filter, whose sessions are taken over the whole requested range), and a bucket can have visitors but no views.",
+            "filters":if events { "Only custom events matching every filter are counted." } else { "Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series)." },
+            "visitors":if events { "Distinct visitors with a counted custom event in the row." } else { "Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows." },
+            "sessions":if events { "Distinct sessions with a counted custom event in the row." } else { "Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary (except with an entry_page, exit_page, entry_source or entry_channel filter, whose sessions are taken over the whole requested range), and a bucket can have visitors but no views." },
             "events":"With event_name or event_property as the dimension, rows count custom events (events) instead of page views, with their visitors and sessions. event_property groups them by the propertyKey property's value ((not set) when absent).",
             "channel":"channel classifies each page view by its UTM source and medium and its referrer: Internal (navigation within the site), AI Assistants (chatgpt.com, perplexity.ai, claude.ai, gemini.google.com, copilot.microsoft.com and others), Paid Search, Paid Social and Paid Other (a paid utm_medium such as cpc), Email, Organic Search, Organic Social, Direct, Other Campaign (UTM tags without a recognisable source) and Referral. entry_channel is the channel of the session's first page view within the requested dates: use it for acquisition (a session that began before the range is judged by its first page view in the range). source_name names known platforms (Google for www.google.com and utm_source=google) and otherwise shows the source.",
             "internal":"referrer and source group referrals from the site's own domain, its subdomains, and its configured internal domains as (internal): navigation within the site, not an outside source.",
@@ -6581,7 +6587,7 @@ async fn mcp_dimension_report(
           "evidence":{
             "source":"Slimlytics event store",
             "trafficClass":"human",
-            "eventName":if series { "pageview for views; all human events for visitors and sessions" } else { "pageview" },
+            "eventName":if events { "custom events (not pageview)" } else if series { "pageview for views; all human events for visitors and sessions" } else { "pageview" },
             "dateBoundary":"site-local inclusive dates",
             "freshnessField":"dataThrough"
           }
@@ -7701,18 +7707,22 @@ async fn conversions_report(
                 .collect();
             // Each converter has one first touch, so summing finer rows counts each once.
             let top = |key: &dyn Fn(&SourceRow) -> Value, field: &str| -> Vec<Value> {
-                let mut totals: Vec<(Value, i64, i64)> = Vec::new();
+                let mut sums: std::collections::HashMap<String, (Value, i64, i64)> =
+                    std::collections::HashMap::new();
                 for row in sources.iter().filter(|row| row.0 == g.id) {
                     let value = key(row);
-                    match totals.iter_mut().find(|total| total.0 == value) {
-                        Some(total) => {
-                            total.1 += row.6;
-                            total.2 += row.7;
-                        }
-                        None => totals.push((value, row.6, row.7)),
-                    }
+                    let total = sums
+                        .entry(value.to_string())
+                        .or_insert_with(|| (value, 0, 0));
+                    total.1 += row.6;
+                    total.2 += row.7;
                 }
-                totals.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+                let mut totals: Vec<(Value, i64, i64)> = sums.into_values().collect();
+                totals.sort_by(|a, b| {
+                    b.1.cmp(&a.1)
+                        .then(b.2.cmp(&a.2))
+                        .then_with(|| a.0.to_string().cmp(&b.0.to_string()))
+                });
                 totals
                     .into_iter()
                     .take(10)

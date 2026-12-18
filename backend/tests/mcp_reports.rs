@@ -2217,6 +2217,71 @@ async fn events_break_down_by_name_and_property_and_conversions_by_channel() {
         "{by_channel}"
     );
 
+    // Event rows under a session dimension carry the sessions' bounce rate (a and b each
+    // viewed one page).
+    let bounce = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"event_name","secondaryDimension":"entry_channel",
+                         "filters":[{"dimension":"event_name","op":"eq","value":"signup_cta_click"}]})),
+        )
+        .await;
+    let rates: Vec<(String, f64)> = bounce["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["secondary"].as_str().unwrap().to_owned(),
+                row["bounceRate"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rates,
+        vec![
+            ("AI Assistants".into(), 100.0),
+            ("Organic Search".into(), 100.0)
+        ],
+        "{bounce}"
+    );
+
+    // More converters: c also lands from Google on /compare/ynab/ and signs up twice; d comes
+    // from a newsletter.
+    h.insert(&[
+        Ev {
+            referrer_host: Some("www.google.com"),
+            ..ev("2026-10-07T12:00:00Z", "c", "/compare/ynab/", None, None)
+        },
+        ev(
+            "2026-10-07T12:05:00Z",
+            "c",
+            "/signup/",
+            Some("signup"),
+            None,
+        ),
+        ev(
+            "2026-10-07T12:06:00Z",
+            "c",
+            "/signup/",
+            Some("signup"),
+            None,
+        ),
+        Ev {
+            utm_source: Some("newsletter"),
+            utm_medium: Some("email"),
+            ..ev("2026-10-07T13:00:00Z", "d", "/pricing/", None, None)
+        },
+        ev(
+            "2026-10-07T13:05:00Z",
+            "d",
+            "/signup/",
+            Some("signup"),
+            None,
+        ),
+    ])
+    .await;
+
     // A goal's conversions by first-touch channel and landing page.
     let created = h
         .call(
@@ -2235,16 +2300,34 @@ async fn events_break_down_by_name_and_property_and_conversions_by_channel() {
         )
         .await;
     let goal = &report["goals"][0];
+    let pick = |list: &str, field: &str| -> Vec<(String, i64, i64)> {
+        goal[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row[field].as_str().unwrap().to_owned(),
+                    row["conversions"].as_i64().unwrap(),
+                    row["uniqueConverters"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
     assert_eq!(
-        goal["topChannels"][0]["channel"], "Organic Search",
+        pick("topChannels", "channel"),
+        vec![("Organic Search".into(), 3, 2), ("Email".into(), 1, 1)],
         "{report}"
     );
-    assert_eq!(goal["topChannels"][0]["conversions"], 1);
-    assert_eq!(goal["topLandingPages"][0]["landingPage"], "/compare/ynab/");
-    assert_eq!(goal["topSources"][0]["source"], "www.google.com");
-    assert_eq!(report["recentConversions"][0]["channel"], "Organic Search");
     assert_eq!(
-        report["recentConversions"][0]["landingPage"],
-        "/compare/ynab/"
+        pick("topLandingPages", "landingPage"),
+        vec![("/compare/ynab/".into(), 3, 2), ("/pricing/".into(), 1, 1)]
     );
+    assert_eq!(
+        pick("topSources", "source"),
+        vec![("www.google.com".into(), 3, 2), ("newsletter".into(), 1, 1)]
+    );
+    let recent = report["recentConversions"].as_array().unwrap();
+    assert_eq!(recent[0]["channel"], "Email", "{report}");
+    assert_eq!(recent[0]["landingPage"], "/pricing/");
 }
