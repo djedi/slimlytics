@@ -145,6 +145,70 @@ impl Harness {
     }
 }
 
+/// One stored event; fields left `None` use the column default (or NULL).
+#[derive(Clone, Default)]
+struct Ev {
+    at: &'static str,
+    visitor: &'static str,
+    session: Option<&'static str>,
+    name: Option<&'static str>,
+    path: &'static str,
+    host: Option<&'static str>,
+    referrer_host: Option<&'static str>,
+    utm_source: Option<&'static str>,
+    utm_medium: Option<&'static str>,
+    country: Option<&'static str>,
+    class: Option<&'static str>,
+    properties: Option<Value>,
+}
+
+impl Harness {
+    async fn insert(&self, events: &[Ev]) {
+        for event in events {
+            let host = event.host.unwrap_or("example.com");
+            sqlx::query(
+                "INSERT INTO events(
+                   site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer_host,
+                   utm_source,utm_medium,country_code,traffic_class,properties
+                 ) VALUES($1,$2::timestamptz,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::traffic_class,$13)",
+            )
+            .bind(self.site)
+            .bind(event.at)
+            .bind(event.visitor)
+            .bind(event.session.unwrap_or(event.visitor))
+            .bind(event.name.unwrap_or("pageview"))
+            .bind(format!("https://{host}{}", event.path))
+            .bind(event.path)
+            .bind(event.referrer_host)
+            .bind(event.utm_source)
+            .bind(event.utm_medium)
+            .bind(event.country)
+            .bind(event.class.unwrap_or("human"))
+            .bind(event.properties.clone().unwrap_or_else(|| json!({})))
+            .execute(&self.pool)
+            .await
+            .unwrap();
+        }
+    }
+}
+
+fn rows_by_value(report: &Value) -> std::collections::BTreeMap<String, (i64, i64)> {
+    report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                (
+                    row["views"].as_i64().unwrap(),
+                    row["visitors"].as_i64().unwrap(),
+                ),
+            )
+        })
+        .collect()
+}
+
 fn google_config() -> SearchConsoleConfig {
     SearchConsoleConfig {
         client_id: "client".into(),
@@ -457,4 +521,162 @@ async fn cached_rows_without_a_usable_connection_are_explained() {
     let bing = h.call("bing_webmaster_report", range).await;
     assert_eq!(bing["status"], "not_configured", "{bing}");
     assert!(bing["statusMessage"].as_str().unwrap().contains("API key"));
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn dimension_report_views_reconcile_with_the_summary() {
+    let h = harness_with(plain_state, "America/Denver").await;
+    let pv = |at, visitor, path, referrer| Ev {
+        at,
+        visitor,
+        path,
+        referrer_host: referrer,
+        ..Default::default()
+    };
+    h.insert(&[
+        pv("2026-10-06T15:00:00Z", "a", "/", Some("www.google.com")),
+        pv("2026-10-06T15:01:00Z", "a", "/pricing/", None),
+        pv("2026-10-07T16:00:00Z", "b", "/", None),
+        // Custom events are not page views, even on a page with views.
+        Ev {
+            name: Some("signup_cta_click"),
+            ..pv("2026-10-07T16:00:05Z", "b", "/", None)
+        },
+        Ev {
+            name: Some("landing_view"),
+            ..pv("2026-10-07T16:00:06Z", "b", "/", Some("www.google.com"))
+        },
+        // A visitor who only sent a custom event, from a page with no page views.
+        Ev {
+            name: Some("newsletter_signup"),
+            ..pv(
+                "2026-10-07T17:00:00Z",
+                "e",
+                "/newsletter/",
+                Some("news.example"),
+            )
+        },
+        // A visitor who only sent a custom event from a page others viewed.
+        Ev {
+            name: Some("scroll_depth"),
+            ..pv("2026-10-07T17:30:00Z", "f", "/", None)
+        },
+        // Bots never count.
+        Ev {
+            class: Some("bot"),
+            ..pv("2026-10-07T16:00:00Z", "z", "/", None)
+        },
+        // 2026-10-09 05:30 UTC is still 2026-10-08 in Denver: inside the range.
+        pv("2026-10-09T05:30:00Z", "c", "/blog/", None),
+        // 2026-10-09 07:00 UTC is 2026-10-09 in Denver: outside it.
+        pv("2026-10-09T07:00:00Z", "d", "/blog/", None),
+    ])
+    .await;
+    let range = json!({"siteId":h.site,"from":"2026-10-06","to":"2026-10-08"});
+    let summary = h.call("analytics_summary", range.clone()).await;
+    assert_eq!(summary["metrics"]["pageViews"]["current"], 4, "{summary}");
+    assert_eq!(summary["metrics"]["customEvents"]["current"], 4);
+    for dimension in ["page", "referrer", "source", "country", "device"] {
+        let mut arguments = range.clone();
+        arguments["dimension"] = json!(dimension);
+        let report = h.call("dimension_report", arguments).await;
+        let total: i64 = rows_by_value(&report)
+            .values()
+            .map(|(views, _)| views)
+            .sum();
+        assert_eq!(
+            total, 4,
+            "{dimension} views must sum to pageViews: {report}"
+        );
+        let latest: chrono::DateTime<chrono::Utc> =
+            sqlx::query_scalar("SELECT max(received_at) FROM events WHERE site_id=$1")
+                .bind(h.site)
+                .fetch_one(&h.pool)
+                .await
+                .unwrap();
+        let reported: chrono::DateTime<chrono::Utc> =
+            serde_json::from_value(report["dataThrough"].clone()).unwrap();
+        assert_eq!(reported, latest, "{report}");
+        assert_eq!(report["evidence"]["eventName"], "pageview", "{report}");
+        assert_eq!(report["evidence"]["trafficClass"], "human");
+    }
+    let mut arguments = range.clone();
+    arguments["dimension"] = json!("page");
+    let pages = rows_by_value(&h.call("dimension_report", arguments).await);
+    for row in summary["topPages"].as_array().unwrap() {
+        let path = row["value"].as_str().unwrap();
+        assert_eq!(
+            pages[path],
+            (
+                row["views"].as_i64().unwrap(),
+                row["visitors"].as_i64().unwrap()
+            ),
+            "{path}"
+        );
+    }
+    assert_eq!(pages["/"], (2, 2));
+    assert!(!pages.contains_key("/newsletter/"), "{pages:?}");
+    assert_eq!(
+        h.call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-10-06",
+            "to":"2026-10-08","dimension":"page"})
+        )
+        .await["truncated"],
+        false
+    );
+    let cut = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-10-06","to":"2026-10-08",
+                   "dimension":"page","limit":1}),
+        )
+        .await;
+    assert_eq!(cut["truncated"], true, "{cut}");
+    assert_eq!(cut["rows"].as_array().unwrap().len(), 1);
+
+    // The dashboard's dimension reports count the same page views.
+    let rest = |dimension: &'static str| {
+        let h = &h;
+        async move {
+            let response = h
+                .router
+                .clone()
+                .oneshot(json_request(
+                    "GET",
+                    &format!(
+                        "/api/sites/{}/reports/{dimension}?from=2026-10-06&to=2026-10-08",
+                        h.site
+                    ),
+                    Some(&h.token),
+                    json!({}),
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            body_json(response.into_body()).await
+        }
+    };
+    let rest_pages = rest("pages").await;
+    let home = rest_pages
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["value"] == "/")
+        .unwrap();
+    assert_eq!(
+        (home["views"].clone(), home["visitors"].clone()),
+        (json!(2), json!(2))
+    );
+    for dimension in ["pages", "referrers", "sources", "countries"] {
+        let rows = rest(dimension).await;
+        let total: i64 = rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["views"].as_i64().unwrap())
+            .sum();
+        assert_eq!(total, 4, "{dimension}: {rows}");
+    }
 }
