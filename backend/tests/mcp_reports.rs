@@ -407,3 +407,54 @@ async fn a_failed_manual_bing_sync_is_reported_and_empty_kinds_are_named() {
     // Rows from the earlier sync are still served.
     assert_eq!(totals["rows"].as_array().unwrap().len(), 1, "{totals}");
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn cached_rows_without_a_usable_connection_are_explained() {
+    let h = harness_with(
+        |pool| {
+            plain_state(pool)
+                .with_search_console(google_config())
+                .with_bing(BingConfig {
+                    api_base: "https://bing.invalid".into(),
+                    encryption_key: [2_u8; 32],
+                    oauth: None,
+                })
+        },
+        "UTC",
+    )
+    .await;
+    // Google metrics outlive a deleted connection.
+    sqlx::query(
+        "INSERT INTO search_console_metrics(
+           site_id,metric_date,query,page,country,device,clicks,impressions,ctr,position
+         ) VALUES($1,'2026-10-02','budget app','https://example.com/','usa','DESKTOP',3,40,0.075,6)",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let range = json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08"});
+    let google = h.call("search_console_report", range.clone()).await;
+    assert_eq!(google["status"], "not_connected", "{google}");
+    assert_eq!(google["cachedRange"]["from"], "2026-10-02", "{google}");
+    assert!(google["statusMessage"]
+        .as_str()
+        .unwrap()
+        .contains("no longer connected"));
+
+    // An OAuth Bing connection cannot sync once the deployment drops its OAuth client.
+    sqlx::query(
+        "INSERT INTO bing_webmaster_integrations(
+           site_id,site_url,api_key_encrypted,connected_by,last_synced_at,auth_kind
+         ) VALUES($1,'https://example.com/','x',$2,now(),'oauth')",
+    )
+    .bind(h.site)
+    .bind(h.user)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let bing = h.call("bing_webmaster_report", range).await;
+    assert_eq!(bing["status"], "not_configured", "{bing}");
+    assert!(bing["statusMessage"].as_str().unwrap().contains("API key"));
+}

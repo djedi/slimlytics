@@ -3783,7 +3783,12 @@ async fn search_console_callback(
          ON CONFLICT(site_id) DO UPDATE SET
            property_url=EXCLUDED.property_url,
            refresh_token_encrypted=EXCLUDED.refresh_token_encrypted,
-           connected_by=EXCLUDED.connected_by,last_error=EXCLUDED.last_error,updated_at=now()",
+           connected_by=EXCLUDED.connected_by,last_error=EXCLUDED.last_error,
+           -- A different property has not been synced yet.
+           last_synced_at=CASE
+             WHEN search_console_integrations.property_url IS DISTINCT FROM EXCLUDED.property_url
+             THEN NULL ELSE search_console_integrations.last_synced_at END,
+           updated_at=now()",
     )
     .bind(site)
     .bind(property)
@@ -3891,8 +3896,9 @@ pub async fn refresh_connected_bing(state: &AppState) -> (usize, usize) {
                 failed += 1;
                 tracing::warn!(%site, %error, "scheduled Bing Webmaster refresh failed");
                 // A claimed sync records its own error against its connection and generation;
-                // this covers only a refresh refused before that, when its user lost access.
-                if !matches!(error, ApiError::Forbidden) {
+                // this covers only a refresh refused before that, when its user lost access
+                // (Forbidden) or membership (NotFound).
+                if !matches!(error, ApiError::Forbidden | ApiError::NotFound) {
                     continue;
                 }
                 if let Err(update_error) = sqlx::query(
@@ -6165,8 +6171,10 @@ async fn search_report_status(
     has_rows: bool,
 ) -> Result<Value, ApiError> {
     type StatusRow = (
+        bool,
         Option<String>,
         Option<DateTime<Utc>>,
+        Option<String>,
         Option<String>,
         Option<NaiveDate>,
         Option<NaiveDate>,
@@ -6177,28 +6185,32 @@ async fn search_report_status(
         (SearchProvider::Bing, "query" | "page") => dimension,
         _ => "total",
     };
+    // The cached dates come from the metrics themselves: Google metrics outlive a deleted
+    // connection.
     let (name, configured, property_field, tab, sql) = match provider {
         SearchProvider::Google => (
             "Google Search Console",
             state.search_console.is_some(),
             "propertyUrl",
             "search",
-            "SELECT i.property_url,i.last_synced_at,i.last_error,
-               (SELECT min(metric_date) FROM search_console_metrics m WHERE m.site_id=i.site_id),
-               (SELECT max(metric_date) FROM search_console_metrics m WHERE m.site_id=i.site_id)
-             FROM search_console_integrations i WHERE i.site_id=$1",
+            "SELECT i.site_id IS NOT NULL,i.property_url,i.last_synced_at,i.last_error,NULL::text,
+               (SELECT min(metric_date) FROM search_console_metrics m WHERE m.site_id=$1),
+               (SELECT max(metric_date) FROM search_console_metrics m WHERE m.site_id=$1)
+             FROM (SELECT 1) one
+             LEFT JOIN search_console_integrations i ON i.site_id=$1",
         ),
         SearchProvider::Bing => (
             "Bing Webmaster Tools",
             state.bing.is_some(),
             "siteUrl",
             "bing",
-            "SELECT i.site_url,i.last_synced_at,i.last_error,
+            "SELECT i.site_id IS NOT NULL,i.site_url,i.last_synced_at,i.last_error,i.auth_kind,
                (SELECT min(metric_date) FROM bing_webmaster_metrics m
-                WHERE m.site_id=i.site_id AND m.kind=$2),
+                WHERE m.site_id=$1 AND m.kind=$2),
                (SELECT max(metric_date) FROM bing_webmaster_metrics m
-                WHERE m.site_id=i.site_id AND m.kind=$2)
-             FROM bing_webmaster_integrations i WHERE i.site_id=$1",
+                WHERE m.site_id=$1 AND m.kind=$2)
+             FROM (SELECT 1) one
+             LEFT JOIN bing_webmaster_integrations i ON i.site_id=$1",
         ),
     };
     let query = sqlx::query_as(sql).bind(site);
@@ -6206,12 +6218,18 @@ async fn search_report_status(
         SearchProvider::Bing => query.bind(kind),
         SearchProvider::Google => query,
     };
-    let row: Option<StatusRow> = query.fetch_optional(&state.pool).await?;
-    let (property, last_synced_at, last_error, cached_from, cached_through) =
-        row.clone().unwrap_or_default();
+    let (connected, property, last_synced_at, last_error, auth_kind, cached_from, cached_through): StatusRow =
+        query.fetch_one(&state.pool).await?;
+    // A Bing connection made with OAuth cannot sync once the OAuth client is removed, even
+    // while API-key connections still can.
+    let oauth_missing = auth_kind.as_deref() == Some("oauth")
+        && state
+            .bing
+            .as_ref()
+            .is_some_and(|config| config.oauth.is_none());
     let status = integration_status(
-        configured,
-        row.is_some(),
+        configured && !oauth_missing,
+        connected,
         property.is_some(),
         last_synced_at.is_some(),
         last_error.is_some(),
@@ -6219,8 +6237,14 @@ async fn search_report_status(
     let dashboard = format!("{}/app/{site}/{tab}", state.public_url);
     let cached = cached_from.zip(cached_through);
     let message = match status {
+        IntegrationStatus::NotConfigured if oauth_missing => format!(
+            "This site's {name} connection signed in with Microsoft, which this Slimlytics deployment no longer supports, so it cannot sync. Rows below, if any, were cached before. Reconnect with an API key in the Slimlytics dashboard: {dashboard}"
+        ),
         IntegrationStatus::NotConfigured => format!(
             "{name} is not set up on this Slimlytics deployment, so no search data syncs. Rows below, if any, were cached before. The deployment's operator must add its credentials."
+        ),
+        IntegrationStatus::NotConnected if cached.is_some() => format!(
+            "{name} is no longer connected for this site; rows below, if any, were cached while it was. Reconnect it in the Slimlytics dashboard: {dashboard}"
         ),
         IntegrationStatus::NotConnected => format!(
             "{name} is not connected for this site. Connect it in the Slimlytics dashboard: {dashboard}"
@@ -6229,7 +6253,7 @@ async fn search_report_status(
             "{name} is connected, but no verified property matches this site's domain yet. Add and verify it in the Slimlytics dashboard: {dashboard}"
         ),
         IntegrationStatus::SyncPending => format!(
-            "{name} is connected; the first sync has not finished, so there are no rows yet. Try again later."
+            "{name} is connected; its first sync has not finished. Rows below, if any, are from an earlier connection. Try again later."
         ),
         IntegrationStatus::Error => format!(
             "The last {name} sync failed: {}. Rows below come from earlier syncs, if any. Reconnect in the Slimlytics dashboard if this persists: {dashboard}",
