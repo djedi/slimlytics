@@ -5754,7 +5754,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"dimension_report",
-        "description":"Rank page views, visitors and sessions by a dimension for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) return a time series in time order, with every day for date. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
+        "description":"Rank page views, visitors and sessions by a dimension for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
         "inputSchema":{
           "type":"object","required":["siteId","from","to","dimension"],"additionalProperties":false,
           "properties":{
@@ -5764,7 +5764,7 @@ fn mcp_tools() -> Value {
             "dimension":{"type":"string","enum":dimension_names(EVENT_DIMENSIONS)},
             "secondaryDimension":{"type":"string","enum":dimension_names(EVENT_DIMENSIONS),"description":"Break each row down by a second dimension, such as page by source."},
             "filters":filters_schema(EVENT_DIMENSIONS),
-            "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}
+            "limit":{"type":"integer","minimum":1,"maximum":MAX_TIME_ROWS,"description":"Rows to return: default 100 and at most 500, except with a time dimension (as dimension or secondaryDimension), which returns the whole series by default and allows up to 9175."}
           }
         },
         "outputSchema":{"type":"object"},
@@ -5782,7 +5782,7 @@ fn mcp_tools() -> Value {
             "dimension":{"type":"string","enum":dimension_names(SEARCH_CONSOLE_DIMENSIONS),"default":"query"},
             "secondaryDimension":{"type":"string","enum":dimension_names(SEARCH_CONSOLE_DIMENSIONS),"description":"Break each row down by a second dimension, such as query by page."},
             "filters":filters_schema(SEARCH_CONSOLE_DIMENSIONS),
-            "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}
+            "limit":{"type":"integer","minimum":1,"maximum":MAX_TIME_ROWS,"description":"Rows to return: default 100 and at most 500, except with a time dimension (as dimension or secondaryDimension), which returns the whole series by default and allows up to 9175."}
           }
         },
         "outputSchema":{"type":"object"},
@@ -6297,15 +6297,20 @@ async fn mcp_dimension_report(
         column.sql,
         secondary.map_or("NULL", |dimension| dimension.sql),
         // A time series reads in time order; anything else ranks by views.
+        // Time buckets order by when they happened, so a repeated local hour on the day
+        // clocks fall back sorts correctly.
         order = if column.time {
-            "value,views DESC,secondary"
+            "min(occurred_at),secondary"
         } else {
             "views DESC,value,secondary"
         },
     );
     // Read before the rows, so every event up to dataThrough is counted.
     let data_through = data_through(&state.pool, site).await?;
-    // One row past the limit says whether the result was cut short.
+    // A daily series fills its gaps before the limit applies, so fetch every day.
+    let zero_fill = column.name == "date" && secondary.is_none();
+    // Otherwise one row past the limit says whether the result was cut short.
+    let fetch_limit = if zero_fill { MAX_TIME_ROWS } else { limit + 1 };
     let mut rows: Vec<(String, Option<String>, i64, i64, i64)> = bind_all(
         sqlx::query_as(&sql)
             .bind(site)
@@ -6314,13 +6319,11 @@ async fn mcp_dimension_report(
             .bind(&timezone),
         &binds,
     )
-    .bind(limit + 1)
+    .bind(fetch_limit)
     .fetch_all(&state.pool)
     .await?;
-    let truncated = rows.len() as i64 > limit;
-    rows.truncate(limit as usize);
     // Days without page views are rows of zeros, so a daily series has every day.
-    if column.name == "date" && secondary.is_none() && !truncated {
+    if zero_fill {
         let seen: std::collections::HashSet<String> =
             rows.iter().map(|row| row.0.clone()).collect();
         let mut day = from;
@@ -6333,6 +6336,8 @@ async fn mcp_dimension_report(
         }
         rows.sort_by(|a, b| a.0.cmp(&b.0));
     }
+    let truncated = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
     let rows: Vec<Value> = rows
         .into_iter()
         .map(|(value, second, views, visitors, sessions)| {
@@ -6357,12 +6362,12 @@ async fn mcp_dimension_report(
           "rows":rows,"truncated":truncated,
           "definitions":{
             "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates, filters and stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls).",
-            "truncated":"True when more rows exist than limit returned. Raise limit (at most 500) or add filters to see more.",
+            "truncated":"True when more rows exist than limit returned. Raise limit (at most 500, or 9175 with a time dimension) or add filters to see more.",
             "secondary":"With secondaryDimension, each row is one pair of values; views and visitors count that pair.",
             "filters":"Only page views matching every filter are counted.",
             "visitors":"Distinct visitors with a human page view in the row; a visitor can appear in several rows.",
             "sessions":"Distinct sessions with a human page view in the row.",
-            "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00) bucket by the site's timezone and list in time order; date lists every day of the range, with zeros for days without page views."
+            "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00 with the UTC offset, so the hour repeated when clocks fall back stays separate) bucket by the site's timezone. As the primary dimension they list in time order, and date without a secondaryDimension lists every day of the range with zeros for days without page views; as a secondaryDimension rows keep ranking by views and only days with page views appear."
           },
           "evidence":{
             "source":"Slimlytics event store",

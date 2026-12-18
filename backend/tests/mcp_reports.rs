@@ -1343,7 +1343,85 @@ async fn dimension_report_returns_a_time_series_in_the_site_timezone() {
             json!({"siteId":h.site,"from":"2026-10-05","to":"2026-10-05","dimension":"hour"}),
         )
         .await;
-    assert_eq!(hours["rows"][0]["value"], "2026-10-05 21:00", "{hours}");
+    assert_eq!(
+        hours["rows"][0]["value"], "2026-10-05 21:00-06:00",
+        "{hours}"
+    );
+
+    // Sparse days with a limit: the series is filled first, then cut.
+    let limited = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08",
+                   "dimension":"date","limit":3}),
+        )
+        .await;
+    let values: Vec<&str> = limited["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(values, vec!["2026-10-01", "2026-10-02", "2026-10-03"]);
+    assert_eq!(limited["truncated"], true);
+
+    // As a secondary dimension, dates are only those with page views.
+    let by_page = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-10-04","to":"2026-10-08",
+                   "dimension":"page","secondaryDimension":"date"}),
+        )
+        .await;
+    assert_eq!(by_page["rows"].as_array().unwrap().len(), 3, "{by_page}");
+
+    // Clocks fall back in Denver on 2026-11-01: 01:00 happens twice.
+    h.insert(&[
+        pv("2026-11-01T07:30:00Z", "c", "c1"),
+        pv("2026-11-01T08:30:00Z", "c", "c2"),
+    ])
+    .await;
+    let fall_back = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-11-01","to":"2026-11-01","dimension":"hour"}),
+        )
+        .await;
+    let values: Vec<&str> = fall_back["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        values,
+        vec!["2026-11-01 01:00-06:00", "2026-11-01 01:00-07:00"],
+        "{fall_back}"
+    );
+
+    // Tool schemas allow a whole hourly series.
+    let listed = h
+        .router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/mcp",
+            Some(&h.token),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        ))
+        .await
+        .unwrap();
+    let listed = body_json(listed.into_body()).await;
+    for tool in listed["result"]["tools"].as_array().unwrap() {
+        if matches!(
+            tool["name"].as_str(),
+            Some("dimension_report" | "search_console_report")
+        ) {
+            let limit = &tool["inputSchema"]["properties"]["limit"];
+            assert_eq!(limit["maximum"], 9175, "{tool}");
+            assert!(limit.get("default").is_none(), "{tool}");
+        }
+    }
     let weeks = h
         .call(
             "dimension_report",

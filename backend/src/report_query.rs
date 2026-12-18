@@ -97,7 +97,15 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
     },
     Dimension {
         name: "hour",
-        sql: "to_char(occurred_at AT TIME ZONE $4,'YYYY-MM-DD HH24:00')",
+        // With the UTC offset, so the hour that repeats when clocks fall back is two buckets.
+        sql: "to_char(occurred_at AT TIME ZONE $4,'YYYY-MM-DD HH24:00')
+          || CASE WHEN (occurred_at AT TIME ZONE $4) < (occurred_at AT TIME ZONE 'UTC')
+               THEN '-' ELSE '+' END
+          || to_char(abs(extract(epoch FROM (occurred_at AT TIME ZONE $4)
+               - (occurred_at AT TIME ZONE 'UTC')))::int / 3600,'FM00')
+          || ':'
+          || to_char(abs(extract(epoch FROM (occurred_at AT TIME ZONE $4)
+               - (occurred_at AT TIME ZONE 'UTC')))::int % 3600 / 60,'FM00')",
         time: true,
     },
 ];
