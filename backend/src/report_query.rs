@@ -1,0 +1,317 @@
+//! Report dimensions and filters shared by the MCP analytics tools.
+//!
+//! Every dimension maps to a fixed SQL expression; user input only ever chooses among them and
+//! supplies bound parameter values, never SQL text.
+use serde_json::Value;
+
+/// A dimension of an event report: a name agents use and the SQL that computes its value from
+/// an `events` row.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Dimension {
+    pub name: &'static str,
+    pub sql: &'static str,
+}
+
+/// Event dimensions, in the order tool schemas list them.
+pub const EVENT_DIMENSIONS: &[Dimension] = &[
+    Dimension {
+        name: "page",
+        sql: "path",
+    },
+    Dimension {
+        name: "referrer",
+        sql: "COALESCE(referrer_host,'(direct)')",
+    },
+    Dimension {
+        name: "country",
+        sql: "COALESCE(country_code::text,'unknown')",
+    },
+    Dimension {
+        name: "region",
+        sql: "COALESCE(region,'unknown')",
+    },
+    Dimension {
+        name: "city",
+        sql: "COALESCE(city,'unknown')",
+    },
+    Dimension {
+        name: "device",
+        sql: "COALESCE(device_type,'unknown')",
+    },
+    Dimension {
+        name: "browser",
+        sql: "COALESCE(browser,'unknown')",
+    },
+    Dimension {
+        name: "os",
+        sql: "COALESCE(os,'unknown')",
+    },
+    Dimension {
+        name: "campaign",
+        sql: "COALESCE(utm_campaign,'(none)')",
+    },
+    Dimension {
+        name: "source",
+        sql: "COALESCE(utm_source,referrer_host,'(direct)')",
+    },
+    Dimension {
+        name: "medium",
+        sql: "COALESCE(utm_medium,'(none)')",
+    },
+    Dimension {
+        name: "content",
+        sql: "COALESCE(content_id,'(not set)')",
+    },
+];
+
+/// Search Console dimensions over `search_console_metrics`.
+pub const SEARCH_CONSOLE_DIMENSIONS: &[Dimension] = &[
+    Dimension {
+        name: "query",
+        sql: "query",
+    },
+    Dimension {
+        name: "page",
+        sql: "page",
+    },
+    Dimension {
+        name: "country",
+        sql: "country",
+    },
+    Dimension {
+        name: "device",
+        sql: "device",
+    },
+    Dimension {
+        name: "date",
+        sql: "metric_date::text",
+    },
+];
+
+pub fn find(dimensions: &'static [Dimension], name: &str) -> Option<&'static Dimension> {
+    dimensions.iter().find(|dimension| dimension.name == name)
+}
+
+/// Dimension names, for tool schemas.
+pub fn names(dimensions: &[Dimension]) -> Vec<&'static str> {
+    dimensions.iter().map(|dimension| dimension.name).collect()
+}
+
+/// How a filter compares a dimension's value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Op {
+    Eq,
+    Neq,
+    Contains,
+    NotContains,
+    StartsWith,
+    NotStartsWith,
+    In,
+    NotIn,
+}
+
+pub const OPS: &[&str] = &[
+    "eq",
+    "neq",
+    "contains",
+    "not_contains",
+    "starts_with",
+    "not_starts_with",
+    "in",
+    "not_in",
+];
+
+impl Op {
+    fn parse(value: &str) -> Option<Self> {
+        Some(match value {
+            "eq" => Self::Eq,
+            "neq" => Self::Neq,
+            "contains" => Self::Contains,
+            "not_contains" => Self::NotContains,
+            "starts_with" => Self::StartsWith,
+            "not_starts_with" => Self::NotStartsWith,
+            "in" => Self::In,
+            "not_in" => Self::NotIn,
+            _ => return None,
+        })
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Eq => "eq",
+            Self::Neq => "neq",
+            Self::Contains => "contains",
+            Self::NotContains => "not_contains",
+            Self::StartsWith => "starts_with",
+            Self::NotStartsWith => "not_starts_with",
+            Self::In => "in",
+            Self::NotIn => "not_in",
+        }
+    }
+
+    fn takes_list(self) -> bool {
+        matches!(self, Self::In | Self::NotIn)
+    }
+}
+
+/// A value bound to a filter's placeholder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Bind {
+    Text(String),
+    List(Vec<String>),
+}
+
+/// One validated filter: rows whose dimension value matches.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Filter {
+    pub dimension: &'static Dimension,
+    pub op: Op,
+    pub value: Bind,
+}
+
+pub const MAX_FILTERS: usize = 10;
+pub const MAX_VALUES: usize = 50;
+// Kept small enough that the largest valid filter list fits the 2 MiB request body limit
+// even when every character is a 12-byte JSON escape (10 x 50 x 256 x 12 ≈ 1.5 MiB).
+pub const MAX_VALUE_LENGTH: usize = 256;
+
+/// Reads `[{dimension, op, value}]`. `in` and `not_in` take a list of strings; the other
+/// operators take one string. Comparisons are exact, except `contains` and `not_contains`,
+/// which ignore case.
+pub fn parse_filters(
+    dimensions: &'static [Dimension],
+    input: Option<&Value>,
+) -> Result<Vec<Filter>, String> {
+    let Some(input) = input else {
+        return Ok(Vec::new());
+    };
+    let items = input.as_array().ok_or("filters must be an array")?;
+    if items.len() > MAX_FILTERS {
+        return Err(format!("at most {MAX_FILTERS} filters are allowed"));
+    }
+    items
+        .iter()
+        .map(|item| {
+            let fields = item.as_object().ok_or("each filter must be an object")?;
+            if let Some(key) = fields
+                .keys()
+                .find(|key| !matches!(key.as_str(), "dimension" | "op" | "value"))
+            {
+                return Err(format!(
+                    "unknown filter property {key}; use dimension, op and value"
+                ));
+            }
+            let name = item["dimension"]
+                .as_str()
+                .ok_or("each filter needs a dimension")?;
+            let dimension =
+                find(dimensions, name).ok_or_else(|| format!("invalid filter dimension {name}"))?;
+            let op = item["op"]
+                .as_str()
+                .and_then(Op::parse)
+                .ok_or_else(|| format!("invalid filter op; use one of {}", OPS.join(", ")))?;
+            let text = |value: &Value| -> Result<String, String> {
+                let value = value
+                    .as_str()
+                    .ok_or("filter values must be strings")?
+                    .to_owned();
+                if value.chars().count() > MAX_VALUE_LENGTH {
+                    return Err("filter value is too long".into());
+                }
+                if value.contains('\0') {
+                    return Err("filter values cannot contain NUL characters".into());
+                }
+                Ok(value)
+            };
+            let value = if op.takes_list() {
+                let values = item["value"]
+                    .as_array()
+                    .ok_or("in and not_in filters take a list of values")?;
+                if values.is_empty() || values.len() > MAX_VALUES {
+                    return Err(format!(
+                        "in and not_in filters take 1 to {MAX_VALUES} values"
+                    ));
+                }
+                Bind::List(values.iter().map(text).collect::<Result<_, _>>()?)
+            } else {
+                Bind::Text(text(&item["value"])?)
+            };
+            Ok(Filter {
+                dimension,
+                op,
+                value,
+            })
+        })
+        .collect()
+}
+
+/// `AND`-joined conditions for `filters`, each preceded by ` AND `, numbering placeholders
+/// from `*next`, and the values to bind to them in order.
+pub fn conditions(filters: &[Filter], next: &mut usize) -> (String, Vec<Bind>) {
+    let mut sql = String::new();
+    let mut binds = Vec::new();
+    for filter in filters {
+        let column = filter.dimension.sql;
+        let n = *next;
+        *next += 1;
+        let condition = match filter.op {
+            Op::Eq => format!("({column}) = ${n}"),
+            Op::Neq => format!("({column}) IS DISTINCT FROM ${n}"),
+            Op::Contains => format!("strpos(lower({column}), lower(${n})) > 0"),
+            Op::NotContains => format!("COALESCE(strpos(lower({column}), lower(${n})), 0) = 0"),
+            Op::StartsWith => format!("starts_with({column}, ${n})"),
+            Op::NotStartsWith => format!("NOT COALESCE(starts_with({column}, ${n}), false)"),
+            Op::In => format!("({column}) = ANY(${n}::text[])"),
+            Op::NotIn => format!("NOT COALESCE(({column}) = ANY(${n}::text[]), false)"),
+        };
+        sql.push_str(" AND ");
+        sql.push_str(&condition);
+        binds.push(filter.value.clone());
+    }
+    (sql, binds)
+}
+
+/// Filters as given, echoed in a report so its numbers can be reproduced.
+pub fn describe(filters: &[Filter]) -> Value {
+    Value::Array(
+        filters
+            .iter()
+            .map(|filter| {
+                let op = filter.op.as_str();
+                let value = match &filter.value {
+                    Bind::Text(value) => Value::from(value.clone()),
+                    Bind::List(values) => Value::from(values.clone()),
+                };
+                serde_json::json!({"dimension":filter.dimension.name,"op":op,"value":value})
+            })
+            .collect(),
+    )
+}
+
+/// Binds `binds` onto a query in order.
+pub fn bind_all<'q, O>(
+    mut query: sqlx::query::QueryAs<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments>,
+    binds: &'q [Bind],
+) -> sqlx::query::QueryAs<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments> {
+    for bind in binds {
+        query = match bind {
+            Bind::Text(value) => query.bind(value),
+            Bind::List(values) => query.bind(values),
+        };
+    }
+    query
+}
+
+/// [`bind_all`] for a scalar query.
+pub fn bind_all_scalar<'q, O>(
+    mut query: sqlx::query::QueryScalar<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments>,
+    binds: &'q [Bind],
+) -> sqlx::query::QueryScalar<'q, sqlx::Postgres, O, sqlx::postgres::PgArguments> {
+    for bind in binds {
+        query = match bind {
+            Bind::Text(value) => query.bind(value),
+            Bind::List(values) => query.bind(values),
+        };
+    }
+    query
+}

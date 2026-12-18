@@ -913,3 +913,375 @@ async fn reports_state_when_tracking_began_and_why_comparisons_are_missing() {
         .unwrap()
         .contains("no human traffic"));
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn reports_take_filters_and_a_secondary_dimension() {
+    let h = harness_with(
+        |pool| plain_state(pool).with_search_console(google_config()),
+        "UTC",
+    )
+    .await;
+    let pv = |visitor, path, source: Option<&'static str>, country| Ev {
+        at: "2026-10-07T12:00:00Z",
+        visitor,
+        path,
+        utm_source: source,
+        country: Some(country),
+        ..Default::default()
+    };
+    h.insert(&[
+        pv("a", "/blog/one/", Some("google"), "US"),
+        pv("a", "/blog/two/", Some("google"), "US"),
+        pv("b", "/blog/one/", Some("newsletter"), "DE"),
+        pv("c", "/compare/ynab/", Some("google"), "US"),
+        pv("d", "/", None, "SG"),
+        // 100%_off must match literally, not as a pattern.
+        pv("e", "/100%_off/", Some("Google"), "US"),
+    ])
+    .await;
+    let range = |extra: Value| {
+        let mut arguments = json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"});
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        arguments
+    };
+
+    let blog = h
+        .call(
+            "analytics_summary",
+            range(json!({"filters":[{"dimension":"page","op":"starts_with","value":"/blog/"}]})),
+        )
+        .await;
+    assert_eq!(blog["metrics"]["pageViews"]["current"], 3, "{blog}");
+    assert_eq!(blog["metrics"]["visitors"]["current"], 2);
+    assert_eq!(blog["filters"][0]["op"], "starts_with");
+    assert_eq!(blog["topPages"].as_array().unwrap().len(), 2);
+
+    // Filters apply to the previous period too.
+    h.insert(&[
+        Ev {
+            at: "2026-10-06T12:00:00Z",
+            visitor: "p",
+            path: "/blog/one/",
+            ..Default::default()
+        },
+        Ev {
+            at: "2026-10-06T12:00:00Z",
+            visitor: "q",
+            path: "/pricing/",
+            ..Default::default()
+        },
+        Ev {
+            at: "2026-10-06T12:05:00Z",
+            visitor: "q",
+            path: "/about/",
+            ..Default::default()
+        },
+    ])
+    .await;
+    let blog = h
+        .call(
+            "analytics_summary",
+            range(json!({"filters":[{"dimension":"page","op":"starts_with","value":"/blog/"}]})),
+        )
+        .await;
+    assert_eq!(blog["metrics"]["pageViews"]["previous"], 1, "{blog}");
+    assert_eq!(blog["metrics"]["pageViews"]["change_percent"], 200.0);
+    let none_before = h
+        .call(
+            "analytics_summary",
+            range(json!({"filters":[{"dimension":"page","op":"eq","value":"/compare/ynab/"}]})),
+        )
+        .await;
+    assert_eq!(
+        none_before["comparison"]["available"], false,
+        "{none_before}"
+    );
+    assert!(none_before["comparison"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("matches the filters"));
+
+    // Several filters, scalar and list, with a secondary dimension and a limit.
+    let combined = h
+        .call(
+            "dimension_report",
+            range(
+                json!({"dimension":"page","secondaryDimension":"country","limit":1,
+                "filters":[
+                    {"dimension":"source","op":"in","value":["google","newsletter"]},
+                    {"dimension":"page","op":"starts_with","value":"/blog/"},
+                    {"dimension":"country","op":"neq","value":"DE"}
+                ]}),
+            ),
+        )
+        .await;
+    assert_eq!(
+        combined["filters"].as_array().unwrap().len(),
+        3,
+        "{combined}"
+    );
+    assert_eq!(combined["truncated"], true, "{combined}");
+    assert_eq!(combined["rows"][0]["value"], "/blog/one/");
+    assert_eq!(combined["rows"][0]["secondary"], "US");
+    assert_eq!(combined["rows"][0]["views"], 1);
+
+    // Landing page by source: what did Google send to /compare/ynab/?
+    let report = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page","secondaryDimension":"source",
+                         "filters":[{"dimension":"source","op":"eq","value":"google"}]})),
+        )
+        .await;
+    let rows = report["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 3, "{report}");
+    assert!(rows.iter().all(|row| row["secondary"] == "google"));
+    assert_eq!(report["secondaryDimension"], "source");
+    assert!(rows
+        .iter()
+        .any(|row| row["value"] == "/compare/ynab/" && row["views"] == 1));
+
+    // contains ignores case; in takes a list; neq keeps rows whose value is missing.
+    let total = |report: &Value| -> i64 {
+        report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["views"].as_i64().unwrap())
+            .sum()
+    };
+    let google = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"country",
+                         "filters":[{"dimension":"source","op":"contains","value":"GOOG"}]})),
+        )
+        .await;
+    assert_eq!(total(&google), 4, "{google}");
+    let listed = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"country","op":"in","value":["DE","SG"]}]})),
+        )
+        .await;
+    assert_eq!(total(&listed), 2, "{listed}");
+    let not_google = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"source","op":"neq","value":"google"}]})),
+        )
+        .await;
+    assert_eq!(total(&not_google), 3, "{not_google}");
+    let literal = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"page","op":"starts_with","value":"/100%_"}]})),
+        )
+        .await;
+    assert_eq!(total(&literal), 1, "{literal}");
+
+    // The negated operators keep rows whose value is missing or different.
+    let not_contains = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"source","op":"not_contains","value":"goog"}]})),
+        )
+        .await;
+    assert_eq!(total(&not_contains), 2, "{not_contains}");
+    let not_blog = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"page","op":"not_starts_with","value":"/blog/"}]})),
+        )
+        .await;
+    assert_eq!(total(&not_blog), 3, "{not_blog}");
+    let not_in = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"country","op":"not_in","value":["US"]}]})),
+        )
+        .await;
+    assert_eq!(total(&not_in), 2, "{not_in}");
+    // A session with a matching and an excluded page view: engagement uses the match only.
+    let one_page = h
+        .call(
+            "analytics_summary",
+            range(json!({"filters":[{"dimension":"page","op":"eq","value":"/blog/two/"}]})),
+        )
+        .await;
+    assert_eq!(one_page["metrics"]["sessions"]["current"], 1, "{one_page}");
+    assert_eq!(one_page["metrics"]["bounceRate"], 100.0);
+
+    for (arguments, message) in [
+        (
+            json!({"dimension":"page","filters":null}),
+            "must be an array",
+        ),
+        (
+            json!({"dimension":"page","secondaryDimension":null}),
+            "invalid secondaryDimension",
+        ),
+        (
+            json!({"dimension":"page","filters":[{"dimension":"page","op":"contains",
+                   "value":"x","caseSensitive":true}]}),
+            "unknown filter property",
+        ),
+        (
+            json!({"dimension":"page","filters":[{"dimension":"page","op":"in",
+                   "value":["ok","nul\u{0}"]}]}),
+            "NUL",
+        ),
+        (
+            json!({"dimension":"page","secondaryDimension":"page"}),
+            "must differ",
+        ),
+        (
+            json!({"dimension":"page","filters":[{"dimension":"nope","op":"eq","value":"x"}]}),
+            "filter dimension",
+        ),
+        (
+            json!({"dimension":"page","filters":[{"dimension":"page","op":"like","value":"x"}]}),
+            "filter op",
+        ),
+        (
+            json!({"dimension":"page","filters":[{"dimension":"page","op":"in","value":"x"}]}),
+            "list",
+        ),
+    ] {
+        let refused = h.call_raw("dimension_report", range(arguments)).await;
+        let text = refused.to_string();
+        assert!(text.contains(message), "{text}");
+    }
+
+    sqlx::query(
+        "INSERT INTO search_console_metrics(
+           site_id,metric_date,query,page,country,device,clicks,impressions,ctr,position
+         ) VALUES
+           ($1,'2026-10-07','ynab alternative','https://example.com/compare/ynab/','usa','DESKTOP',5,50,0.1,4),
+           ($1,'2026-10-07','ynab alternative','https://example.com/blog/one/','usa','DESKTOP',1,30,0.03,9),
+           ($1,'2026-10-07','envelope budget','https://example.com/','usa','MOBILE',9,20,0.45,1)",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let search = h
+        .call(
+            "search_console_report",
+            range(json!({"dimension":"query","secondaryDimension":"page",
+                         "filters":[{"dimension":"query","op":"contains","value":"YNAB"}]})),
+        )
+        .await;
+    let rows = search["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{search}");
+    assert_eq!(rows[0]["secondary"], "https://example.com/compare/ynab/");
+    assert_eq!(rows[0]["clicks"], 5.0);
+
+    // Synced rows exist for the dates, but none match: say so, not "no cached rows".
+    sqlx::query(
+        "INSERT INTO search_console_integrations(
+           site_id,property_url,refresh_token_encrypted,connected_by,last_synced_at
+         ) VALUES($1,'sc-domain:example.com','x',$2,now())",
+    )
+    .bind(h.site)
+    .bind(h.user)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let unmatched = h
+        .call(
+            "search_console_report",
+            range(json!({"filters":[{"dimension":"query","op":"eq","value":"nothing like it"}]})),
+        )
+        .await;
+    assert_eq!(unmatched["rows"], json!([]));
+    assert!(
+        unmatched["statusMessage"]
+            .as_str()
+            .unwrap()
+            .contains("match the filters"),
+        "{unmatched}"
+    );
+
+    // The refused NUL filter was still audited.
+    let audited: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM agent_audit_log
+         WHERE user_id=$1 AND action='dimension_report' AND outcome='error'
+           AND input::text LIKE '%nul' || chr(65533) || '%'",
+    )
+    .bind(h.user)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(audited, 1);
+
+    // The schema ties the value's type to the operator.
+    let listed = h
+        .router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            "/api/mcp",
+            Some(&h.token),
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+        ))
+        .await
+        .unwrap();
+    let listed = body_json(listed.into_body()).await;
+    let report = listed["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "dimension_report")
+        .unwrap();
+    let variants = report["inputSchema"]["properties"]["filters"]["items"]["oneOf"]
+        .as_array()
+        .unwrap();
+    assert_eq!(variants[0]["properties"]["value"]["type"], "string");
+    assert!(!variants[0]["properties"]["op"]["enum"]
+        .as_array()
+        .unwrap()
+        .contains(&json!("in")));
+    assert_eq!(variants[1]["properties"]["value"]["type"], "array");
+    assert_eq!(
+        variants[1]["properties"]["op"]["enum"],
+        json!(["in", "not_in"])
+    );
+
+    let backwards = h
+        .call_raw(
+            "search_console_report",
+            json!({"siteId":h.site,"from":"2026-10-08","to":"2026-10-01"}),
+        )
+        .await;
+    assert!(
+        backwards.to_string().contains("invalid date range"),
+        "{backwards}"
+    );
+
+    // Value length counts characters, not bytes.
+    let accented = "é".repeat(256);
+    h.call(
+        "dimension_report",
+        range(json!({"dimension":"page",
+                     "filters":[{"dimension":"page","op":"eq","value":accented}]})),
+    )
+    .await;
+    let too_long = h
+        .call_raw(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"page","op":"eq","value":"é".repeat(257)}]})),
+        )
+        .await;
+    assert!(too_long.to_string().contains("too long"), "{too_long}");
+}

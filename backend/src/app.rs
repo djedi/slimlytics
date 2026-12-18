@@ -33,6 +33,13 @@ use crate::{
     models::*,
     porkbun::{is_dns_label, key_hint, relative_name, zone_candidates, PorkbunConfig},
     privacy::sanitize_url,
+    report_query::{
+        bind_all, conditions as filter_conditions, describe as describe_filters,
+        find as find_dimension, names as dimension_names, parse_filters, Bind as FilterBind,
+        Dimension as ReportDimension, Filter as ReportFilter, EVENT_DIMENSIONS, MAX_FILTERS,
+        MAX_VALUES as MAX_FILTER_VALUES, MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH,
+        OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
+    },
     reporting::{
         compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, HourSlot, TrafficView,
     },
@@ -5732,13 +5739,14 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"analytics_summary",
-        "description":"Get deterministic overview metrics, comparisons, top pages, definitions, and data freshness for one site and explicit inclusive dates. coverage gives the earliest retained event and effectiveFrom, the first requested day that can have data (it does not say every later day has data); comparison says whether the preceding period can be compared and why change_percent is null when it cannot.",
+        "description":"Get deterministic overview metrics, comparisons, top pages, definitions, and data freshness for one site and explicit inclusive dates. filters narrow every metric to matching events (for example source eq google, or page starts_with /blog/). coverage gives the earliest retained event and effectiveFrom, the first requested day that can have data (it does not say every later day has data); comparison says whether the preceding period can be compared and why change_percent is null when it cannot.",
         "inputSchema":{
           "type":"object","required":["siteId","from","to"],"additionalProperties":false,
           "properties":{
             "siteId":{"type":"string","format":"uuid"},
             "from":{"type":"string","format":"date"},
-            "to":{"type":"string","format":"date"}
+            "to":{"type":"string","format":"date"},
+            "filters":filters_schema(EVENT_DIMENSIONS)
           }
         },
         "outputSchema":{"type":"object"},
@@ -5746,14 +5754,16 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"dimension_report",
-        "description":"Rank a stable analytics dimension for one site and explicit inclusive dates.",
+        "description":"Rank page views and visitors by a dimension for one site and explicit inclusive dates. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
         "inputSchema":{
           "type":"object","required":["siteId","from","to","dimension"],"additionalProperties":false,
           "properties":{
             "siteId":{"type":"string","format":"uuid"},
             "from":{"type":"string","format":"date"},
             "to":{"type":"string","format":"date"},
-            "dimension":{"type":"string","enum":["page","referrer","country","region","city","device","browser","os","campaign","source","medium","content"]},
+            "dimension":{"type":"string","enum":dimension_names(EVENT_DIMENSIONS)},
+            "secondaryDimension":{"type":"string","enum":dimension_names(EVENT_DIMENSIONS),"description":"Break each row down by a second dimension, such as page by source."},
+            "filters":filters_schema(EVENT_DIMENSIONS),
             "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}
           }
         },
@@ -5769,7 +5779,9 @@ fn mcp_tools() -> Value {
             "siteId":{"type":"string","format":"uuid"},
             "from":{"type":"string","format":"date"},
             "to":{"type":"string","format":"date"},
-            "dimension":{"type":"string","enum":["query","page","country","device","date"],"default":"query"},
+            "dimension":{"type":"string","enum":dimension_names(SEARCH_CONSOLE_DIMENSIONS),"default":"query"},
+            "secondaryDimension":{"type":"string","enum":dimension_names(SEARCH_CONSOLE_DIMENSIONS),"description":"Break each row down by a second dimension, such as query by page."},
+            "filters":filters_schema(SEARCH_CONSOLE_DIMENSIONS),
             "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}
           }
         },
@@ -5962,6 +5974,78 @@ fn mcp_site_and_range(
     Ok((site, from, to))
 }
 
+/// The `filters` argument, validated against `dimensions`.
+fn mcp_filters(
+    dimensions: &'static [ReportDimension],
+    arguments: &Value,
+) -> Result<Vec<ReportFilter>, ApiError> {
+    parse_filters(dimensions, arguments.get("filters")).map_err(ApiError::BadRequest)
+}
+
+/// The optional `secondaryDimension` argument; it must differ from the primary dimension.
+fn mcp_secondary_dimension(
+    dimensions: &'static [ReportDimension],
+    arguments: &Value,
+    primary: &'static ReportDimension,
+) -> Result<Option<&'static ReportDimension>, ApiError> {
+    let Some(name) = arguments.get("secondaryDimension") else {
+        return Ok(None);
+    };
+    let secondary = name
+        .as_str()
+        .and_then(|name| find_dimension(dimensions, name))
+        .ok_or_else(|| ApiError::BadRequest("invalid secondaryDimension".into()))?;
+    if secondary == primary {
+        return Err(ApiError::BadRequest(
+            "secondaryDimension must differ from dimension".into(),
+        ));
+    }
+    Ok(Some(secondary))
+}
+
+/// `FROM … WHERE …` for a site's human events in [$2, $3) (site $1) that match `filters`,
+/// whose placeholders follow from $4; returns the clause, its binds, and the next placeholder.
+fn mcp_event_scope(filters: &[ReportFilter]) -> (String, Vec<FilterBind>, usize) {
+    let mut next = 4;
+    let (conditions, binds) = filter_conditions(filters, &mut next);
+    (
+        format!(
+            "FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
+               AND traffic_class='human'{conditions}"
+        ),
+        binds,
+        next,
+    )
+}
+
+/// The JSON schema of a `filters` argument over `dimensions`.
+fn filters_schema(dimensions: &[ReportDimension]) -> Value {
+    json!({
+      "type":"array","maxItems":MAX_FILTERS,
+      "description":"Only count rows matching every filter. value is a string, or a list of strings for in and not_in. Values compare with what reports show, such as (direct) or unknown; contains and not_contains ignore case, other operators are exact.",
+      // in and not_in take a list; every other operator takes one string.
+      "items":{"oneOf":[
+        {
+          "type":"object","required":["dimension","op","value"],"additionalProperties":false,
+          "properties":{
+            "dimension":{"type":"string","enum":dimension_names(dimensions)},
+            "op":{"type":"string","enum":FILTER_OPS.iter().filter(|op| !matches!(**op, "in" | "not_in")).collect::<Vec<_>>()},
+            "value":{"type":"string","maxLength":MAX_FILTER_VALUE_LENGTH}
+          }
+        },
+        {
+          "type":"object","required":["dimension","op","value"],"additionalProperties":false,
+          "properties":{
+            "dimension":{"type":"string","enum":dimension_names(dimensions)},
+            "op":{"type":"string","enum":["in","not_in"]},
+            "value":{"type":"array","items":{"type":"string","maxLength":MAX_FILTER_VALUE_LENGTH},
+             "minItems":1,"maxItems":MAX_FILTER_VALUES}
+          }
+        }
+      ]}
+    })
+}
+
 async fn mcp_analytics_summary(
     state: &AppState,
     user: Uuid,
@@ -5969,36 +6053,59 @@ async fn mcp_analytics_summary(
 ) -> Result<(Uuid, Value), ApiError> {
     let (site, from, to) = mcp_site_and_range(arguments)?;
     require_site(&state.pool, user, site, false).await?;
+    let filters = mcp_filters(EVENT_DIMENSIONS, arguments)?;
     let ((start, end, prior), timezone) = bounds(&state.pool, site, from, to).await?;
+    let (scope, binds, _) = mcp_event_scope(&filters);
     // Read before the counts, so every event up to dataThrough is counted.
     let data_through = data_through(&state.pool, site).await?;
-    let current = counts(&state.pool, site, start, end, TrafficView::Human).await?;
-    let previous = counts(&state.pool, site, prior, start, TrafficView::Human).await?;
-    let engagement: (f64, f64) = sqlx::query_as(
+    let counts_sql = format!(
+        "SELECT count(*) FILTER(WHERE event_name='pageview'),count(DISTINCT visitor_id),
+           count(DISTINCT session_id),count(*) FILTER(WHERE event_name<>'pageview')
+         {scope}"
+    );
+    let counts = |from: DateTime<Utc>, to: DateTime<Utc>| {
+        bind_all(
+            sqlx::query_as::<_, (i64, i64, i64, i64)>(&counts_sql)
+                .bind(site)
+                .bind(from)
+                .bind(to),
+            &binds,
+        )
+        .fetch_one(&state.pool)
+    };
+    let current = counts(start, end).await?;
+    let previous = counts(prior, start).await?;
+    let engagement_sql = format!(
         "SELECT
            COALESCE(100.0*count(*) FILTER(WHERE page_views=1)/NULLIF(count(*),0),0)::float8,
            COALESCE(avg(duration_seconds),0)::float8
          FROM (
            SELECT session_id,count(*) FILTER(WHERE event_name='pageview') page_views,
              EXTRACT(EPOCH FROM max(occurred_at)-min(occurred_at)) duration_seconds
-           FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-             AND traffic_class='human' GROUP BY session_id
-         ) sessions WHERE page_views>0",
+           {scope} GROUP BY session_id
+         ) sessions WHERE page_views>0"
+    );
+    let engagement: (f64, f64) = bind_all(
+        sqlx::query_as(&engagement_sql)
+            .bind(site)
+            .bind(start)
+            .bind(end),
+        &binds,
     )
-    .bind(site)
-    .bind(start)
-    .bind(end)
     .fetch_one(&state.pool)
     .await?;
-    let top_pages: Vec<ReportRow> = sqlx::query_as(
+    let top_pages_sql = format!(
         "SELECT path value,count(*)::bigint views,count(DISTINCT visitor_id)::bigint visitors
-         FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-           AND traffic_class='human' AND event_name='pageview'
-         GROUP BY path ORDER BY views DESC LIMIT 10",
+         {scope} AND event_name='pageview'
+         GROUP BY path ORDER BY views DESC,path LIMIT 10"
+    );
+    let top_pages: Vec<ReportRow> = bind_all(
+        sqlx::query_as(&top_pages_sql)
+            .bind(site)
+            .bind(start)
+            .bind(end),
+        &binds,
     )
-    .bind(site)
-    .bind(start)
-    .bind(end)
     .fetch_all(&state.pool)
     .await?;
     let started = tracking_start(&state.pool, site, &timezone).await?;
@@ -6009,7 +6116,7 @@ async fn mcp_analytics_summary(
           "siteId":site,"from":from,"to":to,"timezone":timezone,
           "generatedAt":Utc::now(),"dataThrough":data_through,
           "coverage":coverage_json(started, from, to),
-          "comparison":comparison_json(started, prior, from, to, previous_has_events),
+          "comparison":comparison_json(started, prior, from, to, previous_has_events, !filters.is_empty()),
           "metrics":{
             "pageViews":metric(current.0,previous.0),
             "visitors":metric(current.1,previous.1),
@@ -6019,8 +6126,10 @@ async fn mcp_analytics_summary(
             "averageSessionDurationSeconds":engagement.1
           },
           "topPages":top_pages,
+          "filters":describe_filters(&filters),
           "definitions":{
-            "pageViews":"Human page view events; dimension_report rows for the same dates and the same stored events sum to it when not truncated.",
+            "filters":"Only events matching every filter are counted, in both periods; sessions, bounce rate and duration are computed from those events.",
+            "pageViews":"Human page view events; dimension_report rows for the same dates, filters and stored events sum to it when not truncated.",
             "customEvents":"Human events other than page views.",
             "visitor":"Distinct site-scoped rotating visitor identifier among human-classified events.",
             "session":"Distinct 30-minute-window session identifier among human-classified events.",
@@ -6102,6 +6211,7 @@ fn comparison_json(
     from: NaiveDate,
     to: NaiveDate,
     previous_has_events: bool,
+    filtered: bool,
 ) -> Value {
     let days = (to - from).num_days() + 1;
     let prior_from = from - ChronoDuration::days(days);
@@ -6116,6 +6226,10 @@ fn comparison_json(
             Some(format!(
                 "No data in the previous period (earliest retained event: {start}, when tracking started or retention cut off), so change percentages are null."
             )),
+        ),
+        _ if !previous_has_events && filtered => (
+            false,
+            Some("No human traffic in the previous period matches the filters, so change percentages are null.".to_owned()),
         ),
         _ if !previous_has_events => (
             false,
@@ -6153,46 +6267,44 @@ async fn mcp_dimension_report(
     require_site(&state.pool, user, site, false).await?;
     let ((start, end, _), timezone) = bounds(&state.pool, site, from, to).await?;
     let dimension = mcp_argument(arguments, "dimension")?;
-    let column = match dimension {
-        "page" => "path",
-        "referrer" => "COALESCE(referrer_host,'(direct)')",
-        "country" => "COALESCE(country_code,'unknown')",
-        "region" => "COALESCE(region,'unknown')",
-        "city" => "COALESCE(city,'unknown')",
-        "device" => "COALESCE(device_type,'unknown')",
-        "browser" => "COALESCE(browser,'unknown')",
-        "os" => "COALESCE(os,'unknown')",
-        "campaign" => "COALESCE(utm_campaign,'(none)')",
-        "source" => "COALESCE(utm_source,referrer_host,'(direct)')",
-        "medium" => "COALESCE(utm_medium,'(none)')",
-        "content" => "COALESCE(content_id,'(not set)')",
-        _ => return Err(ApiError::BadRequest("invalid dimension".into())),
-    };
+    let column = find_dimension(EVENT_DIMENSIONS, dimension)
+        .ok_or_else(|| ApiError::BadRequest("invalid dimension".into()))?;
+    let secondary = mcp_secondary_dimension(EVENT_DIMENSIONS, arguments, column)?;
+    let filters = mcp_filters(EVENT_DIMENSIONS, arguments)?;
     let limit = arguments
         .get("limit")
         .and_then(Value::as_i64)
         .unwrap_or(100)
         .clamp(1, 500);
+    let (scope, binds, next) = mcp_event_scope(&filters);
     // Page views only, like analytics_summary's pageViews and topPages, so rows reconcile.
     let sql = format!(
-        "SELECT {column}::text value,count(*)::bigint views,
+        "SELECT ({})::text value,({})::text secondary,count(*)::bigint views,
          count(DISTINCT visitor_id)::bigint visitors
-         FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-           AND traffic_class='human' AND event_name='pageview'
-         GROUP BY 1 ORDER BY views DESC,value LIMIT $4"
+         {scope} AND event_name='pageview'
+         GROUP BY 1,2 ORDER BY views DESC,value,secondary LIMIT ${next}",
+        column.sql,
+        secondary.map_or("NULL", |dimension| dimension.sql),
     );
     // Read before the rows, so every event up to dataThrough is counted.
     let data_through = data_through(&state.pool, site).await?;
     // One row past the limit says whether the result was cut short.
-    let mut rows: Vec<ReportRow> = sqlx::query_as(&sql)
-        .bind(site)
-        .bind(start)
-        .bind(end)
-        .bind(limit + 1)
-        .fetch_all(&state.pool)
-        .await?;
+    let mut rows: Vec<(String, Option<String>, i64, i64)> = bind_all(
+        sqlx::query_as(&sql).bind(site).bind(start).bind(end),
+        &binds,
+    )
+    .bind(limit + 1)
+    .fetch_all(&state.pool)
+    .await?;
     let truncated = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
+    let rows: Vec<Value> = rows
+        .into_iter()
+        .map(|(value, second, views, visitors)| match secondary {
+            Some(_) => json!({"value":value,"secondary":second,"views":views,"visitors":visitors}),
+            None => json!({"value":value,"views":views,"visitors":visitors}),
+        })
+        .collect();
     let started = tracking_start(&state.pool, site, &timezone).await?;
     Ok((
         site,
@@ -6200,10 +6312,15 @@ async fn mcp_dimension_report(
           "siteId":site,"from":from,"to":to,"timezone":timezone,
           "generatedAt":Utc::now(),"dataThrough":data_through,
           "coverage":coverage_json(started, from, to),
-          "dimension":dimension,"rows":rows,"truncated":truncated,
+          "dimension":dimension,
+          "secondaryDimension":secondary.map(|dimension| dimension.name),
+          "filters":describe_filters(&filters),
+          "rows":rows,"truncated":truncated,
           "definitions":{
-            "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates and the same stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls).",
-            "truncated":"True when more rows exist than limit returned. Raise limit (at most 500) to see more.",
+            "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates, filters and stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls).",
+            "truncated":"True when more rows exist than limit returned. Raise limit (at most 500) or add filters to see more.",
+            "secondary":"With secondaryDimension, each row is one pair of values; views and visitors count that pair.",
+            "filters":"Only page views matching every filter are counted.",
             "visitors":"Distinct visitors with a human page view in the row; a visitor can appear in several rows."
           },
           "evidence":{
@@ -6224,37 +6341,38 @@ async fn mcp_search_console_report(
 ) -> Result<(Uuid, Value), ApiError> {
     let (site, from, to) = mcp_site_and_range(arguments)?;
     require_site(&state.pool, user, site, false).await?;
+    if to < from || (to - from).num_days() > 366 {
+        return Err(ApiError::BadRequest("invalid date range".into()));
+    }
     let dimension = arguments
         .get("dimension")
         .and_then(Value::as_str)
         .unwrap_or("query");
-    let column = match dimension {
-        "query" => "query",
-        "page" => "page",
-        "country" => "country",
-        "device" => "device",
-        "date" => "metric_date::text",
-        _ => return Err(ApiError::BadRequest("invalid dimension".into())),
-    };
+    let column = find_dimension(SEARCH_CONSOLE_DIMENSIONS, dimension)
+        .ok_or_else(|| ApiError::BadRequest("invalid dimension".into()))?;
+    let secondary = mcp_secondary_dimension(SEARCH_CONSOLE_DIMENSIONS, arguments, column)?;
+    let filters = mcp_filters(SEARCH_CONSOLE_DIMENSIONS, arguments)?;
     let limit = arguments
         .get("limit")
         .and_then(Value::as_i64)
         .unwrap_or(100)
         .clamp(1, 500);
+    let mut next = 4;
+    let (conditions, binds) = filter_conditions(&filters, &mut next);
     let sql = format!(
-        "SELECT {column}::text,sum(clicks)::float8,sum(impressions)::float8,
+        "SELECT ({})::text,({})::text,sum(clicks)::float8,sum(impressions)::float8,
          CASE WHEN sum(impressions)=0 THEN 0 ELSE sum(clicks)/sum(impressions) END::float8,
          CASE WHEN sum(impressions)=0 THEN 0 ELSE sum(position*impressions)/sum(impressions) END::float8
-         FROM search_console_metrics WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3
-         GROUP BY 1 ORDER BY sum(clicks) DESC LIMIT $4"
+         FROM search_console_metrics WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3{conditions}
+         GROUP BY 1,2 ORDER BY sum(clicks) DESC,sum(impressions) DESC,1,2 LIMIT ${next}",
+        column.sql,
+        secondary.map_or("NULL", |dimension| dimension.sql),
     );
-    let rows: Vec<(String, f64, f64, f64, f64)> = sqlx::query_as(&sql)
-        .bind(site)
-        .bind(from)
-        .bind(to)
-        .bind(limit)
-        .fetch_all(&state.pool)
-        .await?;
+    let rows: Vec<(String, Option<String>, f64, f64, f64, f64)> =
+        bind_all(sqlx::query_as(&sql).bind(site).bind(from).bind(to), &binds)
+            .bind(limit)
+            .fetch_all(&state.pool)
+            .await?;
     let status = search_report_status(
         state,
         site,
@@ -6262,14 +6380,34 @@ async fn mcp_search_console_report(
         dimension,
         (from, to),
         !rows.is_empty(),
+        // Filters explain an empty result only when unfiltered rows exist for the dates.
+        !filters.is_empty() && rows.is_empty() && {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM search_console_metrics
+                 WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3)",
+            )
+            .bind(site)
+            .bind(from)
+            .bind(to)
+            .fetch_one(&state.pool)
+            .await?
+        },
     )
     .await?;
     let mut report = json!({
       "siteId":site,"from":from,"to":to,"dimension":dimension,
       "generatedAt":Utc::now(),"dataThrough":status["lastSyncedAt"],
-      "rows":rows.into_iter().map(|row|json!({
-        "value":row.0,"clicks":row.1,"impressions":row.2,"ctr":row.3,"position":row.4
-      })).collect::<Vec<_>>(),
+      "secondaryDimension":secondary.map(|dimension| dimension.name),
+      "filters":describe_filters(&filters),
+      "rows":rows.into_iter().map(|row| {
+        let mut value = json!({
+          "value":row.0,"clicks":row.2,"impressions":row.3,"ctr":row.4,"position":row.5
+        });
+        if secondary.is_some() {
+          value["secondary"] = json!(row.1);
+        }
+        value
+      }).collect::<Vec<_>>(),
       "evidence":{"source":"Google Search Console cached sync","freshnessField":"dataThrough"}
     });
     merge_json(&mut report, status);
@@ -6300,6 +6438,7 @@ async fn mcp_bing_webmaster_report(
         dimension,
         (from, to),
         !rows.is_empty(),
+        false,
     )
     .await?;
     let mut report = json!({
@@ -6334,6 +6473,7 @@ async fn search_report_status(
     dimension: &str,
     (from, to): (NaiveDate, NaiveDate),
     has_rows: bool,
+    filtered: bool,
 ) -> Result<Value, ApiError> {
     type StatusRow = (
         bool,
@@ -6426,6 +6566,9 @@ async fn search_report_status(
             last_error.as_deref().unwrap_or("unknown error")
         ),
         IntegrationStatus::Ok if has_rows => format!("Synced from {name}."),
+        IntegrationStatus::Ok if filtered => format!(
+            "Synced from {name}; no cached rows for these dates match the filters."
+        ),
         IntegrationStatus::Ok => match cached {
             None if provider == SearchProvider::Bing => format!(
                 "Synced, but {name} has returned no {} rows for this site yet. New sites can take a few days to report.",
@@ -6463,6 +6606,14 @@ async fn record_agent_audit(
     input: &Value,
     outcome: &str,
 ) {
+    // jsonb rejects NUL characters, which a refused argument can contain: keep the record
+    // with them replaced.
+    let text = input.to_string();
+    let sanitized = text
+        .contains("\\u0000")
+        .then(|| serde_json::from_str::<Value>(&text.replace("\\u0000", "\\ufffd")).ok())
+        .flatten();
+    let input = sanitized.as_ref().unwrap_or(input);
     if let Err(error) = sqlx::query(
         "INSERT INTO agent_audit_log(
            user_id,api_token_id,site_id,action,request_id,input,outcome
