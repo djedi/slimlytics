@@ -6126,10 +6126,11 @@ async fn mcp_analytics_summary(
            COALESCE(100.0*count(*) FILTER(WHERE page_views=1)/NULLIF(count(*),0),0)::float8,
            COALESCE(avg(duration_seconds),0)::float8
          FROM (
-           SELECT session_id,{session_page_views} page_views,
+           SELECT session_id,count(*) FILTER(WHERE event_name='pageview') matched_views,
+             {session_page_views} page_views,
              EXTRACT(EPOCH FROM max(occurred_at)-min(occurred_at)) duration_seconds
            {scope} GROUP BY session_id
-         ) sessions WHERE page_views>0"
+         ) sessions WHERE matched_views>0"
     );
     let engagement: (f64, f64) = bind_all(
         sqlx::query_as(&engagement_sql)
@@ -6176,7 +6177,7 @@ async fn mcp_analytics_summary(
           "topPages":top_pages,
           "filters":describe_filters(&filters),
           "definitions":{
-            "filters":"Only events matching every filter are counted, in both periods; sessions, bounce rate and duration are computed from those events.",
+            "filters":"Only events matching every filter are counted, in both periods; sessions, bounce rate and duration are computed from those events. With an entry_page, exit_page or entry_source filter, a session that has a matching page view bounces only if it had one page view in the whole range.",
             "pageViews":"Human page view events; dimension_report rows for the same dates, filters and stored events sum to it when not truncated.",
             "customEvents":"Human events other than page views.",
             "visitor":"Distinct site-scoped rotating visitor identifier among human-classified events.",

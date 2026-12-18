@@ -1695,6 +1695,22 @@ async fn entry_and_exit_pages_describe_sessions() {
         )
         .await;
     assert_eq!(report["rows"][0]["bounceRate"], 50.0, "{report}");
+    // A session that matches only through a custom event is not in the engagement figures.
+    let with_signup = json!([{"dimension":"entry_page","op":"eq","value":"/blog/"},
+                             {"dimension":"page","op":"in","value":["/blog/one-off/","/signup/"]}]);
+    let summary = h
+        .call("analytics_summary", range(json!({"filters":with_signup})))
+        .await;
+    let report = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"entry_page","filters":with_signup})),
+        )
+        .await;
+    assert_eq!(
+        summary["metrics"]["bounceRate"], report["rows"][0]["bounceRate"],
+        "{summary} {report}"
+    );
 
     // Plain reports carry no bounce rate.
     let pages = h
