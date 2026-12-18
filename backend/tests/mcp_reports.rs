@@ -71,7 +71,7 @@ async fn harness_with(state: impl FnOnce(PgPool) -> AppState, timezone: &str) ->
             "/api/account/tokens",
             Some(&session),
             json!({"name":"reports agent","expiresInDays":1,
-                   "scopes":["sites:read","sites:write","analytics:read","integrations:read","integrations:write"]}),
+                   "scopes":["sites:read","sites:write","analytics:read","analytics:write","integrations:read","integrations:write"]}),
         ))
         .await
         .unwrap();
@@ -2071,4 +2071,180 @@ async fn channels_group_sources() {
     arguments["filters"] = json!([{"dimension":"page","op":"eq","value":"/pricing/"}]);
     let report = h.call("dimension_report", arguments).await;
     assert_eq!(report["rows"][0]["value"], "AI Assistants", "{report}");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn events_break_down_by_name_and_property_and_conversions_by_channel() {
+    let h = harness_with(plain_state, "UTC").await;
+    let ev = |at, visitor, path, name: Option<&'static str>, properties: Option<Value>| Ev {
+        at,
+        visitor,
+        path,
+        name,
+        properties,
+        ..Default::default()
+    };
+    h.insert(&[
+        // a lands from Google on /compare/ynab/ and clicks the signup CTA there.
+        Ev {
+            referrer_host: Some("www.google.com"),
+            ..ev("2026-10-07T10:00:00Z", "a", "/compare/ynab/", None, None)
+        },
+        ev(
+            "2026-10-07T10:01:00Z",
+            "a",
+            "/compare/ynab/",
+            Some("signup_cta_click"),
+            Some(json!({"cluster":"compare","target":"signup"})),
+        ),
+        ev(
+            "2026-10-07T10:02:00Z",
+            "a",
+            "/signup/",
+            Some("signup"),
+            None,
+        ),
+        // b arrives from ChatGPT and clicks a template.
+        Ev {
+            referrer_host: Some("chatgpt.com"),
+            ..ev("2026-10-07T11:00:00Z", "b", "/templates/", None, None)
+        },
+        ev(
+            "2026-10-07T11:01:00Z",
+            "b",
+            "/templates/",
+            Some("signup_cta_click"),
+            Some(json!({"cluster":"templates"})),
+        ),
+        ev(
+            "2026-10-07T11:02:00Z",
+            "b",
+            "/templates/",
+            Some("template_open"),
+            None,
+        ),
+    ])
+    .await;
+    let range = |extra: Value| {
+        let mut arguments = json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"});
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        arguments
+    };
+    let by_name = h
+        .call("dimension_report", range(json!({"dimension":"event_name"})))
+        .await;
+    let names: Vec<(String, i64, i64)> = by_name["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["events"].as_i64().unwrap(),
+                row["visitors"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("signup_cta_click".into(), 2, 2),
+            ("signup".into(), 1, 1),
+            ("template_open".into(), 1, 1)
+        ],
+        "{by_name}"
+    );
+    assert!(by_name["rows"][0].get("views").is_none());
+
+    let by_cluster = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"event_property","propertyKey":"cluster",
+                         "secondaryDimension":"page",
+                         "filters":[{"dimension":"event_name","op":"eq","value":"signup_cta_click"}]})),
+        )
+        .await;
+    let clusters: Vec<(String, String)> = by_cluster["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["secondary"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        clusters,
+        vec![
+            ("compare".into(), "/compare/ynab/".into()),
+            ("templates".into(), "/templates/".into())
+        ],
+        "{by_cluster}"
+    );
+    let missing_key = h
+        .call_raw(
+            "dimension_report",
+            range(json!({"dimension":"event_property"})),
+        )
+        .await;
+    assert!(
+        missing_key.to_string().contains("propertyKey"),
+        "{missing_key}"
+    );
+
+    // Custom events by the channel visitors arrived through.
+    let by_channel = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"event_name","secondaryDimension":"entry_channel",
+                         "filters":[{"dimension":"event_name","op":"eq","value":"signup_cta_click"}]})),
+        )
+        .await;
+    let channels: Vec<&str> = by_channel["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["secondary"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        channels,
+        vec!["AI Assistants", "Organic Search"],
+        "{by_channel}"
+    );
+
+    // A goal's conversions by first-touch channel and landing page.
+    let created = h
+        .call(
+            "create_goal",
+            json!({"siteId":h.site,"name":"Signup","eventName":"signup"}),
+        )
+        .await;
+    assert!(
+        created.get("goal").is_some() || created.get("id").is_some(),
+        "{created}"
+    );
+    let report = h
+        .call(
+            "conversions_report",
+            json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"}),
+        )
+        .await;
+    let goal = &report["goals"][0];
+    assert_eq!(
+        goal["topChannels"][0]["channel"], "Organic Search",
+        "{report}"
+    );
+    assert_eq!(goal["topChannels"][0]["conversions"], 1);
+    assert_eq!(goal["topLandingPages"][0]["landingPage"], "/compare/ynab/");
+    assert_eq!(goal["topSources"][0]["source"], "www.google.com");
+    assert_eq!(report["recentConversions"][0]["channel"], "Organic Search");
+    assert_eq!(
+        report["recentConversions"][0]["landingPage"],
+        "/compare/ynab/"
+    );
 }

@@ -37,9 +37,10 @@ use crate::{
         bind_all, conditions as filter_conditions, describe as describe_filters,
         find as find_dimension, is_session as is_session_dimension, names as dimension_names,
         parse_filters, sql_timezone, Bind as FilterBind, Dimension as ReportDimension,
-        Filter as ReportFilter, EVENT_DIMENSIONS, MAX_FILTERS, MAX_TIME_ROWS,
-        MAX_VALUES as MAX_FILTER_VALUES, MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH,
-        OPS as FILTER_OPS, REFERRER_SQL, SEARCH_CONSOLE_DIMENSIONS, SOURCE_SQL,
+        Filter as ReportFilter, CHANNEL_SQL_AT_4, CHANNEL_SQL_AT_6, EVENT_DIMENSIONS, MAX_FILTERS,
+        MAX_TIME_ROWS, MAX_VALUES as MAX_FILTER_VALUES,
+        MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH, OPS as FILTER_OPS, REFERRER_SQL,
+        SEARCH_CONSOLE_DIMENSIONS, SOURCE_SQL,
     },
     reporting::{
         compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, HourSlot, TrafficView,
@@ -5819,7 +5820,8 @@ fn mcp_tools() -> Value {
             "siteId":{"type":"string","format":"uuid"},
             "from":{"type":"string","format":"date"},
             "to":{"type":"string","format":"date"},
-            "filters":filters_schema(EVENT_DIMENSIONS)
+            "filters":filters_schema(EVENT_DIMENSIONS),
+            "propertyKey":{"type":"string","minLength":1,"maxLength":100,"description":"The custom event property event_property reads, such as plan or cluster."}
           }
         },
         "outputSchema":{"type":"object"},
@@ -5827,7 +5829,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"dimension_report",
-        "description":"Rank page views, visitors and sessions by a dimension (including channel, source_name, and entry_page, exit_page, entry_source and entry_channel: each session's first and last page and its landing source and channel, with bounceRate) for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
+        "description":"Rank page views, visitors and sessions by a dimension, or custom events by event_name or by an event_property value (with propertyKey), including channel, source_name, and entry_page, exit_page, entry_source and entry_channel: each session's first and last page and its landing source and channel, with bounceRate) for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
         "inputSchema":{
           "type":"object","required":["siteId","from","to","dimension"],"additionalProperties":false,
           "properties":{
@@ -5837,6 +5839,7 @@ fn mcp_tools() -> Value {
             "dimension":{"type":"string","enum":dimension_names(EVENT_DIMENSIONS)},
             "secondaryDimension":{"type":"string","enum":dimension_names(EVENT_DIMENSIONS),"description":"Break each row down by a second dimension, such as page by source."},
             "filters":filters_schema(EVENT_DIMENSIONS),
+            "propertyKey":{"type":"string","minLength":1,"maxLength":100,"description":"The custom event property event_property reads, such as plan or cluster."},
             "limit":{"type":"integer","minimum":1,"maximum":MAX_TIME_ROWS,"description":"Rows to return: default 100 and at most 500, except with a time dimension (as dimension or secondaryDimension), which defaults to and allows up to 9175 so a whole series usually fits; truncated says when rows were cut."}
           }
         },
@@ -5917,7 +5920,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"conversions_report",
-        "description":"Conversions for each goal (signups, purchases, key pages) over explicit inclusive site-local dates: conversions, unique converters and conversion rate against the preceding period, daily rows, top first-touch sources and campaigns, and the most recent conversions with their page, source, country, device and event properties.",
+        "description":"Conversions for each goal (signups, purchases, key pages) over explicit inclusive site-local dates: conversions, unique converters and conversion rate against the preceding period, daily rows, top first-touch sources and campaigns, channels and landing pages, and the most recent conversions with their page, source, country, device and event properties.",
         "inputSchema":{
           "type":"object","required":["siteId","from","to"],"additionalProperties":false,
           "properties":{
@@ -6078,14 +6081,15 @@ fn mcp_secondary_dimension(
 
 /// `FROM … WHERE …` for a site's human events in [$2, $3) (site $1) that match `filters`.
 /// $4 is the site's timezone, which time dimensions bucket by, and $5 its internal referrer
-/// hosts (`internal_referrer_hosts`); filter placeholders follow from $6. When a filter or one of `dimensions` is about sessions, each event also carries its
+/// hosts (`internal_referrer_hosts`), and $6 the event property key event_property reads
+/// (`mcp_property_key`); filter placeholders follow from $7. When a filter or one of `dimensions` is about sessions, each event also carries its
 /// session's `entry_page`, `exit_page` and `session_page_views` (from the session's page views
 /// in the range). Returns the clause, its binds, and the next placeholder.
 fn mcp_event_scope(
     filters: &[ReportFilter],
     dimensions: &[&ReportDimension],
 ) -> (String, Vec<FilterBind>, usize) {
-    let mut next = 6;
+    let mut next = 7;
     let (conditions, binds) = filter_conditions(filters, &mut next);
     let source = if mcp_needs_sessions(filters, dimensions) {
         // The session's landing source uses the same definition as the source dimension.
@@ -6116,11 +6120,44 @@ fn mcp_event_scope(
         format!(
             "FROM {source} WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
                AND traffic_class='human' AND $4::text IS NOT NULL
-               AND $5::text[] IS NOT NULL{conditions}"
+               AND $5::text[] IS NOT NULL AND $6::text IS NOT NULL{conditions}"
         ),
         binds,
         next,
     )
+}
+
+/// The `propertyKey` argument: the event property event_property reads. Required when an
+/// event_property dimension or filter is used; bound as $6 (empty otherwise).
+fn mcp_property_key(
+    arguments: &Value,
+    filters: &[ReportFilter],
+    dimensions: &[&ReportDimension],
+) -> Result<String, ApiError> {
+    let used = filters
+        .iter()
+        .map(|filter| filter.dimension)
+        .chain(dimensions.iter().copied())
+        .any(|dimension| dimension.name == "event_property");
+    let key = match arguments.get("propertyKey") {
+        None => String::new(),
+        Some(Value::String(key))
+            if !key.is_empty() && key.chars().count() <= 100 && !key.contains('\0') =>
+        {
+            key.clone()
+        }
+        Some(_) => {
+            return Err(ApiError::BadRequest(
+                "propertyKey must be a property name of 1 to 100 characters".into(),
+            ))
+        }
+    };
+    if used && key.is_empty() {
+        return Err(ApiError::BadRequest(
+            "propertyKey is required with the event_property dimension".into(),
+        ));
+    }
+    Ok(key)
 }
 
 fn mcp_needs_sessions(filters: &[ReportFilter], dimensions: &[&ReportDimension]) -> bool {
@@ -6169,6 +6206,7 @@ async fn mcp_analytics_summary(
     let filters = mcp_filters(EVENT_DIMENSIONS, arguments)?;
     let ((start, end, prior), timezone) = bounds(&state.pool, site, from, to).await?;
     let internal = internal_referrer_hosts(&state.pool, site).await?;
+    let property_key = mcp_property_key(arguments, &filters, &[])?;
     let (scope, binds, _) = mcp_event_scope(&filters, &[]);
     // With a session filter, a session's bounce counts all its page views in the range, not
     // only those the filters keep, as dimension_report's bounceRate does.
@@ -6191,7 +6229,8 @@ async fn mcp_analytics_summary(
                 .bind(from)
                 .bind(to)
                 .bind(sql_timezone(&timezone))
-                .bind(&internal),
+                .bind(&internal)
+                .bind(&property_key),
             &binds,
         )
         .fetch_one(&state.pool)
@@ -6215,7 +6254,8 @@ async fn mcp_analytics_summary(
             .bind(start)
             .bind(end)
             .bind(sql_timezone(&timezone))
-            .bind(&internal),
+            .bind(&internal)
+            .bind(&property_key),
         &binds,
     )
     .fetch_one(&state.pool)
@@ -6231,7 +6271,8 @@ async fn mcp_analytics_summary(
             .bind(start)
             .bind(end)
             .bind(sql_timezone(&timezone))
-            .bind(&internal),
+            .bind(&internal)
+            .bind(&property_key),
         &binds,
     )
     .fetch_all(&state.pool)
@@ -6414,14 +6455,17 @@ async fn mcp_dimension_report(
     let dimensions: Vec<&ReportDimension> = std::iter::once(column).chain(secondary).collect();
     let sessions = mcp_needs_sessions(&filters, &dimensions);
     let internal = internal_referrer_hosts(&state.pool, site).await?;
+    let property_key = mcp_property_key(arguments, &filters, &dimensions)?;
     let (scope, binds, next) = mcp_event_scope(&filters, &dimensions);
+    // Event dimensions count custom events; every other dimension counts page views.
+    let events = column.name.starts_with("event_");
     // Rows count page views, like analytics_summary's pageViews and topPages, so they
     // reconcile. A plain time series stands in for a daily summary, so its visitors and
     // sessions count every human event, as the summary's do.
     let series = column.time && secondary.is_none();
     let sql = format!(
         "SELECT ({})::text value,({})::text secondary,
-         count(*) FILTER(WHERE event_name='pageview')::bigint views,
+         count(*) FILTER(WHERE {counted})::bigint views,
          count(DISTINCT visitor_id)::bigint visitors,count(DISTINCT session_id)::bigint sessions,
          {bounce} bounce_rate
          {scope}{pageviews}
@@ -6436,8 +6480,15 @@ async fn mcp_dimension_report(
         } else {
             "NULL::float8"
         },
+        counted = if events {
+            "event_name<>'pageview'"
+        } else {
+            "event_name='pageview'"
+        },
         pageviews = if series {
             ""
+        } else if events {
+            " AND event_name<>'pageview'"
         } else {
             " AND event_name='pageview'"
         },
@@ -6463,7 +6514,8 @@ async fn mcp_dimension_report(
             .bind(start)
             .bind(end)
             .bind(sql_timezone(&timezone))
-            .bind(&internal),
+            .bind(&internal)
+            .bind(&property_key),
         &binds,
     )
     .bind(fetch_limit)
@@ -6487,17 +6539,19 @@ async fn mcp_dimension_report(
     rows.truncate(limit as usize);
     let rows: Vec<Value> = rows
         .into_iter()
-        .map(|(value, second, views, visitors, session_count, bounce_rate)| {
-            let mut row =
-                json!({"value":value,"views":views,"visitors":visitors,"sessions":session_count});
-            if secondary.is_some() {
-                row["secondary"] = json!(second);
-            }
-            if let Some(bounce_rate) = bounce_rate {
-                row["bounceRate"] = json!(bounce_rate);
-            }
-            row
-        })
+        .map(
+            |(value, second, views, visitors, session_count, bounce_rate)| {
+                let mut row = json!({"value":value,"visitors":visitors,"sessions":session_count});
+                row[if events { "events" } else { "views" }] = json!(views);
+                if secondary.is_some() {
+                    row["secondary"] = json!(second);
+                }
+                if let Some(bounce_rate) = bounce_rate {
+                    row["bounceRate"] = json!(bounce_rate);
+                }
+                row
+            },
+        )
         .collect();
     let started = tracking_start(&state.pool, site, &timezone).await?;
     Ok((
@@ -6517,6 +6571,7 @@ async fn mcp_dimension_report(
             "filters":"Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series).",
             "visitors":"Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows.",
             "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary (except with an entry_page, exit_page, entry_source or entry_channel filter, whose sessions are taken over the whole requested range), and a bucket can have visitors but no views.",
+            "events":"With event_name or event_property as the dimension, rows count custom events (events) instead of page views, with their visitors and sessions. event_property groups them by the propertyKey property's value ((not set) when absent).",
             "channel":"channel classifies each page view by its UTM source and medium and its referrer: Internal (navigation within the site), AI Assistants (chatgpt.com, perplexity.ai, claude.ai, gemini.google.com, copilot.microsoft.com and others), Paid Search, Paid Social and Paid Other (a paid utm_medium such as cpc), Email, Organic Search, Organic Social, Direct, Other Campaign (UTM tags without a recognisable source) and Referral. entry_channel is the channel of the session's first page view within the requested dates: use it for acquisition (a session that began before the range is judged by its first page view in the range). source_name names known platforms (Google for www.google.com and utm_source=google) and otherwise shows the source.",
             "internal":"referrer and source group referrals from the site's own domain, its subdomains, and its configured internal domains as (internal): navigation within the site, not an outside source.",
             "entryPage":"entry_page and exit_page are the first and last page viewed in the event's session within the requested dates, and entry_source the source of that first page view (the session's acquisition source: combine entry_page with entry_source, not source, to see where landings came from). With entry_page, views are all page views of sessions that started on that page, sessions count those sessions, and bounceRate is the percent of them with one page view. Sessions without page views have no entry page and are not counted.",
@@ -7458,6 +7513,7 @@ async fn conversions_report(
 ) -> Result<Value, ApiError> {
     let ((start, end, prior), timezone) = bounds(pool, site, from, to).await?;
     let limit = limit.clamp(0, 500);
+    let internal = internal_referrer_hosts(pool, site).await?;
     let goals: Vec<Goal> = sqlx::query_as(
         "SELECT id,site_id,name,event_name,path_pattern,created_at FROM goals \
          WHERE site_id=$1 AND ($2::uuid IS NULL OR id=$2) ORDER BY created_at",
@@ -7506,31 +7562,42 @@ async fn conversions_report(
     // A converter's source is their earliest retained human event (first touch): a signup
     // event itself rarely carries the original referrer. It is not limited to the range, so
     // a visit that began before local midnight keeps its source.
-    const FIRST_TOUCH: &str = "first_touch AS ( \
-           SELECT DISTINCT ON(visitor_id) visitor_id, \
-             COALESCE(utm_source,referrer_host,'(direct)') source, \
-             COALESCE(utm_medium,'(none)') medium, \
-             COALESCE(utm_campaign,'(none)') campaign \
-           FROM events WHERE site_id=$1 AND occurred_at < $3 \
-             AND traffic_class='human' \
-             AND visitor_id IN (SELECT visitor_id FROM conv) \
-           ORDER BY visitor_id,occurred_at)";
+    // Its channel and landing page come from the same first event; `channel` is the channel
+    // SQL with the site's internal hosts at the query's own placeholder.
+    let first_touch = |channel: &str| {
+        format!(
+            "first_touch AS ( \
+               SELECT DISTINCT ON(visitor_id) visitor_id, \
+                 COALESCE(utm_source,referrer_host,'(direct)') source, \
+                 COALESCE(utm_medium,'(none)') medium, \
+                 COALESCE(utm_campaign,'(none)') campaign, \
+                 {channel} channel, path landing_page \
+               FROM events WHERE site_id=$1 AND occurred_at < $3 \
+                 AND traffic_class='human' \
+                 AND visitor_id IN (SELECT visitor_id FROM conv) \
+               ORDER BY visitor_id,occurred_at)"
+        )
+    };
+    let first_touch_sources = first_touch(CHANNEL_SQL_AT_4);
+    let first_touch_recent = first_touch(CHANNEL_SQL_AT_6);
     let sources_sql = format!(
         "WITH conv AS ( \
            SELECT gc.goal_id,gc.visitor_id,count(*) n \
            FROM goal_completions gc JOIN events e ON e.id=gc.event_id \
            WHERE gc.site_id=$1 AND gc.occurred_at >= $2 AND gc.occurred_at < $3 \
              AND e.traffic_class='human' GROUP BY 1,2 \
-         ), {FIRST_TOUCH} \
-         SELECT conv.goal_id,ft.source,ft.medium,ft.campaign, \
+         ), {first_touch_sources} \
+         SELECT conv.goal_id,ft.source,ft.medium,ft.campaign,ft.channel,ft.landing_page, \
            sum(conv.n)::bigint conversions,count(*)::bigint converters \
          FROM conv JOIN first_touch ft USING(visitor_id) \
-         GROUP BY 1,2,3,4 ORDER BY conversions DESC,converters DESC,2,3,4"
+         GROUP BY 1,2,3,4,5,6 ORDER BY conversions DESC,converters DESC,2,3,4,5,6"
     );
-    let sources_fut = sqlx::query_as::<_, (Uuid, String, String, String, i64, i64)>(&sources_sql)
+    type SourceRow = (Uuid, String, String, String, String, String, i64, i64);
+    let sources_fut = sqlx::query_as::<_, SourceRow>(&sources_sql)
         .bind(site)
         .bind(start)
         .bind(end)
+        .bind(&internal)
         .fetch_all(pool);
     type RecentRow = (
         Uuid,
@@ -7543,6 +7610,8 @@ async fn conversions_report(
         Option<String>,
         Option<String>,
         Option<String>,
+        Option<String>,
+        Option<String>,
     );
     let recent_sql = format!(
         "WITH recent AS ( \
@@ -7552,9 +7621,9 @@ async fn conversions_report(
            WHERE gc.site_id=$1 AND gc.occurred_at >= $2 AND gc.occurred_at < $3 \
              AND e.traffic_class='human' AND ($4::uuid IS NULL OR gc.goal_id=$4) \
            ORDER BY gc.occurred_at DESC,gc.id LIMIT $5 \
-         ), conv AS (SELECT DISTINCT visitor_id FROM recent), {FIRST_TOUCH} \
+         ), conv AS (SELECT DISTINCT visitor_id FROM recent), {first_touch_recent} \
          SELECT r.goal_id,r.occurred_at,r.visitor_id,r.path,r.country,r.device_type,r.properties, \
-           ft.source,ft.medium,ft.campaign \
+           ft.source,ft.medium,ft.campaign,ft.channel,ft.landing_page \
          FROM recent r LEFT JOIN first_touch ft USING(visitor_id) \
          ORDER BY r.occurred_at DESC"
     );
@@ -7564,6 +7633,7 @@ async fn conversions_report(
         .bind(end)
         .bind(goal)
         .bind(limit)
+        .bind(&internal)
         .fetch_all(pool);
     // O(1) lookup via collection_health PK, falling back to indexed max(occurred_at) when
     // events were inserted directly without updating collection_health.
@@ -7629,17 +7699,41 @@ async fn conversions_report(
                     })
                 })
                 .collect();
-            let top_sources: Vec<Value> = sources
-                .iter()
-                .filter(|row| row.0 == g.id)
-                .take(10)
-                .map(|row| {
-                    json!({
-                        "source":row.1,"medium":row.2,"campaign":row.3,
-                        "conversions":row.4,"uniqueConverters":row.5
+            // Each converter has one first touch, so summing finer rows counts each once.
+            let top = |key: &dyn Fn(&SourceRow) -> Value, field: &str| -> Vec<Value> {
+                let mut totals: Vec<(Value, i64, i64)> = Vec::new();
+                for row in sources.iter().filter(|row| row.0 == g.id) {
+                    let value = key(row);
+                    match totals.iter_mut().find(|total| total.0 == value) {
+                        Some(total) => {
+                            total.1 += row.6;
+                            total.2 += row.7;
+                        }
+                        None => totals.push((value, row.6, row.7)),
+                    }
+                }
+                totals.sort_by(|a, b| b.1.cmp(&a.1).then(b.2.cmp(&a.2)));
+                totals
+                    .into_iter()
+                    .take(10)
+                    .map(|(value, conversions, converters)| {
+                        let mut entry = if field.is_empty() {
+                            value
+                        } else {
+                            json!({ field: value })
+                        };
+                        entry["conversions"] = json!(conversions);
+                        entry["uniqueConverters"] = json!(converters);
+                        entry
                     })
-                })
-                .collect();
+                    .collect()
+            };
+            let top_sources = top(
+                &|row| json!({"source":row.1,"medium":row.2,"campaign":row.3}),
+                "",
+            );
+            let top_channels = top(&|row| json!(row.4), "channel");
+            let top_landing_pages = top(&|row| json!(row.5), "landingPage");
             json!({
                 "goalId":g.id,"name":g.name,"eventName":g.event_name,
                 "pathPattern":g.path_pattern,"createdAt":g.created_at,
@@ -7648,7 +7742,9 @@ async fn conversions_report(
                 "conversionRate":rate(now.1,current_visitors),
                 "previousConversionRate":rate(before.1,previous_visitors),
                 "daily":days,
-                "topSources":top_sources
+                "topSources":top_sources,
+                "topChannels":top_channels,
+                "topLandingPages":top_landing_pages
             })
         })
         .collect();
@@ -7661,7 +7757,9 @@ async fn conversions_report(
                 "device":row.5,"properties":row.6,
                 "source":row.7.unwrap_or_else(|| "(direct)".into()),
                 "medium":row.8.unwrap_or_else(|| "(none)".into()),
-                "campaign":row.9.unwrap_or_else(|| "(none)".into())
+                "campaign":row.9.unwrap_or_else(|| "(none)".into()),
+                "channel":row.10.unwrap_or_else(|| "Direct".into()),
+                "landingPage":row.11
             })
         })
         .collect();
@@ -7676,6 +7774,8 @@ async fn conversions_report(
         "uniqueConverters":"Distinct site-scoped rotating visitor identifiers with at least one conversion.",
         "conversionRate":"uniqueConverters as a percent of distinct human visitors in the range.",
         "source":"The converter's earliest retained human event, which can precede the range (a visit that started before local midnight): utm_source, else referrer host, else (direct).",
+        "channel":"The channel of that first event (Organic Search, AI Assistants, Paid Social, ...), as dimension_report's channel defines it.",
+        "landingPage":"The page of that first event: the page the converter first arrived on.",
         "comparison":"Immediately preceding date range with the same number of site-local calendar days."
       },
       "evidence":{
