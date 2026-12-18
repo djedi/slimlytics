@@ -557,6 +557,11 @@ async fn dimension_report_views_reconcile_with_the_summary() {
                 Some("news.example"),
             )
         },
+        // A visitor who only sent a custom event from a page others viewed.
+        Ev {
+            name: Some("scroll_depth"),
+            ..pv("2026-10-07T17:30:00Z", "f", "/", None)
+        },
         // Bots never count.
         Ev {
             class: Some("bot"),
@@ -571,7 +576,7 @@ async fn dimension_report_views_reconcile_with_the_summary() {
     let range = json!({"siteId":h.site,"from":"2026-10-06","to":"2026-10-08"});
     let summary = h.call("analytics_summary", range.clone()).await;
     assert_eq!(summary["metrics"]["pageViews"]["current"], 4, "{summary}");
-    assert_eq!(summary["metrics"]["customEvents"]["current"], 3);
+    assert_eq!(summary["metrics"]["customEvents"]["current"], 4);
     for dimension in ["page", "referrer", "source", "country", "device"] {
         let mut arguments = range.clone();
         arguments["dimension"] = json!(dimension);
@@ -653,6 +658,17 @@ async fn dimension_report_views_reconcile_with_the_summary() {
             body_json(response.into_body()).await
         }
     };
+    let rest_pages = rest("pages").await;
+    let home = rest_pages
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["value"] == "/")
+        .unwrap();
+    assert_eq!(
+        (home["views"].clone(), home["visitors"].clone()),
+        (json!(2), json!(2))
+    );
     for dimension in ["pages", "referrers", "sources", "countries"] {
         let rows = rest(dimension).await;
         let total: i64 = rows

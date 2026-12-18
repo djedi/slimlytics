@@ -5970,6 +5970,8 @@ async fn mcp_analytics_summary(
     let (site, from, to) = mcp_site_and_range(arguments)?;
     require_site(&state.pool, user, site, false).await?;
     let ((start, end, prior), timezone) = bounds(&state.pool, site, from, to).await?;
+    // Read before the counts, so every event up to dataThrough is counted.
+    let data_through = data_through(&state.pool, site).await?;
     let current = counts(&state.pool, site, start, end, TrafficView::Human).await?;
     let previous = counts(&state.pool, site, prior, start, TrafficView::Human).await?;
     let engagement: (f64, f64) = sqlx::query_as(
@@ -5999,7 +6001,6 @@ async fn mcp_analytics_summary(
     .bind(end)
     .fetch_all(&state.pool)
     .await?;
-    let data_through = data_through(&state.pool, site).await?;
     Ok((
         site,
         json!({
