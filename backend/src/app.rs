@@ -1425,6 +1425,12 @@ async fn update_internal_domains(
     }
     let mut domains = Vec::new();
     for domain in &input.domains {
+        // A bare host only: no credentials, path, query or fragment to silently drop.
+        let invalid =
+            || ApiError::BadRequest(format!("{domain} is not a domain such as app.example.com"));
+        if domain.contains(['@', '/', '?', '#']) {
+            return Err(invalid());
+        }
         let domain = canonical_domain(domain).map_err(|_| {
             ApiError::BadRequest(format!("{domain} is not a domain such as app.example.com"))
         })?;

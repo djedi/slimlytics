@@ -22,8 +22,8 @@ pub const MAX_TIME_ROWS: i64 = 367 * 25;
 macro_rules! internal_referrer {
     () => {
         "EXISTS(SELECT 1 FROM unnest($5::text[]) internal(host)
-           WHERE lower(referrer_host)=internal.host
-              OR right(lower(referrer_host),length(internal.host)+1)='.'||internal.host)"
+           WHERE rtrim(lower(referrer_host),'.')=internal.host
+              OR right(rtrim(lower(referrer_host),'.'),length(internal.host)+1)='.'||internal.host)"
     };
 }
 

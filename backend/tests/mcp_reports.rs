@@ -1801,8 +1801,15 @@ async fn self_referrals_are_grouped_as_internal() {
                 .unwrap()
         }
     };
-    let refused = set(json!(["https://checkout.stripe.com/pay"])).await;
-    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    for bad in [
+        "https://checkout.stripe.com/pay",
+        "user@checkout.stripe.com",
+        "checkout.stripe.com?x=1",
+        "checkout.stripe.com#top",
+    ] {
+        let refused = set(json!([bad])).await;
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{bad}");
+    }
     let saved = set(json!(["Checkout.Stripe.com", "checkout.stripe.com"])).await;
     assert_eq!(saved.status(), StatusCode::OK);
     let site = body_json(saved.into_body()).await;
@@ -1814,6 +1821,53 @@ async fn self_referrals_are_grouped_as_internal() {
     by_source["dimension"] = json!("source");
     let rows = referrers(h.call("dimension_report", by_source).await);
     assert_eq!(rows["(internal)"], 4, "{rows:?}");
+
+    // A UTM source wins over an internal referrer; a trailing-dot host is still internal;
+    // the landing source of an internal-only session is (internal).
+    let dotted: &'static str = Box::leak(format!("{domain}.").into_boxed_str());
+    h.insert(&[
+        Ev {
+            utm_source: Some("newsletter"),
+            ..pv("f", Some(own))
+        },
+        pv("g", Some(dotted)),
+    ])
+    .await;
+    let mut by_source = range.clone();
+    by_source["dimension"] = json!("source");
+    let rows = referrers(h.call("dimension_report", by_source).await);
+    assert_eq!(rows["newsletter"], 1, "{rows:?}");
+    assert_eq!(rows["(internal)"], 5, "{rows:?}");
+    let mut landings = range.clone();
+    landings["dimension"] = json!("entry_source");
+    landings["filters"] = json!([{"dimension":"referrer","op":"eq","value":"(internal)"}]);
+    let rows = referrers(h.call("dimension_report", landings).await);
+    // b, c and g land from internal referrers; f's landing source is its UTM source.
+    assert!(rows["(internal)"] >= 3, "{rows:?}");
+    assert_eq!(rows["newsletter"], 1, "{rows:?}");
+
+    // Clearing the list keeps only the site's own hosts internal.
+    assert_eq!(set(json!([])).await.status(), StatusCode::OK);
+    let rows = referrers(h.call("dimension_report", range.clone()).await);
+    assert_eq!(rows["checkout.stripe.com"], 1, "{rows:?}");
+
+    // A site configured as www.<domain> still treats the apex as internal.
+    sqlx::query("UPDATE sites SET domain='www.'||domain WHERE id=$1")
+        .bind(h.site)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    let rows = referrers(h.call("dimension_report", range.clone()).await);
+    assert_eq!(rows["(internal)"], 5, "{rows:?}");
+    sqlx::query("UPDATE sites SET domain=substr(domain,5) WHERE id=$1")
+        .bind(h.site)
+        .execute(&h.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        set(json!(["checkout.stripe.com"])).await.status(),
+        StatusCode::OK
+    );
 
     // The dashboard's referrer report groups them the same way.
     let response = h
@@ -1837,5 +1891,5 @@ async fn self_referrals_are_grouped_as_internal() {
         .iter()
         .find(|row| row["value"] == "(internal)")
         .unwrap();
-    assert_eq!(internal["views"], 4, "{rest}");
+    assert_eq!(internal["views"], 6, "{rest}");
 }

@@ -4,6 +4,8 @@
   let { site, save }: { site: Site; save: (domains: string[]) => Promise<void> } = $props();
 
   let text = $state('');
+  // Owners and admins manage the site; viewers see the list read-only.
+  const canEdit = $derived(site.canManageKeys !== false);
   let saving = $state(false);
   let error = $state('');
   let saved = $state(false);
@@ -43,11 +45,18 @@
   </p>
   <label>
     <span>Extra domains, one per line</span>
-    <textarea rows="3" bind:value={text} placeholder="app.example.com&#10;checkout.stripe.com" spellcheck="false"></textarea>
+    <textarea
+      rows="3"
+      bind:value={text}
+      placeholder="app.example.com&#10;checkout.stripe.com"
+      spellcheck="false"
+      disabled={saving || !canEdit}
+    ></textarea>
   </label>
+  {#if !canEdit}<p class="muted">Only the site's owners and admins can change these.</p>{/if}
   {#if error}<div class="alert" role="alert">{error}</div>{/if}
   {#if saved}<div class="success-message" role="status">Internal domains saved.</div>{/if}
-  <button class="primary" type="submit" disabled={saving}>{saving ? 'Saving…' : 'Save internal domains'}</button>
+  <button class="primary" type="submit" disabled={saving || !canEdit}>{saving ? 'Saving…' : 'Save internal domains'}</button>
 </form>
 
 <style>
