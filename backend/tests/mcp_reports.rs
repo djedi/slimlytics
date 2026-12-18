@@ -1464,4 +1464,13 @@ async fn dimension_report_returns_a_time_series_in_the_site_timezone() {
         .await;
     assert_eq!(search["rows"][0]["value"], "2026-10-05", "{search}");
     assert_eq!(search["rows"][1]["value"], "2026-10-06");
+    assert_eq!(search["truncated"], false);
+    let cut = h
+        .call(
+            "search_console_report",
+            json!({"siteId":h.site,"from":"2026-10-04","to":"2026-10-08",
+                   "dimension":"date","limit":1}),
+        )
+        .await;
+    assert_eq!(cut["truncated"], true, "{cut}");
 }

@@ -5764,7 +5764,7 @@ fn mcp_tools() -> Value {
             "dimension":{"type":"string","enum":dimension_names(EVENT_DIMENSIONS)},
             "secondaryDimension":{"type":"string","enum":dimension_names(EVENT_DIMENSIONS),"description":"Break each row down by a second dimension, such as page by source."},
             "filters":filters_schema(EVENT_DIMENSIONS),
-            "limit":{"type":"integer","minimum":1,"maximum":MAX_TIME_ROWS,"description":"Rows to return: default 100 and at most 500, except with a time dimension (as dimension or secondaryDimension), which returns the whole series by default and allows up to 9175."}
+            "limit":{"type":"integer","minimum":1,"maximum":MAX_TIME_ROWS,"description":"Rows to return: default 100 and at most 500, except with a time dimension (as dimension or secondaryDimension), which defaults to and allows up to 9175 so a whole series usually fits; truncated says when rows were cut."}
           }
         },
         "outputSchema":{"type":"object"},
@@ -5782,7 +5782,7 @@ fn mcp_tools() -> Value {
             "dimension":{"type":"string","enum":dimension_names(SEARCH_CONSOLE_DIMENSIONS),"default":"query"},
             "secondaryDimension":{"type":"string","enum":dimension_names(SEARCH_CONSOLE_DIMENSIONS),"description":"Break each row down by a second dimension, such as query by page."},
             "filters":filters_schema(SEARCH_CONSOLE_DIMENSIONS),
-            "limit":{"type":"integer","minimum":1,"maximum":MAX_TIME_ROWS,"description":"Rows to return: default 100 and at most 500, except with a time dimension (as dimension or secondaryDimension), which returns the whole series by default and allows up to 9175."}
+            "limit":{"type":"integer","minimum":1,"maximum":MAX_TIME_ROWS,"description":"Rows to return: default 100 and at most 500, except with a time dimension (as dimension or secondaryDimension), which defaults to and allows up to 9175 so a whole series usually fits; truncated says when rows were cut."}
           }
         },
         "outputSchema":{"type":"object"},
@@ -6425,11 +6425,14 @@ async fn mcp_search_console_report(
             "sum(clicks) DESC,sum(impressions) DESC,1,2"
         },
     );
-    let rows: Vec<(String, Option<String>, f64, f64, f64, f64)> =
+    // One row past the limit says whether the result was cut short.
+    let mut rows: Vec<(String, Option<String>, f64, f64, f64, f64)> =
         bind_all(sqlx::query_as(&sql).bind(site).bind(from).bind(to), &binds)
-            .bind(limit)
+            .bind(limit + 1)
             .fetch_all(&state.pool)
             .await?;
+    let truncated = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
     let status = search_report_status(
         state,
         site,
@@ -6456,6 +6459,7 @@ async fn mcp_search_console_report(
       "generatedAt":Utc::now(),"dataThrough":status["lastSyncedAt"],
       "secondaryDimension":secondary.map(|dimension| dimension.name),
       "filters":describe_filters(&filters),
+      "truncated":truncated,
       "rows":rows.into_iter().map(|row| {
         let mut value = json!({
           "value":row.0,"clicks":row.2,"impressions":row.3,"ctr":row.4,"position":row.5
