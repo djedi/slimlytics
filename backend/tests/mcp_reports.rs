@@ -680,3 +680,112 @@ async fn dimension_report_views_reconcile_with_the_summary() {
         assert_eq!(total, 4, "{dimension}: {rows}");
     }
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn reports_state_when_tracking_began_and_why_comparisons_are_missing() {
+    let h = harness_with(plain_state, "America/Denver").await;
+    let site_listed = |sites: &Value| {
+        sites["sites"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|site| site["id"] == json!(h.site))
+            .cloned()
+            .unwrap()
+    };
+    let empty = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08"}),
+        )
+        .await;
+    assert!(empty["coverage"]["trackingStartedAt"].is_null(), "{empty}");
+    assert!(empty["coverage"]["effectiveFrom"].is_null());
+    assert!(empty["coverage"]["note"]
+        .as_str()
+        .unwrap()
+        .contains("No events"));
+    assert!(site_listed(&h.call("list_sites", json!({})).await)["trackingStartedAt"].is_null());
+
+    // 2026-10-06 03:00 UTC is still 2026-10-05 in Denver.
+    h.insert(&[
+        Ev {
+            at: "2026-10-06T03:00:00Z",
+            visitor: "a",
+            path: "/",
+            ..Default::default()
+        },
+        Ev {
+            at: "2026-10-07T18:00:00Z",
+            visitor: "b",
+            path: "/",
+            ..Default::default()
+        },
+    ])
+    .await;
+    let listed = site_listed(&h.call("list_sites", json!({})).await);
+    assert_eq!(
+        listed["trackingStartedAt"], "2026-10-06T03:00:00Z",
+        "{listed}"
+    );
+
+    let summary = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-09-01","to":"2026-10-08"}),
+        )
+        .await;
+    let coverage = &summary["coverage"];
+    assert_eq!(
+        coverage["trackingStartedAt"], "2026-10-06T03:00:00Z",
+        "{summary}"
+    );
+    assert_eq!(coverage["requestedFrom"], "2026-09-01");
+    assert_eq!(coverage["effectiveFrom"], "2026-10-05");
+    assert!(coverage["note"].as_str().unwrap().contains("2026-10-05"));
+    let comparison = &summary["comparison"];
+    assert_eq!(comparison["available"], false, "{summary}");
+    assert_eq!(comparison["from"], "2026-07-25");
+    assert_eq!(comparison["to"], "2026-08-31");
+    assert!(comparison["reason"]
+        .as_str()
+        .unwrap()
+        .contains("tracking started 2026-10-05"));
+    assert!(summary["metrics"]["pageViews"]["change_percent"].is_null());
+
+    // The previous period (10-05..10-06) starts on the first tracked day: comparable.
+    let summary = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-08"}),
+        )
+        .await;
+    assert_eq!(summary["comparison"]["available"], true, "{summary}");
+    assert!(summary["coverage"]["note"].is_null(), "{summary}");
+    assert_eq!(summary["coverage"]["effectiveFrom"], "2026-10-07");
+
+    // The previous period (10-04..10-05) began before tracking: partial.
+    let summary = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-10-06","to":"2026-10-07"}),
+        )
+        .await;
+    assert_eq!(summary["comparison"]["available"], true, "{summary}");
+    assert!(summary["comparison"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("partial"));
+
+    let report = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-09-01","to":"2026-10-08","dimension":"page"}),
+        )
+        .await;
+    assert_eq!(
+        report["coverage"]["effectiveFrom"], "2026-10-05",
+        "{report}"
+    );
+}

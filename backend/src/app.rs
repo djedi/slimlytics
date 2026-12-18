@@ -5725,14 +5725,14 @@ fn mcp_tools() -> Value {
       {"name":"tracking_setup","description":"Get first-party script, reverse proxy configuration and verification URLs for an existing site. The proxy configuration reads the proxy key from the SLIMLYTICS_PROXY_KEY environment variable; the key itself is not returned (only its last four characters), so ask the site owner to copy it from the dashboard.","inputSchema":{"type":"object","required":["siteId"],"additionalProperties":false,"properties":{"siteId":{"type":"string","format":"uuid"}}},"annotations":{"readOnlyHint":true}},
       {
         "name":"list_sites",
-        "description":"List analytics sites available to this account. Does not expose collection write keys.",
+        "description":"List analytics sites available to this account, with each site's timezone, retention and trackingStartedAt (earliest retained event; ranges before it have no data). Does not expose collection write keys.",
         "inputSchema":{"type":"object","additionalProperties":false},
         "outputSchema":{"type":"object","required":["sites"],"properties":{"sites":{"type":"array"}}},
         "annotations":{"readOnlyHint":true,"idempotentHint":true}
       },
       {
         "name":"analytics_summary",
-        "description":"Get deterministic overview metrics, comparisons, top pages, definitions, and data freshness for one site and explicit inclusive dates.",
+        "description":"Get deterministic overview metrics, comparisons, top pages, definitions, and data freshness for one site and explicit inclusive dates. coverage says when tracking began and which requested days have data; comparison says whether the preceding period can be compared and why change_percent is null when it cannot.",
         "inputSchema":{
           "type":"object","required":["siteId","from","to"],"additionalProperties":false,
           "properties":{
@@ -6001,11 +6001,15 @@ async fn mcp_analytics_summary(
     .bind(end)
     .fetch_all(&state.pool)
     .await?;
+    let started = tracking_start(&state.pool, site, &timezone).await?;
+    let previous_has_events = previous.0 + previous.1 + previous.3 > 0;
     Ok((
         site,
         json!({
           "siteId":site,"from":from,"to":to,"timezone":timezone,
           "generatedAt":Utc::now(),"dataThrough":data_through,
+          "coverage":coverage_json(started, from, to),
+          "comparison":comparison_json(started.1, from, to, previous_has_events),
           "metrics":{
             "pageViews":metric(current.0,previous.0),
             "visitors":metric(current.1,previous.1),
@@ -6021,7 +6025,8 @@ async fn mcp_analytics_summary(
             "visitor":"Distinct site-scoped rotating visitor identifier among human-classified events.",
             "session":"Distinct 30-minute-window session identifier among human-classified events.",
             "bounceRate":"Percent of human sessions with exactly one page view.",
-            "comparison":"Immediately preceding date range with the same number of site-local calendar days."
+            "comparison":"Immediately preceding date range with the same number of site-local calendar days; see the comparison field for whether it has data.",
+            "trackingStartedAt":"Earliest retained event for the site; older events may have been removed by retention."
           },
           "evidence":{
             "source":"Slimlytics event store",
@@ -6031,6 +6036,98 @@ async fn mcp_analytics_summary(
           }
         }),
     ))
+}
+
+/// When a site's tracking began: its earliest retained event, as an instant and as a
+/// site-local date. Older events may have been removed by retention.
+async fn tracking_start(
+    pool: &PgPool,
+    site: Uuid,
+    timezone: &str,
+) -> Result<(Option<DateTime<Utc>>, Option<NaiveDate>), ApiError> {
+    let started_at: Option<DateTime<Utc>> =
+        sqlx::query_scalar("SELECT min(occurred_at) FROM events WHERE site_id=$1")
+            .bind(site)
+            .fetch_one(pool)
+            .await?;
+    let zone: chrono_tz::Tz = timezone
+        .parse()
+        .map_err(|_| ApiError::BadRequest("invalid site timezone".into()))?;
+    Ok((
+        started_at,
+        started_at.map(|at| at.with_timezone(&zone).date_naive()),
+    ))
+}
+
+/// Which part of `from..=to` (site-local dates) has data, so a range that starts before
+/// tracking began is never mistaken for a quiet period.
+fn coverage_json(
+    (started_at, started_on): (Option<DateTime<Utc>>, Option<NaiveDate>),
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Value {
+    let (effective_from, note) = match started_on {
+        None => (
+            None,
+            Some("No events have been recorded for this site yet.".to_owned()),
+        ),
+        Some(start) if start > to => (
+            None,
+            Some(format!(
+                "Tracking started {start}, after this range, so it has no data."
+            )),
+        ),
+        Some(start) if start > from => (
+            Some(start),
+            Some(format!(
+                "Tracking started {start} (earliest retained event), so this range has data only from {start}."
+            )),
+        ),
+        Some(_) => (Some(from), None),
+    };
+    json!({
+        "trackingStartedAt":started_at,
+        "requestedFrom":from,
+        "effectiveFrom":effective_from,
+        "note":note
+    })
+}
+
+/// The comparison period of `from..=to` and whether it can be compared: when it has no data,
+/// change percentages are null and `reason` says why.
+fn comparison_json(
+    started_on: Option<NaiveDate>,
+    from: NaiveDate,
+    to: NaiveDate,
+    previous_has_events: bool,
+) -> Value {
+    let days = (to - from).num_days() + 1;
+    let prior_from = from - ChronoDuration::days(days);
+    let prior_to = from - ChronoDuration::days(1);
+    let (available, reason) = match started_on {
+        None => (
+            false,
+            Some("No events have been recorded for this site yet.".to_owned()),
+        ),
+        Some(start) if start > prior_to => (
+            false,
+            Some(format!(
+                "No data in the previous period (tracking started {start}), so change percentages are null."
+            )),
+        ),
+        _ if !previous_has_events => (
+            false,
+            Some("The previous period has no human traffic, so change percentages are null.".to_owned()),
+        ),
+        Some(start) if start > prior_from => (
+            true,
+            Some(format!(
+                "The previous period is partial: tracking started {start}, so it has data only from {start} to {prior_to}."
+            )),
+        ),
+        Some(_) => (true, None),
+    };
+    json!({"from":prior_from,"to":prior_to,"available":available,"reason":reason})
 }
 
 /// When the newest stored event for a site arrived: the freshness every event report states.
@@ -6092,11 +6189,13 @@ async fn mcp_dimension_report(
         .await?;
     let truncated = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
+    let started = tracking_start(&state.pool, site, &timezone).await?;
     Ok((
         site,
         json!({
           "siteId":site,"from":from,"to":to,"timezone":timezone,
           "generatedAt":Utc::now(),"dataThrough":data_through,
+          "coverage":coverage_json(started, from, to),
           "dimension":dimension,"rows":rows,"truncated":truncated,
           "definitions":{
             "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates and the same stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls).",
@@ -6538,8 +6637,11 @@ async fn mcp(
             }
             "list_sites" => {
                 principal.require(SITES_READ)?;
-                let sites: Vec<(Uuid, String, String, String)> = sqlx::query_as(
-                    "SELECT s.id,s.name,s.domain,s.timezone FROM sites s
+                type SiteRow = (Uuid, String, String, String, i32, Option<DateTime<Utc>>);
+                let sites: Vec<SiteRow> = sqlx::query_as(
+                    "SELECT s.id,s.name,s.domain,s.timezone,s.retention_days,
+                   (SELECT min(occurred_at) FROM events e WHERE e.site_id=s.id)
+                 FROM sites s
                  JOIN site_memberships m ON m.site_id=s.id
                  WHERE m.user_id=$1 ORDER BY s.created_at",
                 )
@@ -6549,8 +6651,12 @@ async fn mcp(
                 Ok((
                     None,
                     json!({"sites":sites.into_iter().map(|row|json!({
-                  "id":row.0,"name":row.1,"domain":row.2,"timezone":row.3
-                })).collect::<Vec<_>>(),"generatedAt":Utc::now()}),
+                  "id":row.0,"name":row.1,"domain":row.2,"timezone":row.3,
+                  "retentionDays":row.4,"trackingStartedAt":row.5
+                })).collect::<Vec<_>>(),"generatedAt":Utc::now(),
+                "definitions":{
+                  "trackingStartedAt":"Earliest retained event for the site (null before the first event); ranges before it have no data."
+                }}),
                 ))
             }
             "analytics_summary" => mcp_analytics_summary(&state, principal.user_id, &arguments)
