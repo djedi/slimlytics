@@ -1428,7 +1428,11 @@ async fn update_internal_domains(
         // A bare host only: no credentials, path, query or fragment to silently drop.
         let invalid =
             || ApiError::BadRequest(format!("{domain} is not a domain such as app.example.com"));
-        if domain.contains(['@', '/', '?', '#']) {
+        if !domain
+            .trim()
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        {
             return Err(invalid());
         }
         let domain = canonical_domain(domain).map_err(|_| {

@@ -1806,6 +1806,8 @@ async fn self_referrals_are_grouped_as_internal() {
         "user@checkout.stripe.com",
         "checkout.stripe.com?x=1",
         "checkout.stripe.com#top",
+        "checkout.stripe.com:443",
+        "checkout.stripe.com\\",
     ] {
         let refused = set(json!([bad])).await;
         assert_eq!(refused.status(), StatusCode::BAD_REQUEST, "{bad}");
