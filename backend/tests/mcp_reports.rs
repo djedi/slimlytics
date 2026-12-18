@@ -1732,3 +1732,110 @@ async fn entry_and_exit_pages_describe_sessions() {
         .await;
     assert!(pages["rows"][0].get("bounceRate").is_none(), "{pages}");
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn self_referrals_are_grouped_as_internal() {
+    let h = harness_with(plain_state, "UTC").await;
+    let domain: String = sqlx::query_scalar("SELECT domain FROM sites WHERE id=$1")
+        .bind(h.site)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    let own: &'static str = Box::leak(domain.clone().into_boxed_str());
+    let www: &'static str = Box::leak(format!("www.{domain}").into_boxed_str());
+    let app: &'static str = Box::leak(format!("app.{domain}").into_boxed_str());
+    let lookalike: &'static str = Box::leak(format!("not{domain}").into_boxed_str());
+    let pv = |visitor, referrer| Ev {
+        at: "2026-10-07T12:00:00Z",
+        visitor,
+        path: "/",
+        referrer_host: referrer,
+        ..Default::default()
+    };
+    h.insert(&[
+        pv("a", Some("www.google.com")),
+        pv("a", Some(own)),
+        pv("a", Some(www)),
+        pv("b", Some(app)),
+        pv("c", Some("checkout.stripe.com")),
+        pv("d", Some(lookalike)),
+        pv("e", None),
+    ])
+    .await;
+    let range =
+        json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07","dimension":"referrer"});
+    let referrers = |report: Value| -> std::collections::BTreeMap<String, i64> {
+        report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row["value"].as_str().unwrap().to_owned(),
+                    row["views"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let rows = referrers(h.call("dimension_report", range.clone()).await);
+    assert_eq!(rows["(internal)"], 3, "{rows:?}");
+    assert_eq!(rows["checkout.stripe.com"], 1);
+    assert_eq!(rows[lookalike], 1, "a look-alike domain is not internal");
+    assert_eq!(rows["(direct)"], 1);
+    assert_eq!(rows.values().sum::<i64>(), 7);
+
+    // Mark the payment provider's return page as internal.
+    let set = |domains: Value| {
+        let h = &h;
+        async move {
+            h.router
+                .clone()
+                .oneshot(json_request(
+                    "PUT",
+                    &format!("/api/sites/{}/internal-domains", h.site),
+                    Some(&h.token),
+                    json!({"domains":domains}),
+                ))
+                .await
+                .unwrap()
+        }
+    };
+    let refused = set(json!(["https://checkout.stripe.com/pay"])).await;
+    assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+    let saved = set(json!(["Checkout.Stripe.com", "checkout.stripe.com"])).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let site = body_json(saved.into_body()).await;
+    assert_eq!(site["internalDomains"], json!(["checkout.stripe.com"]));
+    let rows = referrers(h.call("dimension_report", range.clone()).await);
+    assert_eq!(rows["(internal)"], 4, "{rows:?}");
+
+    let mut by_source = range.clone();
+    by_source["dimension"] = json!("source");
+    let rows = referrers(h.call("dimension_report", by_source).await);
+    assert_eq!(rows["(internal)"], 4, "{rows:?}");
+
+    // The dashboard's referrer report groups them the same way.
+    let response = h
+        .router
+        .clone()
+        .oneshot(json_request(
+            "GET",
+            &format!(
+                "/api/sites/{}/reports/referrers?from=2026-10-07&to=2026-10-07",
+                h.site
+            ),
+            Some(&h.token),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    let rest = body_json(response.into_body()).await;
+    let internal = rest
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["value"] == "(internal)")
+        .unwrap();
+    assert_eq!(internal["views"], 4, "{rest}");
+}

@@ -3164,6 +3164,131 @@
         "description": "Initials on a colored tile, or the site's favicon (fetched from https://{domain}/ and stored)."
       }
     },
+    "/api/sites/{siteId}/internal-domains": {
+      "put": {
+        "tags": [
+          "Sites"
+        ],
+        "summary": "Set the site's internal referrer domains",
+        "operationId": "updateInternalDomains",
+        "responses": {
+          "200": {
+            "description": "Updated site",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Site"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "Failed to deserialize path parameters"
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required or invalid/expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Credential lacks permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal service error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Request Content-Type is not application/json",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "JSON body could not be deserialized",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InternalDomainsInput"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "siteId",
+            "in": "path",
+            "required": true,
+            "description": "Site UUID",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "description": "Extra hosts whose referrals count as navigation within the site, such as an app domain or a payment provider's return page. The site's own domain and its subdomains always do. Referrer and source reports group these referrals as (internal). Owners and admins only; at most 50 domains."
+      }
+    },
     "/api/sites/{siteId}/anti-adblock": {
       "put": {
         "tags": [
@@ -7370,6 +7495,22 @@
         },
         "additionalProperties": false
       },
+      "InternalDomainsInput": {
+        "type": "object",
+        "required": [
+          "domains"
+        ],
+        "properties": {
+          "domains": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "string",
+              "example": "checkout.stripe.com"
+            }
+          }
+        }
+      },
       "Site": {
         "type": "object",
         "required": [
@@ -7388,9 +7529,17 @@
           "iconBackgroundEnd",
           "iconForeground",
           "iconUpdatedAt",
+          "internalDomains",
           "createdAt"
         ],
         "properties": {
+          "internalDomains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Extra hosts whose referrals count as internal navigation."
+          },
           "id": {
             "type": "string",
             "format": "uuid"
