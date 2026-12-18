@@ -37,7 +37,8 @@ use crate::{
         bind_all, conditions as filter_conditions, describe as describe_filters,
         find as find_dimension, names as dimension_names, parse_filters, Bind as FilterBind,
         Dimension as ReportDimension, Filter as ReportFilter, EVENT_DIMENSIONS, MAX_FILTERS,
-        MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH, OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
+        MAX_VALUES as MAX_FILTER_VALUES, MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH,
+        OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
     },
     reporting::{
         compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, HourSlot, TrafficView,
@@ -5987,10 +5988,7 @@ fn mcp_secondary_dimension(
     arguments: &Value,
     primary: &'static ReportDimension,
 ) -> Result<Option<&'static ReportDimension>, ApiError> {
-    let Some(name) = arguments
-        .get("secondaryDimension")
-        .filter(|value| !value.is_null())
-    else {
+    let Some(name) = arguments.get("secondaryDimension") else {
         return Ok(None);
     };
     let secondary = name
@@ -6033,7 +6031,7 @@ fn filters_schema(dimensions: &[ReportDimension]) -> Value {
           "value":{"oneOf":[
             {"type":"string","maxLength":MAX_FILTER_VALUE_LENGTH},
             {"type":"array","items":{"type":"string","maxLength":MAX_FILTER_VALUE_LENGTH},
-             "minItems":1,"maxItems":100}
+             "minItems":1,"maxItems":MAX_FILTER_VALUES}
           ]}
         }
       }
@@ -6374,7 +6372,18 @@ async fn mcp_search_console_report(
         dimension,
         (from, to),
         !rows.is_empty(),
-        !filters.is_empty(),
+        // Filters explain an empty result only when unfiltered rows exist for the dates.
+        !filters.is_empty() && rows.is_empty() && {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM search_console_metrics
+                 WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3)",
+            )
+            .bind(site)
+            .bind(from)
+            .bind(to)
+            .fetch_one(&state.pool)
+            .await?
+        },
     )
     .await?;
     let mut report = json!({
@@ -6549,7 +6558,7 @@ async fn search_report_status(
             last_error.as_deref().unwrap_or("unknown error")
         ),
         IntegrationStatus::Ok if has_rows => format!("Synced from {name}."),
-        IntegrationStatus::Ok if filtered && cached.is_some_and(|(first, last)| from <= last && to >= first) => format!(
+        IntegrationStatus::Ok if filtered => format!(
             "Synced from {name}; no cached rows for these dates match the filters."
         ),
         IntegrationStatus::Ok => match cached {

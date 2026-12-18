@@ -170,8 +170,9 @@ pub struct Filter {
 }
 
 pub const MAX_FILTERS: usize = 10;
-const MAX_VALUES: usize = 100;
-pub const MAX_VALUE_LENGTH: usize = 2048;
+pub const MAX_VALUES: usize = 50;
+// Kept small enough that the largest valid filter list fits the 2 MiB request body limit.
+pub const MAX_VALUE_LENGTH: usize = 512;
 
 /// Reads `[{dimension, op, value}]`. `in` and `not_in` take a list of strings; the other
 /// operators take one string. Comparisons are exact, except `contains` and `not_contains`,
@@ -180,7 +181,7 @@ pub fn parse_filters(
     dimensions: &'static [Dimension],
     input: Option<&Value>,
 ) -> Result<Vec<Filter>, String> {
-    let Some(input) = input.filter(|value| !value.is_null()) else {
+    let Some(input) = input else {
         return Ok(Vec::new());
     };
     let items = input.as_array().ok_or("filters must be an array")?;
@@ -190,6 +191,15 @@ pub fn parse_filters(
     items
         .iter()
         .map(|item| {
+            let fields = item.as_object().ok_or("each filter must be an object")?;
+            if let Some(key) = fields
+                .keys()
+                .find(|key| !matches!(key.as_str(), "dimension" | "op" | "value"))
+            {
+                return Err(format!(
+                    "unknown filter property {key}; use dimension, op and value"
+                ));
+            }
             let name = item["dimension"]
                 .as_str()
                 .ok_or("each filter needs a dimension")?;
@@ -206,6 +216,9 @@ pub fn parse_filters(
                     .to_owned();
                 if value.chars().count() > MAX_VALUE_LENGTH {
                     return Err("filter value is too long".into());
+                }
+                if value.contains('\0') {
+                    return Err("filter values cannot contain NUL characters".into());
                 }
                 Ok(value)
             };

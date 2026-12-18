@@ -1086,7 +1086,60 @@ async fn reports_take_filters_and_a_secondary_dimension() {
         .await;
     assert_eq!(total(&literal), 1, "{literal}");
 
+    // The negated operators keep rows whose value is missing or different.
+    let not_contains = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"source","op":"not_contains","value":"goog"}]})),
+        )
+        .await;
+    assert_eq!(total(&not_contains), 2, "{not_contains}");
+    let not_blog = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"page","op":"not_starts_with","value":"/blog/"}]})),
+        )
+        .await;
+    assert_eq!(total(&not_blog), 3, "{not_blog}");
+    let not_in = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"page",
+                         "filters":[{"dimension":"country","op":"not_in","value":["US"]}]})),
+        )
+        .await;
+    assert_eq!(total(&not_in), 2, "{not_in}");
+    // A session with a matching and an excluded page view: engagement uses the match only.
+    let one_page = h
+        .call(
+            "analytics_summary",
+            range(json!({"filters":[{"dimension":"page","op":"eq","value":"/blog/two/"}]})),
+        )
+        .await;
+    assert_eq!(one_page["metrics"]["sessions"]["current"], 1, "{one_page}");
+    assert_eq!(one_page["metrics"]["bounceRate"], 100.0);
+
     for (arguments, message) in [
+        (
+            json!({"dimension":"page","filters":null}),
+            "must be an array",
+        ),
+        (
+            json!({"dimension":"page","secondaryDimension":null}),
+            "invalid secondaryDimension",
+        ),
+        (
+            json!({"dimension":"page","filters":[{"dimension":"page","op":"contains",
+                   "value":"x","caseSensitive":true}]}),
+            "unknown filter property",
+        ),
+        (
+            json!({"dimension":"page","filters":[{"dimension":"page","op":"in",
+                   "value":["ok","nul\u{0}"]}]}),
+            "NUL",
+        ),
         (
             json!({"dimension":"page","secondaryDimension":"page"}),
             "must differ",
@@ -1159,8 +1212,19 @@ async fn reports_take_filters_and_a_secondary_dimension() {
         "{unmatched}"
     );
 
+    let backwards = h
+        .call_raw(
+            "search_console_report",
+            json!({"siteId":h.site,"from":"2026-10-08","to":"2026-10-01"}),
+        )
+        .await;
+    assert!(
+        backwards.to_string().contains("invalid date range"),
+        "{backwards}"
+    );
+
     // Value length counts characters, not bytes.
-    let accented = "é".repeat(2048);
+    let accented = "é".repeat(512);
     h.call(
         "dimension_report",
         range(json!({"dimension":"page",
@@ -1171,7 +1235,7 @@ async fn reports_take_filters_and_a_secondary_dimension() {
         .call_raw(
             "dimension_report",
             range(json!({"dimension":"page",
-                         "filters":[{"dimension":"page","op":"eq","value":"é".repeat(2049)}]})),
+                         "filters":[{"dimension":"page","op":"eq","value":"é".repeat(513)}]})),
         )
         .await;
     assert!(too_long.to_string().contains("too long"), "{too_long}");
