@@ -3784,10 +3784,8 @@ async fn search_console_callback(
            property_url=EXCLUDED.property_url,
            refresh_token_encrypted=EXCLUDED.refresh_token_encrypted,
            connected_by=EXCLUDED.connected_by,last_error=EXCLUDED.last_error,
-           -- A different property has not been synced yet.
-           last_synced_at=CASE
-             WHEN search_console_integrations.property_url IS DISTINCT FROM EXCLUDED.property_url
-             THEN NULL ELSE search_console_integrations.last_synced_at END,
+           -- New credentials have not been synced yet.
+           last_synced_at=NULL,
            updated_at=now()",
     )
     .bind(site)
@@ -4269,6 +4267,11 @@ async fn fetch_search_console_rows(
         }
     }
     let mut tx = s.pool.begin().await?;
+    // Lock the site before the connection, the order site deletion and Bing syncs take them.
+    sqlx::query("SELECT 1 FROM sites WHERE id=$1 FOR SHARE")
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
     // Rows fetched for one connection and property never land on a reconnected one.
     let still_connected: Option<i32> = sqlx::query_scalar(
         "SELECT 1 FROM search_console_integrations
@@ -6281,7 +6284,8 @@ async fn search_report_status(
             "{name} is not connected for this site. Connect it in the Slimlytics dashboard: {dashboard}"
         ),
         IntegrationStatus::NoProperty => format!(
-            "{name} is connected, but no verified property matches this site's domain yet. Add and verify it in the Slimlytics dashboard: {dashboard}"
+            "{name} is connected, but no verified property matches this site's domain yet.{} Add and verify it in the Slimlytics dashboard: {dashboard}",
+            if cached.is_some() { " Rows below, if any, were cached under an earlier connection." } else { "" }
         ),
         IntegrationStatus::SyncPending => format!(
             "{name} is connected; its first sync has not finished. Rows below, if any, are from an earlier connection. Try again later."
