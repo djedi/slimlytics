@@ -6026,6 +6026,7 @@ async fn mcp_analytics_summary(
             "session":"Distinct 30-minute-window session identifier among human-classified events.",
             "bounceRate":"Percent of human sessions with exactly one page view.",
             "comparison":"Immediately preceding date range with the same number of site-local calendar days; see the comparison field for whether it has data.",
+            "change_percent":"Null when that metric's previous value is zero (for example no custom events before), even when comparison.available is true.",
             "trackingStartedAt":"Earliest retained event for the site; older events may have been removed by retention."
           },
           "evidence":{

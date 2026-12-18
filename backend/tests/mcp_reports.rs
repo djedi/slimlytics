@@ -836,6 +836,9 @@ async fn reports_state_when_tracking_began_and_why_comparisons_are_missing() {
         .await;
     assert_eq!(summary["comparison"]["available"], true, "{summary}");
     assert!(summary["coverage"]["note"].is_null(), "{summary}");
+    // Comparable, but no custom events before: that one change is null.
+    assert!(summary["metrics"]["customEvents"]["change_percent"].is_null());
+    assert!(summary["definitions"]["change_percent"].is_string());
     assert_eq!(summary["coverage"]["effectiveFrom"], "2026-10-07");
 
     // The previous period (10-04..10-05) began before tracking: partial.
