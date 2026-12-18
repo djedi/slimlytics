@@ -1285,3 +1285,105 @@ async fn reports_take_filters_and_a_secondary_dimension() {
         .await;
     assert!(too_long.to_string().contains("too long"), "{too_long}");
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn dimension_report_returns_a_time_series_in_the_site_timezone() {
+    let h = harness_with(plain_state, "America/Denver").await;
+    let pv = |at, visitor, session| Ev {
+        at,
+        visitor,
+        session: Some(session),
+        path: "/",
+        ..Default::default()
+    };
+    h.insert(&[
+        // 2026-10-06 03:00 UTC is 2026-10-05 21:00 in Denver.
+        pv("2026-10-06T03:00:00Z", "a", "a1"),
+        pv("2026-10-06T03:10:00Z", "a", "a1"),
+        pv("2026-10-07T18:00:00Z", "b", "b1"),
+        pv("2026-10-08T18:00:00Z", "b", "b2"),
+    ])
+    .await;
+    let report = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-10-04","to":"2026-10-08","dimension":"date"}),
+        )
+        .await;
+    let days: Vec<(String, i64, i64, i64)> = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["views"].as_i64().unwrap(),
+                row["visitors"].as_i64().unwrap(),
+                row["sessions"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        days,
+        vec![
+            ("2026-10-04".into(), 0, 0, 0),
+            ("2026-10-05".into(), 2, 1, 1),
+            ("2026-10-06".into(), 0, 0, 0),
+            ("2026-10-07".into(), 1, 1, 1),
+            ("2026-10-08".into(), 1, 1, 1),
+        ],
+        "{report}"
+    );
+    assert_eq!(report["truncated"], false);
+
+    let hours = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-10-05","to":"2026-10-05","dimension":"hour"}),
+        )
+        .await;
+    assert_eq!(hours["rows"][0]["value"], "2026-10-05 21:00", "{hours}");
+    let weeks = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":"2026-10-04","to":"2026-10-08","dimension":"week"}),
+        )
+        .await;
+    let weeks: Vec<&str> = weeks["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(weeks, vec!["2026-10-05"]);
+
+    // A filter on a time dimension works like any other.
+    let one_day = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-10-04","to":"2026-10-08",
+                   "filters":[{"dimension":"date","op":"eq","value":"2026-10-07"}]}),
+        )
+        .await;
+    assert_eq!(one_day["metrics"]["pageViews"]["current"], 1, "{one_day}");
+
+    sqlx::query(
+        "INSERT INTO search_console_metrics(
+           site_id,metric_date,query,page,country,device,clicks,impressions,ctr,position
+         ) VALUES($1,'2026-10-05','a','p','usa','DESKTOP',1,10,0.1,3),
+                 ($1,'2026-10-06','b','p','usa','DESKTOP',9,10,0.9,1)",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let search = h
+        .call(
+            "search_console_report",
+            json!({"siteId":h.site,"from":"2026-10-04","to":"2026-10-08","dimension":"date"}),
+        )
+        .await;
+    assert_eq!(search["rows"][0]["value"], "2026-10-05", "{search}");
+    assert_eq!(search["rows"][1]["value"], "2026-10-06");
+}
