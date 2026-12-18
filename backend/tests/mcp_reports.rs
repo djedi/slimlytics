@@ -833,7 +833,20 @@ async fn reports_state_when_tracking_began_and_why_comparisons_are_missing() {
         .contains("earliest retained event: 2026-10-05"));
     assert!(summary["metrics"]["pageViews"]["change_percent"].is_null());
 
-    // The previous period (10-05..10-06) starts on the first tracked day: comparable.
+    // Tracking began at 21:00 on 10-05, so 10-05 alone is a partial previous day.
+    let late = h
+        .call(
+            "analytics_summary",
+            json!({"siteId":h.site,"from":"2026-10-06","to":"2026-10-06"}),
+        )
+        .await;
+    assert_eq!(late["comparison"]["available"], true, "{late}");
+    assert!(late["comparison"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("partial"));
+
+    // The previous period (10-05..10-06) holds the first tracked day: comparable (partially).
     let summary = h
         .call(
             "analytics_summary",

@@ -5732,7 +5732,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"analytics_summary",
-        "description":"Get deterministic overview metrics, comparisons, top pages, definitions, and data freshness for one site and explicit inclusive dates. coverage says when tracking began and which requested days have data; comparison says whether the preceding period can be compared and why change_percent is null when it cannot.",
+        "description":"Get deterministic overview metrics, comparisons, top pages, definitions, and data freshness for one site and explicit inclusive dates. coverage gives the earliest retained event and effectiveFrom, the first requested day that can have data (it does not say every later day has data); comparison says whether the preceding period can be compared and why change_percent is null when it cannot.",
         "inputSchema":{
           "type":"object","required":["siteId","from","to"],"additionalProperties":false,
           "properties":{
@@ -6009,7 +6009,7 @@ async fn mcp_analytics_summary(
           "siteId":site,"from":from,"to":to,"timezone":timezone,
           "generatedAt":Utc::now(),"dataThrough":data_through,
           "coverage":coverage_json(started, from, to),
-          "comparison":comparison_json(started.1, from, to, previous_has_events),
+          "comparison":comparison_json(started, prior, from, to, previous_has_events),
           "metrics":{
             "pageViews":metric(current.0,previous.0),
             "visitors":metric(current.1,previous.1),
@@ -6097,7 +6097,8 @@ fn coverage_json(
 /// The comparison period of `from..=to` and whether it can be compared: when it has no data,
 /// change percentages are null and `reason` says why.
 fn comparison_json(
-    started_on: Option<NaiveDate>,
+    (started_at, started_on): (Option<DateTime<Utc>>, Option<NaiveDate>),
+    prior_start: DateTime<Utc>,
     from: NaiveDate,
     to: NaiveDate,
     previous_has_events: bool,
@@ -6120,10 +6121,12 @@ fn comparison_json(
             false,
             Some("The previous period has no human traffic, so change percentages are null.".to_owned()),
         ),
-        Some(start) if start > prior_from => (
+        // Partial when the earliest retained event comes after the period's first instant,
+        // even late on its first day.
+        Some(start) if started_at.is_some_and(|at| at > prior_start) => (
             true,
             Some(format!(
-                "The previous period is partial: the earliest retained event is on {start}, so it has data only from {start} to {prior_to}."
+                "The previous period is partial: the earliest retained event is on {start}, so it has data only from then to {prior_to}."
             )),
         ),
         Some(_) => (true, None),
