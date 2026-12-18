@@ -3841,6 +3841,11 @@ pub async fn refresh_connected_search_console(state: &AppState) -> (usize, usize
             Err(error) => {
                 failed += 1;
                 tracing::warn!(%site, %error, "scheduled Search Console refresh failed");
+                // A sync that reached Google records its own error; this covers the rest,
+                // such as the connecting user losing access to the site.
+                if !matches!(error, ApiError::Forbidden | ApiError::NotFound) {
+                    continue;
+                }
                 if let Err(update_error) = sqlx::query(
                     "UPDATE search_console_integrations
                      SET last_error=$2,updated_at=now() WHERE site_id=$1",
@@ -4162,7 +4167,33 @@ async fn sync_search_console(
     let (property, encrypted) = integration.ok_or(ApiError::NotFound)?;
     let property = property
         .ok_or_else(|| ApiError::BadRequest("No matching Search Console property".into()))?;
-    let access_token = refresh_google_access_token(&s, &encrypted).await?;
+    let result = fetch_search_console_rows(&s, site, &q, &property, &encrypted).await;
+    if let Err(error) = &result {
+        // Recorded so reports can say the last sync failed (manual and scheduled alike).
+        let message = match error {
+            ApiError::BadRequest(message) => message.clone(),
+            _ => "Search Console sync failed; try again, and reconnect if this persists".into(),
+        };
+        sqlx::query(
+            "UPDATE search_console_integrations SET last_error=$2,updated_at=now() WHERE site_id=$1",
+        )
+        .bind(site)
+        .bind(message)
+        .execute(&s.pool)
+        .await?;
+    }
+    result
+}
+
+/// Fetches `q`'s dates from Search Console and replaces the cached rows for them.
+async fn fetch_search_console_rows(
+    s: &AppState,
+    site: Uuid,
+    q: &RangeQuery,
+    property: &str,
+    encrypted: &str,
+) -> Result<Json<Value>, ApiError> {
+    let access_token = refresh_google_access_token(s, encrypted).await?;
     let url = format!(
         "https://www.googleapis.com/webmasters/v3/sites/{}/searchAnalytics/query",
         url::form_urlencoded::byte_serialize(property.as_bytes()).collect::<String>()
@@ -6011,6 +6042,7 @@ async fn mcp_search_console_report(
         state,
         site,
         SearchProvider::Google,
+        dimension,
         (from, to),
         !rows.is_empty(),
     )
@@ -6048,6 +6080,7 @@ async fn mcp_bing_webmaster_report(
         state,
         site,
         SearchProvider::Bing,
+        dimension,
         (from, to),
         !rows.is_empty(),
     )
@@ -6081,6 +6114,7 @@ async fn search_report_status(
     state: &AppState,
     site: Uuid,
     provider: SearchProvider,
+    dimension: &str,
     (from, to): (NaiveDate, NaiveDate),
     has_rows: bool,
 ) -> Result<Value, ApiError> {
@@ -6091,6 +6125,12 @@ async fn search_report_status(
         Option<NaiveDate>,
         Option<NaiveDate>,
     );
+    // Bing keeps query, page, and daily total rows in separate date buckets, so the cached
+    // dates are those of the report's own kind.
+    let kind = match (provider, dimension) {
+        (SearchProvider::Bing, "query" | "page") => dimension,
+        _ => "total",
+    };
     let (name, configured, property_field, tab, sql) = match provider {
         SearchProvider::Google => (
             "Google Search Console",
@@ -6108,15 +6148,19 @@ async fn search_report_status(
             "siteUrl",
             "bing",
             "SELECT i.site_url,i.last_synced_at,i.last_error,
-               (SELECT min(metric_date) FROM bing_webmaster_metrics m WHERE m.site_id=i.site_id),
-               (SELECT max(metric_date) FROM bing_webmaster_metrics m WHERE m.site_id=i.site_id)
+               (SELECT min(metric_date) FROM bing_webmaster_metrics m
+                WHERE m.site_id=i.site_id AND m.kind=$2),
+               (SELECT max(metric_date) FROM bing_webmaster_metrics m
+                WHERE m.site_id=i.site_id AND m.kind=$2)
              FROM bing_webmaster_integrations i WHERE i.site_id=$1",
         ),
     };
-    let row: Option<StatusRow> = sqlx::query_as(sql)
-        .bind(site)
-        .fetch_optional(&state.pool)
-        .await?;
+    let query = sqlx::query_as(sql).bind(site);
+    let query = match provider {
+        SearchProvider::Bing => query.bind(kind),
+        SearchProvider::Google => query,
+    };
+    let row: Option<StatusRow> = query.fetch_optional(&state.pool).await?;
     let (property, last_synced_at, last_error, cached_from, cached_through) =
         row.clone().unwrap_or_default();
     let status = integration_status(
@@ -6130,7 +6174,7 @@ async fn search_report_status(
     let cached = cached_from.zip(cached_through);
     let message = match status {
         IntegrationStatus::NotConfigured => format!(
-            "{name} is not set up on this Slimlytics deployment, so there is no search data. The deployment's operator must add its credentials."
+            "{name} is not set up on this Slimlytics deployment, so no search data syncs. Rows below, if any, were cached before. The deployment's operator must add its credentials."
         ),
         IntegrationStatus::NotConnected => format!(
             "{name} is not connected for this site. Connect it in the Slimlytics dashboard: {dashboard}"
@@ -6153,7 +6197,11 @@ async fn search_report_status(
             Some((first, last)) if to < first || from > last => format!(
                 "No cached rows for these dates: cached {name} data covers {first} to {last}. Search data arrives two to three days late."
             ),
-            Some(_) => format!("Synced; {name} reported no rows for these dates."),
+            Some(_) => format!(
+                "No cached {name} rows for these dates (cached data covers {first} to {last}).",
+                first = cached_from.unwrap_or_default(),
+                last = cached_through.unwrap_or_default()
+            ),
         },
     };
     Ok(json!({

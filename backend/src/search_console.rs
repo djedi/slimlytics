@@ -170,7 +170,8 @@ pub fn forbidden_message(body: &str) -> String {
 /// none, so an empty report is never mistaken for a property with no search traffic.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IntegrationStatus {
-    /// This deployment has no OAuth client or API settings for the provider.
+    /// This deployment has no OAuth client or API settings for the provider, so nothing
+    /// syncs; rows cached before they were removed are still returned.
     NotConfigured,
     /// Nobody connected the provider for this site.
     NotConnected,
@@ -197,9 +198,9 @@ impl IntegrationStatus {
     }
 }
 
-/// Status of a site's search integration from its stored connection. A connection that
-/// exists is judged on its own state even if the deployment's settings were later removed,
-/// since its cached rows are still served.
+/// Status of a site's search integration from its stored connection. Without the
+/// deployment's settings nothing syncs, so that wins even over a stored connection (whose
+/// cached rows are still served).
 pub fn integration_status(
     configured: bool,
     connected: bool,
@@ -208,7 +209,7 @@ pub fn integration_status(
     has_error: bool,
 ) -> IntegrationStatus {
     match (connected, has_property, synced, has_error) {
-        (false, ..) if !configured => IntegrationStatus::NotConfigured,
+        _ if !configured => IntegrationStatus::NotConfigured,
         (false, ..) => IntegrationStatus::NotConnected,
         (true, false, ..) => IntegrationStatus::NoProperty,
         (true, true, _, true) => IntegrationStatus::Error,

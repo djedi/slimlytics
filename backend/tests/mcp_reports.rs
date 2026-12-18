@@ -6,6 +6,7 @@ use axum::{
     Router,
 };
 use serde_json::{json, Value};
+use slimlytics_backend::bing_webmaster::BingConfig;
 use slimlytics_backend::search_console::SearchConsoleConfig;
 use slimlytics_backend::{app, AppState};
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -69,7 +70,7 @@ async fn harness_with(state: impl FnOnce(PgPool) -> AppState, timezone: &str) ->
             "/api/account/tokens",
             Some(&session),
             json!({"name":"reports agent","expiresInDays":1,
-                   "scopes":["sites:read","sites:write","analytics:read","integrations:read"]}),
+                   "scopes":["sites:read","sites:write","analytics:read","integrations:read","integrations:write"]}),
         ))
         .await
         .unwrap();
@@ -254,4 +255,94 @@ async fn search_reports_say_when_the_deployment_has_no_integration() {
     let bing = h.call("bing_webmaster_report", range).await;
     assert_eq!(bing["status"], "not_configured", "{bing}");
     assert!(bing["statusMessage"].as_str().unwrap().contains("Bing"));
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn a_failed_manual_sync_is_reported_as_an_error() {
+    let h = harness_with(
+        |pool| plain_state(pool).with_search_console(google_config()),
+        "UTC",
+    )
+    .await;
+    // A stored token that cannot be decrypted fails the sync before any Google request.
+    sqlx::query(
+        "INSERT INTO search_console_integrations(
+           site_id,property_url,refresh_token_encrypted,connected_by
+         ) VALUES($1,'sc-domain:example.com','not-a-token',$2)",
+    )
+    .bind(h.site)
+    .bind(h.user)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let synced = h
+        .router
+        .clone()
+        .oneshot(json_request(
+            "POST",
+            &format!(
+                "/api/sites/{}/integrations/search-console/sync?from=2026-10-01&to=2026-10-08",
+                h.site
+            ),
+            Some(&h.token),
+            json!({}),
+        ))
+        .await
+        .unwrap();
+    assert!(!synced.status().is_success());
+    let report = h
+        .call(
+            "search_console_report",
+            json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08"}),
+        )
+        .await;
+    assert_eq!(report["status"], "error", "{report}");
+    assert!(report["lastError"].is_string(), "{report}");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn bing_cached_range_follows_the_report_kind() {
+    let h = harness_with(
+        |pool| {
+            plain_state(pool).with_bing(BingConfig {
+                api_base: "https://bing.invalid".into(),
+                encryption_key: [2_u8; 32],
+                oauth: None,
+            })
+        },
+        "UTC",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO bing_webmaster_integrations(
+           site_id,site_url,api_key_encrypted,connected_by,last_synced_at
+         ) VALUES($1,'https://example.com/','x',$2,now())",
+    )
+    .bind(h.site)
+    .bind(h.user)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO bing_webmaster_metrics(site_id,metric_date,kind,value,clicks,impressions)
+         VALUES($1,'2026-10-05','total','',2,10),($1,'2026-09-28','query','budget',1,5)",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let range = |dimension| json!({"siteId":h.site,"from":"2026-10-01","to":"2026-10-08","dimension":dimension});
+    let totals = h.call("bing_webmaster_report", range("date")).await;
+    assert_eq!(totals["status"], "ok", "{totals}");
+    assert_eq!(totals["cachedRange"]["through"], "2026-10-05", "{totals}");
+    let queries = h.call("bing_webmaster_report", range("query")).await;
+    assert_eq!(queries["rows"], json!([]), "{queries}");
+    assert_eq!(queries["cachedRange"]["from"], "2026-09-28", "{queries}");
+    assert_eq!(queries["cachedRange"]["through"], "2026-09-28");
+    assert!(queries["statusMessage"]
+        .as_str()
+        .unwrap()
+        .contains("2026-09-28"));
 }

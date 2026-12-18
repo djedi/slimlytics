@@ -146,8 +146,9 @@ fn integration_status_explains_why_a_report_can_be_empty() {
     assert_eq!(status(true, true, true, true, false), S::Ok);
     assert_eq!(status(true, true, true, true, true), S::Error);
     assert_eq!(status(true, true, true, false, true), S::Error);
-    // Cached data stays readable after the deployment loses its OAuth client.
-    assert_eq!(status(false, true, true, true, false), S::Ok);
+    // Nothing syncs once the deployment loses its settings, even for a stored connection.
+    assert_eq!(status(false, true, true, true, false), S::NotConfigured);
+    assert_eq!(status(false, true, true, false, false), S::NotConfigured);
     assert_eq!(S::SyncPending.as_str(), "sync_pending");
     assert_eq!(S::NotConnected.as_str(), "not_connected");
 }
