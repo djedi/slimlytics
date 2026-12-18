@@ -31,6 +31,7 @@ fn excluded_paths_check_every_pattern() {
 fn patterns_are_validated() {
     assert_eq!(normalize_pattern(" /app/* ").unwrap(), "/app/*");
     assert!(normalize_pattern("*/print").is_ok());
+    assert_eq!(normalize_pattern("/café/*").unwrap(), "/caf%C3%A9/*");
     for bad in ["", "app/*", "*", "**", "/a b", "/x?y=1", "/x#top"] {
         assert!(normalize_pattern(bad).is_err(), "{bad:?}");
     }

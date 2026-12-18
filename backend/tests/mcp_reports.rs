@@ -2410,18 +2410,6 @@ async fn excluded_paths_are_never_collected_and_hostnames_report() {
                 .unwrap()
         }
     };
-    for bad in ["admin", "*", "/x?y=1", "/a b"] {
-        assert_eq!(
-            set(json!([bad])).await.status(),
-            StatusCode::BAD_REQUEST,
-            "{bad}"
-        );
-    }
-    let saved = set(json!(["/admin-*", "/app/*", "/admin-*"])).await;
-    assert_eq!(saved.status(), StatusCode::OK);
-    let site = body_json(saved.into_body()).await;
-    assert_eq!(site["excludedPaths"], json!(["/admin-*", "/app/*"]));
-
     let browser = |url: String| {
         let h = &h;
         let domain = domain.clone();
@@ -2443,11 +2431,33 @@ async fn excluded_paths_are_never_collected_and_hostnames_report() {
             ));
             let response = h.router.clone().oneshot(request).await.unwrap();
             let status = response.status();
+            let allow = response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .cloned();
             let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
             assert_eq!(status, StatusCode::ACCEPTED, "{url}: {body:?}");
+            assert_eq!(
+                allow.unwrap(),
+                format!("https://{domain}").as_str(),
+                "{url}: CORS"
+            );
         }
     };
+    // Collect once before any rule, so the site's collection settings are cached.
     browser(format!("https://{domain}/pricing/")).await;
+    for bad in ["admin", "*", "/x?y=1", "/a b"] {
+        assert_eq!(
+            set(json!([bad])).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+    let saved = set(json!(["/admin-*", "/app/*", "/admin-*"])).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let site = body_json(saved.into_body()).await;
+    assert_eq!(site["excludedPaths"], json!(["/admin-*", "/app/*"]));
+
     browser(format!("https://{domain}/admin-google/")).await;
     browser(format!("https://app.{domain}/app/budgets/1")).await;
     browser(format!("https://www.{domain}/blog/")).await;
@@ -2551,4 +2561,16 @@ async fn excluded_paths_are_never_collected_and_hostnames_report() {
         .unwrap()
         .clone();
     assert_eq!(listed["excludedPaths"], json!(["/admin-*", "/app/*"]));
+
+    // Clearing the rules applies at once: the page is collected again.
+    assert_eq!(set(json!([])).await.status(), StatusCode::OK);
+    browser(format!("https://{domain}/admin-google/")).await;
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE site_id=$1 AND path='/admin-google/'",
+    )
+    .bind(h.site)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 1);
 }

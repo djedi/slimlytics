@@ -914,16 +914,18 @@
   async function saveExcludedPaths(paths: string[]) {
     if (!site) return;
     const updated = await api.updateExcludedPaths(site.id, paths);
+    // Merge only this setting, so a slower save of another setting cannot undo it.
     sitesEdits++;
-    sites = sites.map((item) => (item.id === updated.id ? { ...updated, overview: item.overview } : item));
-    if (site?.id === updated.id) site = { ...updated, overview: site.overview };
+    sites = sites.map((item) => (item.id === updated.id ? { ...item, excludedPaths: updated.excludedPaths } : item));
+    if (site?.id === updated.id) site = { ...site, excludedPaths: updated.excludedPaths };
   }
   async function saveInternalDomains(domains: string[]) {
     if (!site) return;
     const updated = await api.updateInternalDomains(site.id, domains);
+    // Merge only this setting, so a slower save of another setting cannot undo it.
     sitesEdits++;
-    sites = sites.map((item) => (item.id === updated.id ? { ...updated, overview: item.overview } : item));
-    if (site?.id === updated.id) site = { ...updated, overview: site.overview };
+    sites = sites.map((item) => (item.id === updated.id ? { ...item, internalDomains: updated.internalDomains } : item));
+    if (site?.id === updated.id) site = { ...site, internalDomains: updated.internalDomains };
   }
   async function connectSearchConsole() {
     if (!site) return;

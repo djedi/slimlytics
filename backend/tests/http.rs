@@ -159,6 +159,8 @@ async fn openapi_document_covers_every_public_backend_route() {
         ("/api/sites/{siteId}/anti-adblock", "put"),
         ("/api/sites/{siteId}/icon", "get"),
         ("/api/sites/{siteId}/icon", "put"),
+        ("/api/sites/{siteId}/internal-domains", "put"),
+        ("/api/sites/{siteId}/excluded-paths", "put"),
         ("/api/sites/{siteId}/collection-health", "get"),
         ("/api/sites/summary", "get"),
         ("/api/sites/{siteId}/overview", "get"),
@@ -265,6 +267,13 @@ async fn openapi_document_covers_every_public_backend_route() {
             "OpenAPI is missing {method} {path}"
         );
     }
+    assert!(
+        document["paths"]["/api/ingest"]["post"]["responses"]["202"]["content"]["application/json"]
+            ["schema"]["properties"]
+            .get("excluded")
+            .is_some(),
+        "OpenAPI is missing the ingest response's excluded count"
+    );
     for item in document["paths"].as_object().unwrap().values() {
         for operation in item.as_object().unwrap().values() {
             if let Some(responses) = operation.get("responses") {

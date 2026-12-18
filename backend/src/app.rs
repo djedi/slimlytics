@@ -1926,11 +1926,6 @@ async fn collect(
         );
         response_headers.insert(header::VARY, "Origin".parse().unwrap());
     }
-    // The site excludes this page: accept the event (so the tracker does not retry) but never
-    // store it.
-    if path_excluded(&meta.excluded_paths, parsed.path()) {
-        return Ok((response_headers, StatusCode::ACCEPTED));
-    }
     let ids = derive_ids(
         &state.identity_secret,
         &site.to_string(),
@@ -1965,6 +1960,11 @@ async fn collect(
     if !input.properties.is_object() {
         record_collection_rejection(&state.pool, site, "invalid_properties").await;
         return Err(ApiError::BadRequest("properties must be an object".into()));
+    }
+    // The site excludes this page: once the event is known to be valid, accept it (so the
+    // tracker does not retry) but never store it.
+    if path_excluded(&meta.excluded_paths, parsed.path()) {
+        return Ok((response_headers, StatusCode::ACCEPTED));
     }
     let privacy_mode = match input.privacy_control.as_deref() {
         None => "standard",
@@ -2181,11 +2181,6 @@ async fn server_collect(
     for raw in batch.events {
         let event = validate_server_event(raw, &domain)
             .map_err(|message| ApiError::BadRequest(message.into()))?;
-        // Events from excluded pages are acknowledged but never stored.
-        if path_excluded(&excluded_paths, event.url.path()) {
-            excluded += 1;
-            continue;
-        }
         let clean = sanitize_url(event.url.as_str())
             .map_err(|_| ApiError::BadRequest("invalid url".into()))?;
         let referrer = event
@@ -2200,6 +2195,11 @@ async fn server_collect(
             .as_deref()
             .and_then(|value| Url::parse(value).ok())
             .and_then(|value| value.host_str().map(str::to_owned));
+        // Valid events from excluded pages are acknowledged but never stored.
+        if path_excluded(&excluded_paths, event.url.path()) {
+            excluded += 1;
+            continue;
+        }
         let ids = derive_ids(
             &state.identity_secret,
             &site_str,

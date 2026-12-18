@@ -21,7 +21,20 @@ pub fn normalize_pattern(value: &str) -> Result<String, &'static str> {
     if value.trim_matches('*').is_empty() {
         return Err("a pattern of only * would exclude every page");
     }
-    Ok(value.to_owned())
+    // Stored event paths are percent-encoded as browsers send them, so encode the pattern's
+    // other characters the same way (/café/ matches /caf%C3%A9/).
+    let mut encoded = String::with_capacity(value.len());
+    for c in value.chars() {
+        if c.is_ascii() {
+            encoded.push(c);
+        } else {
+            let mut buffer = [0; 4];
+            for byte in c.encode_utf8(&mut buffer).bytes() {
+                encoded.push_str(&format!("%{byte:02X}"));
+            }
+        }
+    }
+    Ok(encoded)
 }
 
 /// Whether `path` matches `pattern`, where `*` matches any run of characters (including
