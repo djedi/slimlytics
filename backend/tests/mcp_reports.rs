@@ -179,6 +179,7 @@ struct Ev {
     referrer_host: Option<&'static str>,
     utm_source: Option<&'static str>,
     utm_medium: Option<&'static str>,
+    utm_campaign: Option<&'static str>,
     country: Option<&'static str>,
     class: Option<&'static str>,
     properties: Option<Value>,
@@ -191,8 +192,8 @@ impl Harness {
             sqlx::query(
                 "INSERT INTO events(
                    site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer_host,
-                   utm_source,utm_medium,country_code,traffic_class,properties
-                 ) VALUES($1,$2::timestamptz,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::traffic_class,$13)",
+                   utm_source,utm_medium,country_code,traffic_class,properties,utm_campaign
+                 ) VALUES($1,$2::timestamptz,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::traffic_class,$13,$14)",
             )
             .bind(self.site)
             .bind(event.at)
@@ -207,6 +208,7 @@ impl Harness {
             .bind(event.country)
             .bind(event.class.unwrap_or("human"))
             .bind(event.properties.clone().unwrap_or_else(|| json!({})))
+            .bind(event.utm_campaign)
             .execute(&self.pool)
             .await
             .unwrap();
@@ -1896,4 +1898,177 @@ async fn self_referrals_are_grouped_as_internal() {
         .find(|row| row["value"] == "(internal)")
         .unwrap();
     assert_eq!(internal["views"], 6, "{rest}");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn channels_group_sources() {
+    let h = harness_with(plain_state, "UTC").await;
+    let domain: String = sqlx::query_scalar("SELECT domain FROM sites WHERE id=$1")
+        .bind(h.site)
+        .fetch_one(&h.pool)
+        .await
+        .unwrap();
+    let own: &'static str = Box::leak(domain.into_boxed_str());
+    // Each visitor views its own page, so each event's channel can be checked.
+    let ev = |visitor: &'static str, referrer: Option<&'static str>, source, medium| Ev {
+        at: "2026-10-07T12:00:00Z",
+        visitor,
+        path: Box::leak(format!("/{visitor}/").into_boxed_str()),
+        referrer_host: referrer,
+        utm_source: source,
+        utm_medium: medium,
+        ..Default::default()
+    };
+    let cases = [
+        (
+            ev("a", Some("www.google.com"), None, None),
+            "Organic Search",
+        ),
+        (ev("b", Some("bing.com"), None, None), "Organic Search"),
+        (ev("c", None, Some("google"), None), "Organic Search"),
+        (
+            ev("d", Some("gemini.google.com"), None, None),
+            "AI Assistants",
+        ),
+        (ev("e", Some("chatgpt.com"), None, None), "AI Assistants"),
+        (ev("f", None, Some("google"), Some("cpc")), "Paid Search"),
+        (ev("g", None, Some("facebook"), Some("paid")), "Paid Social"),
+        (
+            ev("h", Some("m.facebook.com"), None, None),
+            "Organic Social",
+        ),
+        (ev("i", None, Some("weekly"), Some("email")), "Email"),
+        (ev("j", Some("mail.google.com"), None, None), "Email"),
+        (ev("k", None, None, None), "Direct"),
+        (ev("l", Some(own), None, None), "Internal"),
+        (ev("m", Some("example.org"), None, None), "Referral"),
+        (ev("n", None, Some("partner"), None), "Other Campaign"),
+        // Look-alike and non-search Google hosts are referrals.
+        (ev("o", Some("google.example.com"), None, None), "Referral"),
+        (ev("p", Some("docs.google.com"), None, None), "Referral"),
+        // A campaign tag alone is a campaign, not direct or internal.
+        (
+            Ev {
+                utm_campaign: Some("launch"),
+                ..ev("q", None, None, None)
+            },
+            "Other Campaign",
+        ),
+        (
+            Ev {
+                utm_campaign: Some("launch"),
+                ..ev("r", Some(own), None, None)
+            },
+            "Other Campaign",
+        ),
+        // A domain-form UTM source is recognised; the campaign source beats the referrer.
+        (
+            ev("s", None, Some("google.com"), Some("cpc")),
+            "Paid Search",
+        ),
+        (
+            ev("t", Some("www.google.com"), Some("facebook"), Some("paid")),
+            "Paid Social",
+        ),
+        // Email sources match whole names only.
+        (
+            ev("u", None, Some("mailchimp-alternative"), None),
+            "Other Campaign",
+        ),
+        (ev("v", None, Some("partner"), Some("cpc")), "Paid Other"),
+        (
+            ev("w", None, Some("gemini.google.com"), None),
+            "AI Assistants",
+        ),
+        (
+            ev("x", None, Some("google.co.uk"), Some("cpc")),
+            "Paid Search",
+        ),
+        (
+            ev("y", Some("pinterest.example.com"), None, None),
+            "Referral",
+        ),
+    ];
+    h.insert(
+        &cases
+            .iter()
+            .map(|(event, _)| event.clone())
+            .collect::<Vec<_>>(),
+    )
+    .await;
+    let range = json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"});
+    let mut by_page = range.clone();
+    by_page["dimension"] = json!("page");
+    by_page["secondaryDimension"] = json!("channel");
+    let report = h.call("dimension_report", by_page).await;
+    let assigned: std::collections::BTreeMap<String, String> = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["secondary"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    for (event, channel) in &cases {
+        assert_eq!(assigned[event.path], *channel, "{}", event.path);
+    }
+    let mut arguments = range.clone();
+    arguments["dimension"] = json!("channel");
+    let report = h.call("dimension_report", arguments).await;
+    let counts: std::collections::BTreeMap<String, i64> = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["views"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    let mut expected = std::collections::BTreeMap::<String, i64>::new();
+    for (_, channel) in &cases {
+        *expected.entry((*channel).to_owned()).or_default() += 1;
+    }
+    assert_eq!(counts, expected);
+
+    // www.google.com and utm_source=google are both Google.
+    let mut arguments = range.clone();
+    arguments["dimension"] = json!("source_name");
+    let report = h.call("dimension_report", arguments).await;
+    let google = report["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["value"] == "Google")
+        .unwrap();
+    assert_eq!(google["views"], 5, "{report}");
+
+    // The landing channel of a session.
+    h.insert(&[
+        Ev {
+            at: "2026-10-07T13:00:00Z",
+            visitor: "z",
+            path: "/",
+            referrer_host: Some("chatgpt.com"),
+            ..Default::default()
+        },
+        Ev {
+            at: "2026-10-07T13:01:00Z",
+            visitor: "z",
+            path: "/pricing/",
+            referrer_host: Some(own),
+            ..Default::default()
+        },
+    ])
+    .await;
+    let mut arguments = range.clone();
+    arguments["dimension"] = json!("entry_channel");
+    arguments["filters"] = json!([{"dimension":"page","op":"eq","value":"/pricing/"}]);
+    let report = h.call("dimension_report", arguments).await;
+    assert_eq!(report["rows"][0]["value"], "AI Assistants", "{report}");
 }
