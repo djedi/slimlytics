@@ -46,13 +46,22 @@ install() {
       printf 'Not available yet: %s\n' "$url" >&2
       continue
     fi
-    gzip -dc "$tmp" > "$tmp.mmdb"
+    # Called from `install … ||`, where errexit is off: check every step explicitly so a failed
+    # one keeps the existing database and reports failure.
+    if ! gzip -dc "$tmp" > "$tmp.mmdb"; then
+      rm -f "$tmp" "$tmp.mmdb"
+      printf 'Could not decompress %s\n' "$url" >&2
+      return 1
+    fi
     # Every MaxMind-format database ends with this metadata marker; reject anything else.
     tail -c 131072 "$tmp.mmdb" | LC_ALL=C grep -aq $'\xab\xcd\xefMaxMind.com' \
       || die "Downloaded file is not a valid MMDB database: $url"
-    chmod 644 "$tmp.mmdb"
-    mv -f "$tmp.mmdb" "$target"
-    printf '%s\n' "$month" > "$version_file"
+    if ! { chmod 644 "$tmp.mmdb" && mv -f "$tmp.mmdb" "$target" \
+      && printf '%s\n' "$month" > "$version_file"; }; then
+      rm -f "$tmp" "$tmp.mmdb"
+      printf 'Could not install %s\n' "$target" >&2
+      return 1
+    fi
     rm -f "$tmp"
     printf 'Installed %s (%s).\n' "$target" "$(du -h "$target" | cut -f1)"
     return 0
