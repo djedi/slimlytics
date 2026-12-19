@@ -21,9 +21,16 @@ pub const MAX_TIME_ROWS: i64 = 367 * 25;
 /// bound as $5 (see `internal_referrer_hosts`), or a subdomain of one.
 macro_rules! internal_referrer {
     () => {
-        "EXISTS(SELECT 1 FROM unnest($5::text[]) internal(host)
+        internal_referrer!("$5")
+    };
+    ($hosts:literal) => {
+        concat!(
+            "EXISTS(SELECT 1 FROM unnest(",
+            $hosts,
+            "::text[]) internal(host)
            WHERE rtrim(lower(referrer_host),'.')=internal.host
               OR right(rtrim(lower(referrer_host),'.'),length(internal.host)+1)='.'||internal.host)"
+        )
     };
 }
 
@@ -82,10 +89,12 @@ macro_rules! email_hosts {
 /// (a referral from the site itself, see `internal_referrer!`), AI Assistants, Paid Search, Paid
 /// Social, Paid Other, Email, Organic Search, Organic Social, Direct, Other Campaign (UTM tags
 /// without a recognisable source) or Referral.
-pub const CHANNEL_SQL: &str = concat!(
+macro_rules! channel_sql {
+    ($hosts:literal) => {
+        concat!(
     "CASE",
     " WHEN utm_source IS NULL AND utm_medium IS NULL AND utm_campaign IS NULL AND utm_content IS NULL AND utm_term IS NULL AND referrer_host IS NOT NULL AND ",
-    internal_referrer!(),
+    internal_referrer!($hosts),
     " THEN 'Internal'",
     " WHEN lower(COALESCE(utm_source,'')) ~ ",
     ai_sources!(),
@@ -133,10 +142,19 @@ pub const CHANNEL_SQL: &str = concat!(
     " THEN 'Organic Social'",
     " WHEN utm_source IS NULL AND utm_medium IS NULL AND utm_campaign IS NULL AND utm_content IS NULL AND utm_term IS NULL AND referrer_host IS NULL THEN 'Direct'",
     " WHEN referrer_host IS NULL OR ",
-    internal_referrer!(),
+    internal_referrer!($hosts),
     " THEN 'Other Campaign'",
     " ELSE 'Referral' END"
-);
+        )
+    };
+}
+
+pub const CHANNEL_SQL: &str = channel_sql!("$5");
+
+/// [`CHANNEL_SQL`] with the internal hosts bound at another placeholder, for queries whose
+/// other parameters already use $5.
+pub const CHANNEL_SQL_AT_4: &str = channel_sql!("$4");
+pub const CHANNEL_SQL_AT_6: &str = channel_sql!("$6");
 
 /// A source by platform name, so www.google.com and utm_source=google are both Google;
 /// unrecognised sources fall back to the source dimension.
@@ -234,6 +252,17 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
     Dimension {
         name: "medium",
         sql: "COALESCE(utm_medium,'(none)')",
+        time: false,
+    },
+    Dimension {
+        name: "event_name",
+        sql: "event_name",
+        time: false,
+    },
+    // The value of the custom event property named by $6 (the propertyKey argument).
+    Dimension {
+        name: "event_property",
+        sql: "COALESCE(properties->>$6,'(not set)')",
         time: false,
     },
     Dimension {
