@@ -16,7 +16,7 @@ help:
 	  'make dev            Start the Docker stack with live reload' \
 	  'make dev-logs       Follow live-reload frontend and backend logs' \
 	  'make sync-account   Copy the SYNC_EMAIL account from a remote deployment into local Docker' \
-	  'make geoip          Download the free DB-IP City Lite database for visitor locations' \
+	  'make geoip          Download the free DB-IP City and ASN Lite databases (locations, hosting networks)' \
 	  'make down           Stop the Docker stack' \
 	  'make logs           Follow Docker logs'
 
