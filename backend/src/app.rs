@@ -39,7 +39,7 @@ use crate::{
         parse_filters, sql_timezone, Bind as FilterBind, Dimension as ReportDimension,
         Filter as ReportFilter, EVENT_DIMENSIONS, MAX_FILTERS, MAX_TIME_ROWS,
         MAX_VALUES as MAX_FILTER_VALUES, MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH,
-        OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
+        OPS as FILTER_OPS, REFERRER_SQL, SEARCH_CONSOLE_DIMENSIONS, SOURCE_SQL,
     },
     reporting::{
         compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, HourSlot, TrafficView,
@@ -66,7 +66,7 @@ use axum::{
     extract::{ConnectInfo, FromRequestParts, Path, Query, State},
     http::{header, request::Parts, HeaderMap, StatusCode},
     response::{sse::Event, IntoResponse, Redirect, Response, Sse},
-    routing::{delete, get, post},
+    routing::{delete, get, post, put},
     Json, Router,
 };
 use chrono::{DateTime, Duration as ChronoDuration, NaiveDate, Utc};
@@ -534,6 +534,10 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/sites/{site_id}/icon",
             get(get_site_icon).put(update_site_icon),
+        )
+        .route(
+            "/api/sites/{site_id}/internal-domains",
+            put(update_internal_domains),
         )
         .route("/api/sites/{site_id}/keys", post(site_keys))
         .route("/api/sites/{site_id}/rotate-key", post(rotate_key))
@@ -1183,7 +1187,7 @@ async fn list_sites(
     caller: Caller,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let user = caller.user_id;
-    let sites: Vec<Site> = sqlx::query_as("SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 ORDER BY s.created_at").bind(user).fetch_all(&state.pool).await?;
+    let sites: Vec<Site> = sqlx::query_as("SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 ORDER BY s.created_at").bind(user).fetch_all(&state.pool).await?;
     let roles: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT site_id,role::text FROM site_memberships WHERE user_id=$1",
     )
@@ -1244,7 +1248,7 @@ async fn create_site(
     input.domain = canonical_domain(&input.domain)?;
     let mut tx = state.pool.begin().await?;
     billing_routes::ensure_site_allowance(&state, &mut tx, user).await?;
-    let site: Site = sqlx::query_as("INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,created_at")
+    let site: Site = sqlx::query_as("INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,created_at")
         .bind(input.name)
         .bind(input.domain)
         .bind(input.timezone)
@@ -1299,7 +1303,7 @@ async fn ensure_site(
         billing_routes::lock_account_sites(&mut tx, user).await?;
     }
     let inserted: Option<Site> = sqlx::query_as(
-        "INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) ON CONFLICT (lower(domain)) DO NOTHING RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,created_at",
+        "INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) ON CONFLICT (lower(domain)) DO NOTHING RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,created_at",
     )
     .bind(&input.name)
     .bind(&input.domain)
@@ -1320,7 +1324,7 @@ async fn ensure_site(
         (true, site)
     } else {
         let site = sqlx::query_as(
-            "SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 AND lower(s.domain)=lower($2)",
+            "SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 AND lower(s.domain)=lower($2)",
         )
         .bind(user)
         .bind(&input.domain)
@@ -1405,6 +1409,71 @@ fn canonical_domain(value: &str) -> Result<String, ApiError> {
     Ok(host.to_ascii_lowercase())
 }
 
+/// Sets the extra hosts whose referrals count as internal navigation (the site's own domain
+/// and its subdomains always do). Owners and admins only.
+async fn update_internal_domains(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(site): Path<Uuid>,
+    Json(input): Json<InternalDomainsInput>,
+) -> Result<Json<Site>, ApiError> {
+    require_site(&state.pool, user, site, true).await?;
+    if input.domains.len() > 50 {
+        return Err(ApiError::BadRequest(
+            "at most 50 internal domains are allowed".into(),
+        ));
+    }
+    let mut domains = Vec::new();
+    for domain in &input.domains {
+        // A bare host only: no credentials, path, query or fragment to silently drop.
+        let invalid =
+            || ApiError::BadRequest(format!("{domain} is not a domain such as app.example.com"));
+        if !domain
+            .trim()
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-'))
+        {
+            return Err(invalid());
+        }
+        let domain = canonical_domain(domain).map_err(|_| {
+            ApiError::BadRequest(format!("{domain} is not a domain such as app.example.com"))
+        })?;
+        // DNS labels: 1 to 63 characters, not starting or ending with a hyphen.
+        if domain.len() > 253
+            || domain.split('.').any(|label| {
+                label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+            })
+        {
+            return Err(invalid());
+        }
+        if !domains.contains(&domain) {
+            domains.push(domain);
+        }
+    }
+    sqlx::query("UPDATE sites SET internal_domains=$2,updated_at=now() WHERE id=$1")
+        .bind(site)
+        .bind(&domains)
+        .execute(&state.pool)
+        .await?;
+    Ok(Json(fetch_site(&state.pool, site).await?))
+}
+
+/// Hosts whose referrals are internal navigation for a site: its domain (without a leading
+/// www.) and its configured internal domains. Subdomains of each also match.
+async fn internal_referrer_hosts(pool: &PgPool, site: Uuid) -> Result<Vec<String>, ApiError> {
+    let (domain, extra): (String, Vec<String>) =
+        sqlx::query_as("SELECT domain,internal_domains FROM sites WHERE id=$1")
+            .bind(site)
+            .fetch_one(pool)
+            .await?;
+    let domain = domain.to_ascii_lowercase();
+    let domain = domain.strip_prefix("www.").unwrap_or(&domain).to_owned();
+    Ok(std::iter::once(domain).chain(extra).collect())
+}
+
 async fn get_site(
     State(state): State<AppState>,
     caller: Caller,
@@ -1447,7 +1516,7 @@ async fn site_keys(
     })))
 }
 async fn fetch_site(pool: &PgPool, id: Uuid) -> Result<Site, ApiError> {
-    sqlx::query_as("SELECT id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,created_at FROM sites WHERE id=$1").bind(id).fetch_optional(pool).await?.ok_or(ApiError::NotFound)
+    sqlx::query_as("SELECT id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,created_at FROM sites WHERE id=$1").bind(id).fetch_optional(pool).await?.ok_or(ApiError::NotFound)
 }
 async fn update_site(
     State(state): State<AppState>,
@@ -2940,7 +3009,7 @@ async fn report(
     }
     let column = match dimension.as_str() {
         "pages" => "path",
-        "referrers" => "COALESCE(referrer_host, '(direct)')",
+        "referrers" => REFERRER_SQL,
         "countries" => "COALESCE(country_code, 'unknown')",
         "regions" => "COALESCE(region, 'unknown')",
         "cities" => "COALESCE(city, 'unknown')",
@@ -2948,7 +3017,7 @@ async fn report(
         "browsers" => "COALESCE(browser, 'unknown')",
         "operating-systems" => "COALESCE(os, 'unknown')",
         "campaigns" => "COALESCE(utm_campaign, '(none)')",
-        "sources" => "COALESCE(utm_source, referrer_host, '(direct)')",
+        "sources" => SOURCE_SQL,
         "mediums" => "COALESCE(utm_medium, '(none)')",
         "content" => "COALESCE(content_id, '(not set)')",
         "content-types" => "COALESCE(content_type, '(not set)')",
@@ -2965,13 +3034,16 @@ async fn report(
         ""
     };
     // Page views only, so a report's rows sum to the overview's page views.
-    let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND event_name='pageview' {extra_filter} GROUP BY 1 ORDER BY views DESC LIMIT $4");
+    // $5: the site's internal referrer hosts, which referrer and source rows group as (internal).
+    let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND event_name='pageview' AND $5::text[] IS NOT NULL {extra_filter} GROUP BY 1 ORDER BY views DESC LIMIT $4");
+    let internal = internal_referrer_hosts(&s.pool, site).await?;
     Ok(Json(
         sqlx::query_as(&q.traffic.apply(&sql))
             .bind(site)
             .bind(a)
             .bind(b)
             .bind(limit)
+            .bind(&internal)
             .fetch_all(&s.pool)
             .await?,
     ))
@@ -6005,15 +6077,15 @@ fn mcp_secondary_dimension(
 }
 
 /// `FROM … WHERE …` for a site's human events in [$2, $3) (site $1) that match `filters`.
-/// $4 is the site's timezone, which time dimensions bucket by; filter placeholders follow from
-/// $5. When a filter or one of `dimensions` is about sessions, each event also carries its
+/// $4 is the site's timezone, which time dimensions bucket by, and $5 its internal referrer
+/// hosts (`internal_referrer_hosts`); filter placeholders follow from $6. When a filter or one of `dimensions` is about sessions, each event also carries its
 /// session's `entry_page`, `exit_page` and `session_page_views` (from the session's page views
 /// in the range). Returns the clause, its binds, and the next placeholder.
 fn mcp_event_scope(
     filters: &[ReportFilter],
     dimensions: &[&ReportDimension],
 ) -> (String, Vec<FilterBind>, usize) {
-    let mut next = 5;
+    let mut next = 6;
     let (conditions, binds) = filter_conditions(filters, &mut next);
     let source = if mcp_needs_sessions(filters, dimensions) {
         // The session's landing source uses the same definition as the source dimension.
@@ -6041,7 +6113,8 @@ fn mcp_event_scope(
     (
         format!(
             "FROM {source} WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-               AND traffic_class='human' AND $4::text IS NOT NULL{conditions}"
+               AND traffic_class='human' AND $4::text IS NOT NULL
+               AND $5::text[] IS NOT NULL{conditions}"
         ),
         binds,
         next,
@@ -6093,6 +6166,7 @@ async fn mcp_analytics_summary(
     require_site(&state.pool, user, site, false).await?;
     let filters = mcp_filters(EVENT_DIMENSIONS, arguments)?;
     let ((start, end, prior), timezone) = bounds(&state.pool, site, from, to).await?;
+    let internal = internal_referrer_hosts(&state.pool, site).await?;
     let (scope, binds, _) = mcp_event_scope(&filters, &[]);
     // With a session filter, a session's bounce counts all its page views in the range, not
     // only those the filters keep, as dimension_report's bounceRate does.
@@ -6114,7 +6188,8 @@ async fn mcp_analytics_summary(
                 .bind(site)
                 .bind(from)
                 .bind(to)
-                .bind(sql_timezone(&timezone)),
+                .bind(sql_timezone(&timezone))
+                .bind(&internal),
             &binds,
         )
         .fetch_one(&state.pool)
@@ -6137,7 +6212,8 @@ async fn mcp_analytics_summary(
             .bind(site)
             .bind(start)
             .bind(end)
-            .bind(sql_timezone(&timezone)),
+            .bind(sql_timezone(&timezone))
+            .bind(&internal),
         &binds,
     )
     .fetch_one(&state.pool)
@@ -6152,7 +6228,8 @@ async fn mcp_analytics_summary(
             .bind(site)
             .bind(start)
             .bind(end)
-            .bind(sql_timezone(&timezone)),
+            .bind(sql_timezone(&timezone))
+            .bind(&internal),
         &binds,
     )
     .fetch_all(&state.pool)
@@ -6334,6 +6411,7 @@ async fn mcp_dimension_report(
         .clamp(1, max_limit);
     let dimensions: Vec<&ReportDimension> = std::iter::once(column).chain(secondary).collect();
     let sessions = mcp_needs_sessions(&filters, &dimensions);
+    let internal = internal_referrer_hosts(&state.pool, site).await?;
     let (scope, binds, next) = mcp_event_scope(&filters, &dimensions);
     // Rows count page views, like analytics_summary's pageViews and topPages, so they
     // reconcile. A plain time series stands in for a daily summary, so its visitors and
@@ -6382,7 +6460,8 @@ async fn mcp_dimension_report(
             .bind(site)
             .bind(start)
             .bind(end)
-            .bind(sql_timezone(&timezone)),
+            .bind(sql_timezone(&timezone))
+            .bind(&internal),
         &binds,
     )
     .bind(fetch_limit)
@@ -6436,6 +6515,7 @@ async fn mcp_dimension_report(
             "filters":"Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series).",
             "visitors":"Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows.",
             "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary (except with an entry_page, exit_page or entry_source filter, whose sessions are taken over the whole requested range), and a bucket can have visitors but no views.",
+            "internal":"referrer and source group referrals from the site's own domain, its subdomains, and its configured internal domains as (internal): navigation within the site, not an outside source.",
             "entryPage":"entry_page and exit_page are the first and last page viewed in the event's session within the requested dates, and entry_source the source of that first page view (the session's acquisition source: combine entry_page with entry_source, not source, to see where landings came from). With entry_page, views are all page views of sessions that started on that page, sessions count those sessions, and bounceRate is the percent of them with one page view. Sessions without page views have no entry page and are not counted.",
             "bounceRate":"Present when an entry_page, exit_page or entry_source dimension or filter is used: percent of the row's sessions with a matching page view that had exactly one page view in the range.",
             "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00 with the UTC offset, so the hour repeated when clocks fall back stays separate) bucket by the site's timezone. The primary dimension decides the order: a time dimension lists rows in time order; any other ranks rows by views here, and by clicks then impressions in search_console_report. date as the primary dimension without a secondaryDimension lists every day of the range, with zeros for days without human events; as a secondaryDimension only days with matching page views appear."
@@ -6926,10 +7006,19 @@ async fn mcp(
                 principal.require(SITES_READ)?;
                 // When tracking began is analytics data: only for tokens that may read it.
                 let analytics = principal.require(ANALYTICS_READ).is_ok();
-                type SiteRow = (Uuid, String, String, String, i32, Option<DateTime<Utc>>);
+                type SiteRow = (
+                    Uuid,
+                    String,
+                    String,
+                    String,
+                    i32,
+                    Option<DateTime<Utc>>,
+                    Vec<String>,
+                );
                 let sites: Vec<SiteRow> = sqlx::query_as(
                     "SELECT s.id,s.name,s.domain,s.timezone,s.retention_days,
-                   CASE WHEN $2 THEN (SELECT min(occurred_at) FROM events e WHERE e.site_id=s.id) END
+                   CASE WHEN $2 THEN (SELECT min(occurred_at) FROM events e WHERE e.site_id=s.id) END,
+                   s.internal_domains
                  FROM sites s
                  JOIN site_memberships m ON m.site_id=s.id
                  WHERE m.user_id=$1 ORDER BY s.created_at",
@@ -6942,9 +7031,10 @@ async fn mcp(
                     None,
                     json!({"sites":sites.into_iter().map(|row|json!({
                   "id":row.0,"name":row.1,"domain":row.2,"timezone":row.3,
-                  "retentionDays":row.4,"trackingStartedAt":row.5
+                  "retentionDays":row.4,"trackingStartedAt":row.5,"internalDomains":row.6
                 })).collect::<Vec<_>>(),"generatedAt":Utc::now(),
                 "definitions":{
+                  "internalDomains":"Extra hosts whose referrals count as navigation within the site, besides its domain and subdomains; reports group them as (internal).",
                   "trackingStartedAt":"Earliest retained event for the site; ranges before it have no data. Null when no events are retained, or when the token lacks analytics:read."
                 }}),
                 ))

@@ -110,6 +110,7 @@
   import type { IconDimension } from '#lib/components/DimensionIcon.svelte';
   import SiteIcon from '#lib/components/SiteIcon.svelte';
   import SiteIconSettingsCard from '#lib/components/SiteIconSettings.svelte';
+  import InternalDomainsSettingsCard from '#lib/components/InternalDomainsSettings.svelte';
   import SpyView, { type StreamState } from '#lib/components/spy/SpyView.svelte';
   import VisitorDrawer from '#lib/components/spy/VisitorDrawer.svelte';
 
@@ -905,6 +906,13 @@
     const updated = await api.updateSiteIcon(site.id, settings);
     // The user may have switched sites while the favicon was fetched: only replace the active
     // site if it is still the one saved.
+    sitesEdits++;
+    sites = sites.map((item) => (item.id === updated.id ? { ...updated, overview: item.overview } : item));
+    if (site?.id === updated.id) site = { ...updated, overview: site.overview };
+  }
+  async function saveInternalDomains(domains: string[]) {
+    if (!site) return;
+    const updated = await api.updateInternalDomains(site.id, domains);
     sitesEdits++;
     sites = sites.map((item) => (item.id === updated.id ? { ...updated, overview: item.overview } : item));
     if (site?.id === updated.id) site = { ...updated, overview: site.overview };
@@ -1863,6 +1871,7 @@
             </dl>
           </div>
           <SiteIconSettingsCard {site} {apiBase} save={saveSiteIcon} />
+          {#key site.id}<InternalDomainsSettingsCard {site} save={saveInternalDomains} />{/key}
           <div class="panel settings-card">
             <p class="eyebrow">Collection</p>
             <h2>{collectionHealth?.lastAcceptedAt ? 'Receiving events' : 'Waiting for events'}</h2>

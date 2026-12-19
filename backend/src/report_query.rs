@@ -17,6 +17,30 @@ pub struct Dimension {
 /// Rows a time series may return: every hour of the longest (366-day) range.
 pub const MAX_TIME_ROWS: i64 = 367 * 25;
 
+/// Whether an event's referrer is the site itself: its host is one of the internal hosts
+/// bound as $5 (see `internal_referrer_hosts`), or a subdomain of one.
+macro_rules! internal_referrer {
+    () => {
+        "EXISTS(SELECT 1 FROM unnest($5::text[]) internal(host)
+           WHERE rtrim(lower(referrer_host),'.')=internal.host
+              OR right(rtrim(lower(referrer_host),'.'),length(internal.host)+1)='.'||internal.host)"
+    };
+}
+
+/// The referring host, `(internal)` for navigation within the site, or `(direct)`.
+pub const REFERRER_SQL: &str = concat!(
+    "CASE WHEN referrer_host IS NULL THEN '(direct)' WHEN ",
+    internal_referrer!(),
+    " THEN '(internal)' ELSE referrer_host END"
+);
+
+/// The UTM source, else the referrer as in [`REFERRER_SQL`].
+pub const SOURCE_SQL: &str = concat!(
+    "COALESCE(utm_source,CASE WHEN referrer_host IS NULL THEN '(direct)' WHEN ",
+    internal_referrer!(),
+    " THEN '(internal)' ELSE referrer_host END)"
+);
+
 /// Event dimensions, in the order tool schemas list them.
 pub const EVENT_DIMENSIONS: &[Dimension] = &[
     Dimension {
@@ -26,7 +50,7 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
     },
     Dimension {
         name: "referrer",
-        sql: "COALESCE(referrer_host,'(direct)')",
+        sql: REFERRER_SQL,
         time: false,
     },
     Dimension {
@@ -66,7 +90,7 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
     },
     Dimension {
         name: "source",
-        sql: "COALESCE(utm_source,referrer_host,'(direct)')",
+        sql: SOURCE_SQL,
         time: false,
     },
     Dimension {
