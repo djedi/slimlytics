@@ -2,6 +2,7 @@
 //! Requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database.
 use axum::{
     body::{to_bytes, Body},
+    extract::ConnectInfo,
     http::{header, Request, StatusCode},
     Router,
 };
@@ -2381,4 +2382,195 @@ async fn events_break_down_by_name_and_property_and_conversions_by_channel() {
     let recent = report["recentConversions"].as_array().unwrap();
     assert_eq!(recent[0]["channel"], "Organic Search", "{report}");
     assert_eq!(recent[0]["landingPage"], "/blog/");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn excluded_paths_are_never_collected_and_hostnames_report() {
+    const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+    let h = harness_with(plain_state, "UTC").await;
+    let (domain, write_key, server_key): (String, uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT domain,write_key,server_write_key FROM sites WHERE id=$1")
+            .bind(h.site)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    let set = |paths: Value| {
+        let h = &h;
+        async move {
+            h.router
+                .clone()
+                .oneshot(json_request(
+                    "PUT",
+                    &format!("/api/sites/{}/excluded-paths", h.site),
+                    Some(&h.token),
+                    json!({"paths":paths}),
+                ))
+                .await
+                .unwrap()
+        }
+    };
+    let browser = |url: String| {
+        let h = &h;
+        let domain = domain.clone();
+        async move {
+            let mut request = json_request(
+                "POST",
+                &format!("/api/collect/{write_key}"),
+                None,
+                json!({"name":"pageview","url":url}),
+            );
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, format!("https://{domain}").parse().unwrap());
+            request
+                .headers_mut()
+                .insert(header::USER_AGENT, CHROME.parse().unwrap());
+            request.extensions_mut().insert(ConnectInfo(
+                "203.0.113.40:443".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            let response = h.router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let allow = response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .cloned();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED, "{url}: {body:?}");
+            assert_eq!(
+                allow.unwrap(),
+                format!("https://{domain}").as_str(),
+                "{url}: CORS"
+            );
+        }
+    };
+    // Collect once before any rule, so the site's collection settings are cached.
+    browser(format!("https://{domain}/pricing/")).await;
+    for bad in ["admin", "*", "/x?y=1", "/a b"] {
+        assert_eq!(
+            set(json!([bad])).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+    let saved = set(json!(["/admin-*", "/app/*", "/admin-*"])).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let site = body_json(saved.into_body()).await;
+    assert_eq!(site["excludedPaths"], json!(["/admin-*", "/app/*"]));
+
+    browser(format!("https://{domain}/admin-google/")).await;
+    browser(format!("https://app.{domain}/app/budgets/1")).await;
+    browser(format!("https://www.{domain}/blog/")).await;
+    // The host is parsed past credentials; an IPv6 literal stays whole.
+    sqlx::query(
+        "INSERT INTO events(site_id,occurred_at,visitor_id,session_id,url,path)
+         VALUES($1,now(),'v6','v6','https://[2001:db8::1]:8443/x','/x'),
+               ($1,now(),'ui','ui','https://user:secret@Docs.Example.com/y','/y')",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    let mut server = json_request(
+        "POST",
+        "/api/ingest",
+        None,
+        json!({"events":[
+            {"eventName":"signup","url":format!("https://{domain}/app/welcome"),
+             "clientIp":"203.0.113.41","userAgent":"Mozilla/5.0","idempotencyKey":"exclusion-test-1"},
+            {"eventName":"signup","url":format!("https://{domain}/thanks/"),
+             "clientIp":"203.0.113.41","userAgent":"Mozilla/5.0","idempotencyKey":"exclusion-test-2"}
+        ]}),
+    );
+    server.headers_mut().insert(
+        "x-slimlytics-server-key",
+        server_key.to_string().parse().unwrap(),
+    );
+    server.extensions_mut().insert(ConnectInfo(
+        "198.51.100.10:443".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let response = h.router.clone().oneshot(server).await.unwrap();
+    let status = response.status();
+    let counts = body_json(response.into_body()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{counts}");
+    assert_eq!(counts["accepted"], 1, "{counts}");
+    assert_eq!(counts["excluded"], 1);
+    assert_eq!(counts["duplicates"], 0);
+    // A batch of only excluded events stores nothing and still succeeds.
+    let mut only_excluded = json_request(
+        "POST",
+        "/api/ingest",
+        None,
+        json!({"events":[
+            {"eventName":"signup","url":format!("https://{domain}/admin-panel"),
+             "clientIp":"203.0.113.41","userAgent":"Mozilla/5.0","idempotencyKey":"exclusion-test-3"}
+        ]}),
+    );
+    only_excluded.headers_mut().insert(
+        "x-slimlytics-server-key",
+        server_key.to_string().parse().unwrap(),
+    );
+    only_excluded.extensions_mut().insert(ConnectInfo(
+        "198.51.100.10:443".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let response = h.router.clone().oneshot(only_excluded).await.unwrap();
+    let status = response.status();
+    let counts = body_json(response.into_body()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{counts}");
+    assert_eq!(counts["accepted"], 0, "{counts}");
+    assert_eq!(counts["excluded"], 1);
+
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM events WHERE site_id=$1 ORDER BY path")
+            .bind(h.site)
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(paths, vec!["/blog/", "/pricing/", "/thanks/", "/x", "/y"]);
+
+    let today = chrono::Utc::now().date_naive().to_string();
+    let hosts = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":today,"to":today,"dimension":"hostname"}),
+        )
+        .await;
+    let mut values: Vec<String> = hosts["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["value"].as_str().unwrap().to_owned())
+        .collect();
+    values.sort();
+    let mut expected = vec![
+        domain.clone(),
+        format!("www.{domain}"),
+        "[2001:db8::1]".to_owned(),
+        "docs.example.com".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(values, expected, "{hosts}");
+
+    let listed = h.call("list_sites", json!({})).await;
+    let listed = listed["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|site| site["id"] == json!(h.site))
+        .unwrap()
+        .clone();
+    assert_eq!(listed["excludedPaths"], json!(["/admin-*", "/app/*"]));
+
+    // Clearing the rules applies at once: the page is collected again.
+    assert_eq!(set(json!([])).await.status(), StatusCode::OK);
+    browser(format!("https://{domain}/admin-google/")).await;
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE site_id=$1 AND path='/admin-google/'",
+    )
+    .bind(h.site)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 1);
 }

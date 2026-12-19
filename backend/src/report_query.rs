@@ -194,6 +194,12 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
         sql: "path",
         time: false,
     },
+    // The page's host, for a site served on several hosts (www, app, docs subdomains).
+    Dimension {
+        name: "hostname",
+        sql: r"COALESCE(lower(substring(url from '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#@]*@)?(\[[^]/?#]+\]|[^/:?#]+)')),'unknown')",
+        time: false,
+    },
     Dimension {
         name: "referrer",
         sql: REFERRER_SQL,

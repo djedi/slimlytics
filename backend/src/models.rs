@@ -35,6 +35,8 @@ pub struct Site {
     pub icon_updated_at: Option<DateTime<Utc>>,
     /// Extra hosts whose referrals are internal navigation; see `internal_referrer_hosts`.
     pub internal_domains: Vec<String>,
+    /// Path patterns whose events are never collected; see `path_rules`.
+    pub excluded_paths: Vec<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -63,6 +65,11 @@ pub struct SiteInput {
 #[derive(Debug, Deserialize)]
 pub struct InternalDomainsInput {
     pub domains: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExcludedPathsInput {
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
