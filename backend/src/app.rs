@@ -35,10 +35,10 @@ use crate::{
     privacy::sanitize_url,
     report_query::{
         bind_all, conditions as filter_conditions, describe as describe_filters,
-        find as find_dimension, names as dimension_names, parse_filters, sql_timezone, Bind as FilterBind,
-        Dimension as ReportDimension, Filter as ReportFilter, EVENT_DIMENSIONS, MAX_FILTERS,
-        MAX_VALUES as MAX_FILTER_VALUES, MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH,
-        MAX_TIME_ROWS, OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
+        find as find_dimension, names as dimension_names, parse_filters, sql_timezone,
+        Bind as FilterBind, Dimension as ReportDimension, Filter as ReportFilter, EVENT_DIMENSIONS,
+        MAX_FILTERS, MAX_TIME_ROWS, MAX_VALUES as MAX_FILTER_VALUES,
+        MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH, OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
     },
     reporting::{
         compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, HourSlot, TrafficView,
