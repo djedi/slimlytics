@@ -35,10 +35,10 @@ use crate::{
     privacy::sanitize_url,
     report_query::{
         bind_all, conditions as filter_conditions, describe as describe_filters,
-        find as find_dimension, names as dimension_names, parse_filters, Bind as FilterBind,
-        Dimension as ReportDimension, Filter as ReportFilter, EVENT_DIMENSIONS, MAX_FILTERS,
-        MAX_VALUES as MAX_FILTER_VALUES, MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH,
-        OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
+        find as find_dimension, names as dimension_names, parse_filters, sql_timezone,
+        Bind as FilterBind, Dimension as ReportDimension, Filter as ReportFilter, EVENT_DIMENSIONS,
+        MAX_FILTERS, MAX_TIME_ROWS, MAX_VALUES as MAX_FILTER_VALUES,
+        MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH, OPS as FILTER_OPS, SEARCH_CONSOLE_DIMENSIONS,
     },
     reporting::{
         compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, HourSlot, TrafficView,
@@ -5754,7 +5754,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"dimension_report",
-        "description":"Rank page views and visitors by a dimension for one site and explicit inclusive dates. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
+        "description":"Rank page views, visitors and sessions by a dimension for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
         "inputSchema":{
           "type":"object","required":["siteId","from","to","dimension"],"additionalProperties":false,
           "properties":{
@@ -5764,7 +5764,7 @@ fn mcp_tools() -> Value {
             "dimension":{"type":"string","enum":dimension_names(EVENT_DIMENSIONS)},
             "secondaryDimension":{"type":"string","enum":dimension_names(EVENT_DIMENSIONS),"description":"Break each row down by a second dimension, such as page by source."},
             "filters":filters_schema(EVENT_DIMENSIONS),
-            "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}
+            "limit":{"type":"integer","minimum":1,"maximum":MAX_TIME_ROWS,"description":"Rows to return: default 100 and at most 500, except with a time dimension (as dimension or secondaryDimension), which defaults to and allows up to 9175 so a whole series usually fits; truncated says when rows were cut."}
           }
         },
         "outputSchema":{"type":"object"},
@@ -5782,7 +5782,7 @@ fn mcp_tools() -> Value {
             "dimension":{"type":"string","enum":dimension_names(SEARCH_CONSOLE_DIMENSIONS),"default":"query"},
             "secondaryDimension":{"type":"string","enum":dimension_names(SEARCH_CONSOLE_DIMENSIONS),"description":"Break each row down by a second dimension, such as query by page."},
             "filters":filters_schema(SEARCH_CONSOLE_DIMENSIONS),
-            "limit":{"type":"integer","minimum":1,"maximum":500,"default":100}
+            "limit":{"type":"integer","minimum":1,"maximum":MAX_TIME_ROWS,"description":"Rows to return: default 100 and at most 500, except with a time dimension (as dimension or secondaryDimension), which defaults to and allows up to 9175 so a whole series usually fits; truncated says when rows were cut."}
           }
         },
         "outputSchema":{"type":"object"},
@@ -6003,15 +6003,16 @@ fn mcp_secondary_dimension(
     Ok(Some(secondary))
 }
 
-/// `FROM … WHERE …` for a site's human events in [$2, $3) (site $1) that match `filters`,
-/// whose placeholders follow from $4; returns the clause, its binds, and the next placeholder.
+/// `FROM … WHERE …` for a site's human events in [$2, $3) (site $1) that match `filters`.
+/// $4 is the site's timezone, which time dimensions bucket by; filter placeholders follow from
+/// $5. Returns the clause, its binds, and the next placeholder.
 fn mcp_event_scope(filters: &[ReportFilter]) -> (String, Vec<FilterBind>, usize) {
-    let mut next = 4;
+    let mut next = 5;
     let (conditions, binds) = filter_conditions(filters, &mut next);
     (
         format!(
             "FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-               AND traffic_class='human'{conditions}"
+               AND traffic_class='human' AND $4::text IS NOT NULL{conditions}"
         ),
         binds,
         next,
@@ -6068,7 +6069,8 @@ async fn mcp_analytics_summary(
             sqlx::query_as::<_, (i64, i64, i64, i64)>(&counts_sql)
                 .bind(site)
                 .bind(from)
-                .bind(to),
+                .bind(to)
+                .bind(sql_timezone(&timezone)),
             &binds,
         )
         .fetch_one(&state.pool)
@@ -6089,7 +6091,8 @@ async fn mcp_analytics_summary(
         sqlx::query_as(&engagement_sql)
             .bind(site)
             .bind(start)
-            .bind(end),
+            .bind(end)
+            .bind(sql_timezone(&timezone)),
         &binds,
     )
     .fetch_one(&state.pool)
@@ -6103,7 +6106,8 @@ async fn mcp_analytics_summary(
         sqlx::query_as(&top_pages_sql)
             .bind(site)
             .bind(start)
-            .bind(end),
+            .bind(end)
+            .bind(sql_timezone(&timezone)),
         &binds,
     )
     .fetch_all(&state.pool)
@@ -6271,38 +6275,86 @@ async fn mcp_dimension_report(
         .ok_or_else(|| ApiError::BadRequest("invalid dimension".into()))?;
     let secondary = mcp_secondary_dimension(EVENT_DIMENSIONS, arguments, column)?;
     let filters = mcp_filters(EVENT_DIMENSIONS, arguments)?;
+    // A time series returns every bucket of the range (at most 366 days of hours) unless
+    // limited; other dimensions default to the top 100.
+    let (default_limit, max_limit) = if column.time || secondary.is_some_and(|d| d.time) {
+        (MAX_TIME_ROWS, MAX_TIME_ROWS)
+    } else {
+        (100, 500)
+    };
     let limit = arguments
         .get("limit")
         .and_then(Value::as_i64)
-        .unwrap_or(100)
-        .clamp(1, 500);
+        .unwrap_or(default_limit)
+        .clamp(1, max_limit);
     let (scope, binds, next) = mcp_event_scope(&filters);
-    // Page views only, like analytics_summary's pageViews and topPages, so rows reconcile.
+    // Rows count page views, like analytics_summary's pageViews and topPages, so they
+    // reconcile. A plain time series stands in for a daily summary, so its visitors and
+    // sessions count every human event, as the summary's do.
+    let series = column.time && secondary.is_none();
     let sql = format!(
-        "SELECT ({})::text value,({})::text secondary,count(*)::bigint views,
-         count(DISTINCT visitor_id)::bigint visitors
-         {scope} AND event_name='pageview'
-         GROUP BY 1,2 ORDER BY views DESC,value,secondary LIMIT ${next}",
+        "SELECT ({})::text value,({})::text secondary,
+         count(*) FILTER(WHERE event_name='pageview')::bigint views,
+         count(DISTINCT visitor_id)::bigint visitors,count(DISTINCT session_id)::bigint sessions
+         {scope}{pageviews}
+         GROUP BY 1,2 ORDER BY {order} LIMIT ${next}",
         column.sql,
         secondary.map_or("NULL", |dimension| dimension.sql),
+        pageviews = if series {
+            ""
+        } else {
+            " AND event_name='pageview'"
+        },
+        // Time buckets order by when they happened, so a repeated local hour on the day
+        // clocks fall back sorts correctly; anything else ranks by views.
+        order = if column.time {
+            "min(occurred_at),secondary"
+        } else {
+            "views DESC,value,secondary"
+        },
     );
     // Read before the rows, so every event up to dataThrough is counted.
     let data_through = data_through(&state.pool, site).await?;
-    // One row past the limit says whether the result was cut short.
-    let mut rows: Vec<(String, Option<String>, i64, i64)> = bind_all(
-        sqlx::query_as(&sql).bind(site).bind(start).bind(end),
+    // A daily series fills its gaps before the limit applies, so fetch every day.
+    let zero_fill = column.name == "date" && secondary.is_none();
+    // Otherwise one row past the limit says whether the result was cut short.
+    let fetch_limit = if zero_fill { MAX_TIME_ROWS } else { limit + 1 };
+    let mut rows: Vec<(String, Option<String>, i64, i64, i64)> = bind_all(
+        sqlx::query_as(&sql)
+            .bind(site)
+            .bind(start)
+            .bind(end)
+            .bind(sql_timezone(&timezone)),
         &binds,
     )
-    .bind(limit + 1)
+    .bind(fetch_limit)
     .fetch_all(&state.pool)
     .await?;
+    // Days without page views are rows of zeros, so a daily series has every day.
+    if zero_fill {
+        let seen: std::collections::HashSet<String> =
+            rows.iter().map(|row| row.0.clone()).collect();
+        let mut day = from;
+        while day <= to {
+            let value = day.to_string();
+            if !seen.contains(&value) {
+                rows.push((value, None, 0, 0, 0));
+            }
+            day = day.succ_opt().unwrap_or(to + ChronoDuration::days(1));
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0));
+    }
     let truncated = rows.len() as i64 > limit;
     rows.truncate(limit as usize);
     let rows: Vec<Value> = rows
         .into_iter()
-        .map(|(value, second, views, visitors)| match secondary {
-            Some(_) => json!({"value":value,"secondary":second,"views":views,"visitors":visitors}),
-            None => json!({"value":value,"views":views,"visitors":visitors}),
+        .map(|(value, second, views, visitors, sessions)| {
+            let mut row =
+                json!({"value":value,"views":views,"visitors":visitors,"sessions":sessions});
+            if secondary.is_some() {
+                row["secondary"] = json!(second);
+            }
+            row
         })
         .collect();
     let started = tracking_start(&state.pool, site, &timezone).await?;
@@ -6318,15 +6370,17 @@ async fn mcp_dimension_report(
           "rows":rows,"truncated":truncated,
           "definitions":{
             "views":"Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates, filters and stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls).",
-            "truncated":"True when more rows exist than limit returned. Raise limit (at most 500) or add filters to see more.",
+            "truncated":"True when more rows exist than limit returned. Raise limit (at most 500, or 9175 with a time dimension) or add filters to see more.",
             "secondary":"With secondaryDimension, each row is one pair of values; views and visitors count that pair.",
-            "filters":"Only page views matching every filter are counted.",
-            "visitors":"Distinct visitors with a human page view in the row; a visitor can appear in several rows."
+            "filters":"Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series).",
+            "visitors":"Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows.",
+            "sessions":"Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary, and a bucket can have visitors but no views.",
+            "timeDimensions":"date (YYYY-MM-DD), week (Monday's date), month (YYYY-MM) and hour (YYYY-MM-DD HH:00 with the UTC offset, so the hour repeated when clocks fall back stays separate) bucket by the site's timezone. The primary dimension decides the order: a time dimension lists rows in time order; any other ranks rows by views here, and by clicks then impressions in search_console_report. date as the primary dimension without a secondaryDimension lists every day of the range, with zeros for days without human events; as a secondaryDimension only days with matching page views appear."
           },
           "evidence":{
             "source":"Slimlytics event store",
             "trafficClass":"human",
-            "eventName":"pageview",
+            "eventName":if series { "pageview for views; all human events for visitors and sessions" } else { "pageview" },
             "dateBoundary":"site-local inclusive dates",
             "freshnessField":"dataThrough"
           }
@@ -6352,11 +6406,17 @@ async fn mcp_search_console_report(
         .ok_or_else(|| ApiError::BadRequest("invalid dimension".into()))?;
     let secondary = mcp_secondary_dimension(SEARCH_CONSOLE_DIMENSIONS, arguments, column)?;
     let filters = mcp_filters(SEARCH_CONSOLE_DIMENSIONS, arguments)?;
+    // Daily rows return the whole range unless limited.
+    let (default_limit, max_limit) = if column.time || secondary.is_some_and(|d| d.time) {
+        (MAX_TIME_ROWS, MAX_TIME_ROWS)
+    } else {
+        (100, 500)
+    };
     let limit = arguments
         .get("limit")
         .and_then(Value::as_i64)
-        .unwrap_or(100)
-        .clamp(1, 500);
+        .unwrap_or(default_limit)
+        .clamp(1, max_limit);
     let mut next = 4;
     let (conditions, binds) = filter_conditions(&filters, &mut next);
     let sql = format!(
@@ -6364,15 +6424,23 @@ async fn mcp_search_console_report(
          CASE WHEN sum(impressions)=0 THEN 0 ELSE sum(clicks)/sum(impressions) END::float8,
          CASE WHEN sum(impressions)=0 THEN 0 ELSE sum(position*impressions)/sum(impressions) END::float8
          FROM search_console_metrics WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3{conditions}
-         GROUP BY 1,2 ORDER BY sum(clicks) DESC,sum(impressions) DESC,1,2 LIMIT ${next}",
+         GROUP BY 1,2 ORDER BY {order} LIMIT ${next}",
         column.sql,
         secondary.map_or("NULL", |dimension| dimension.sql),
+        order = if column.time {
+            "1,sum(clicks) DESC,2"
+        } else {
+            "sum(clicks) DESC,sum(impressions) DESC,1,2"
+        },
     );
-    let rows: Vec<(String, Option<String>, f64, f64, f64, f64)> =
+    // One row past the limit says whether the result was cut short.
+    let mut rows: Vec<(String, Option<String>, f64, f64, f64, f64)> =
         bind_all(sqlx::query_as(&sql).bind(site).bind(from).bind(to), &binds)
-            .bind(limit)
+            .bind(limit + 1)
             .fetch_all(&state.pool)
             .await?;
+    let truncated = rows.len() as i64 > limit;
+    rows.truncate(limit as usize);
     let status = search_report_status(
         state,
         site,
@@ -6399,6 +6467,7 @@ async fn mcp_search_console_report(
       "generatedAt":Utc::now(),"dataThrough":status["lastSyncedAt"],
       "secondaryDimension":secondary.map(|dimension| dimension.name),
       "filters":describe_filters(&filters),
+      "truncated":truncated,
       "rows":rows.into_iter().map(|row| {
         let mut value = json!({
           "value":row.0,"clicks":row.2,"impressions":row.3,"ctr":row.4,"position":row.5

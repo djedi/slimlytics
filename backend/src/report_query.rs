@@ -10,57 +10,103 @@ use serde_json::Value;
 pub struct Dimension {
     pub name: &'static str,
     pub sql: &'static str,
+    /// A time bucket: reports list it in time order rather than by size.
+    pub time: bool,
 }
+
+/// Rows a time series may return: every hour of the longest (366-day) range.
+pub const MAX_TIME_ROWS: i64 = 367 * 25;
 
 /// Event dimensions, in the order tool schemas list them.
 pub const EVENT_DIMENSIONS: &[Dimension] = &[
     Dimension {
         name: "page",
         sql: "path",
+        time: false,
     },
     Dimension {
         name: "referrer",
         sql: "COALESCE(referrer_host,'(direct)')",
+        time: false,
     },
     Dimension {
         name: "country",
         sql: "COALESCE(country_code::text,'unknown')",
+        time: false,
     },
     Dimension {
         name: "region",
         sql: "COALESCE(region,'unknown')",
+        time: false,
     },
     Dimension {
         name: "city",
         sql: "COALESCE(city,'unknown')",
+        time: false,
     },
     Dimension {
         name: "device",
         sql: "COALESCE(device_type,'unknown')",
+        time: false,
     },
     Dimension {
         name: "browser",
         sql: "COALESCE(browser,'unknown')",
+        time: false,
     },
     Dimension {
         name: "os",
         sql: "COALESCE(os,'unknown')",
+        time: false,
     },
     Dimension {
         name: "campaign",
         sql: "COALESCE(utm_campaign,'(none)')",
+        time: false,
     },
     Dimension {
         name: "source",
         sql: "COALESCE(utm_source,referrer_host,'(direct)')",
+        time: false,
     },
     Dimension {
         name: "medium",
         sql: "COALESCE(utm_medium,'(none)')",
+        time: false,
     },
     Dimension {
         name: "content",
         sql: "COALESCE(content_id,'(not set)')",
+        time: false,
+    },
+    // Time buckets in the site's timezone, bound as $4 by every event report.
+    Dimension {
+        name: "date",
+        sql: "to_char(occurred_at AT TIME ZONE $4,'YYYY-MM-DD')",
+        time: true,
+    },
+    Dimension {
+        name: "week",
+        sql: "to_char(date_trunc('week',occurred_at AT TIME ZONE $4),'YYYY-MM-DD')",
+        time: true,
+    },
+    Dimension {
+        name: "month",
+        sql: "to_char(occurred_at AT TIME ZONE $4,'YYYY-MM')",
+        time: true,
+    },
+    Dimension {
+        name: "hour",
+        // With the UTC offset, so the hour that repeats when clocks fall back is two buckets.
+        sql: "to_char(occurred_at AT TIME ZONE $4,'YYYY-MM-DD HH24:00')
+          || CASE WHEN (occurred_at AT TIME ZONE $4) < (occurred_at AT TIME ZONE 'UTC')
+               THEN '-' ELSE '+' END
+          || to_char(abs(extract(epoch FROM (occurred_at AT TIME ZONE $4)
+               - (occurred_at AT TIME ZONE 'UTC')))::int / 3600,'FM00')
+          || ':'
+          || to_char(abs(extract(epoch FROM (occurred_at AT TIME ZONE $4)
+               - (occurred_at AT TIME ZONE 'UTC')))::int % 3600 / 60,'FM00')",
+        time: true,
     },
 ];
 
@@ -69,24 +115,42 @@ pub const SEARCH_CONSOLE_DIMENSIONS: &[Dimension] = &[
     Dimension {
         name: "query",
         sql: "query",
+        time: false,
     },
     Dimension {
         name: "page",
         sql: "page",
+        time: false,
     },
     Dimension {
         name: "country",
         sql: "country",
+        time: false,
     },
     Dimension {
         name: "device",
         sql: "device",
+        time: false,
     },
     Dimension {
         name: "date",
         sql: "metric_date::text",
+        time: true,
     },
 ];
+
+/// The zone name to give PostgreSQL's `AT TIME ZONE` for a site timezone. A few IANA zones
+/// share their name with an abbreviation PostgreSQL resolves first as a fixed offset (CET is
+/// always UTC+1 there, though the zone observes summer time), so those use a region zone
+/// with the same rules.
+pub fn sql_timezone(name: &str) -> &str {
+    match name {
+        "CET" | "MET" => "Europe/Brussels",
+        "EET" => "Europe/Athens",
+        "WET" => "Europe/Lisbon",
+        other => other,
+    }
+}
 
 pub fn find(dimensions: &'static [Dimension], name: &str) -> Option<&'static Dimension> {
     dimensions.iter().find(|dimension| dimension.name == name)
