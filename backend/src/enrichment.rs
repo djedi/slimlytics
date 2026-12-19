@@ -47,6 +47,49 @@ impl GeoIp {
     }
 }
 
+/// An IP-to-ASN database (DB-IP ASN Lite or GeoLite2-ASN) for recognising hosting networks.
+pub struct AsnDb {
+    source: AsnSource,
+}
+
+enum AsnSource {
+    Mmdb(Reader<Vec<u8>>),
+    Fixed(Vec<(IpAddr, u32, String)>),
+}
+
+impl AsnDb {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, maxminddb::MaxMindDbError> {
+        Ok(Self {
+            source: AsnSource::Mmdb(Reader::open_readfile(path)?),
+        })
+    }
+
+    /// A fixed table of addresses and their networks, for tests.
+    pub fn fixed(entries: Vec<(IpAddr, u32, String)>) -> Self {
+        Self {
+            source: AsnSource::Fixed(entries),
+        }
+    }
+
+    /// The autonomous system number and organisation an address belongs to.
+    pub fn lookup(&self, ip: IpAddr) -> Option<(Option<u32>, Option<String>)> {
+        match &self.source {
+            AsnSource::Mmdb(reader) => {
+                let result = reader.lookup(ip).ok()?;
+                let asn = result.decode::<geoip2::Asn>().ok()??;
+                Some((
+                    asn.autonomous_system_number,
+                    asn.autonomous_system_organization.map(str::to_owned),
+                ))
+            }
+            AsnSource::Fixed(entries) => entries
+                .iter()
+                .find(|(address, _, _)| *address == ip)
+                .map(|(_, asn, organization)| (Some(*asn), Some(organization.clone()))),
+        }
+    }
+}
+
 pub fn location_from_headers(headers: &HeaderMap, trust_proxy: bool) -> Option<GeoLocation> {
     if !trust_proxy {
         return None;

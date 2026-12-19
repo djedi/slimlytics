@@ -8,6 +8,7 @@ use axum::{
 };
 use serde_json::{json, Value};
 use slimlytics_backend::bing_webmaster::BingConfig;
+use slimlytics_backend::enrichment::AsnDb;
 use slimlytics_backend::search_console::SearchConsoleConfig;
 use slimlytics_backend::{app, AppState};
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -2573,4 +2574,196 @@ async fn excluded_paths_are_never_collected_and_hostnames_report() {
     .await
     .unwrap();
     assert_eq!(stored, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn likely_automated_traffic_is_split_from_people_and_declared_bots() {
+    let h = harness_with(plain_state, "UTC").await;
+    h.insert(&[
+        Ev {
+            at: "2026-10-07T12:00:00Z",
+            visitor: "person",
+            path: "/",
+            ..Default::default()
+        },
+        Ev {
+            at: "2026-10-07T12:01:00Z",
+            visitor: "person",
+            path: "/pricing/",
+            ..Default::default()
+        },
+    ])
+    .await;
+    // A browser on a hosting network, and a crawler that names itself.
+    sqlx::query(
+        "INSERT INTO events(site_id,occurred_at,visitor_id,session_id,url,path,traffic_class,
+           bot_reason,automation_name,automation_category)
+         VALUES
+           ($1,'2026-10-07T13:00:00Z','dc1','dc1','https://example.com/newsletter/','/newsletter/',
+            'bot','datacenter','Amazon AWS',NULL),
+           ($1,'2026-10-07T13:00:00Z','dc2','dc2','https://example.com/contact/','/contact/',
+            'bot','datacenter','Hetzner',NULL),
+           ($1,'2026-10-07T13:00:00Z','wd','wd','https://example.com/','/',
+            'bot','webdriver',NULL,NULL),
+           ($1,'2026-10-07T13:00:00Z','gb','gb','https://example.com/','/',
+            'bot',NULL,'Googlebot','crawler')",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let range = |extra: Value| {
+        let mut arguments = json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"});
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        arguments
+    };
+    let people = h.call("analytics_summary", range(json!({}))).await;
+    assert_eq!(people["metrics"]["pageViews"]["current"], 2, "{people}");
+    assert_eq!(people["traffic"], "human");
+    let breakdown = &people["trafficBreakdown"];
+    assert_eq!(breakdown["human"]["pageViews"], 2, "{breakdown}");
+    assert_eq!(breakdown["likelyAutomated"]["pageViews"], 3);
+    assert_eq!(breakdown["likelyAutomated"]["visitors"], 3);
+    assert_eq!(breakdown["likelyAutomated"]["byReason"]["datacenter"], 2);
+    assert_eq!(breakdown["likelyAutomated"]["byReason"]["webdriver"], 1);
+    assert_eq!(breakdown["declaredBots"]["pageViews"], 1);
+
+    let suspected = h
+        .call("analytics_summary", range(json!({"traffic":"suspected"})))
+        .await;
+    assert_eq!(
+        suspected["metrics"]["pageViews"]["current"], 5,
+        "{suspected}"
+    );
+    assert_eq!(suspected["evidence"]["trafficClass"], "suspected");
+
+    let classes = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"traffic_class","traffic":"all"})),
+        )
+        .await;
+    let rows: std::collections::BTreeMap<String, i64> = classes["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["views"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(rows["human"], 2, "{classes}");
+    assert_eq!(rows["likely automated"], 3);
+    assert_eq!(rows["declared bot"], 1);
+
+    let automation = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"automation","traffic":"suspected",
+                         "filters":[{"dimension":"traffic_class","op":"eq","value":"likely automated"}]})),
+        )
+        .await;
+    let names: Vec<&str> = automation["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["datacenter: Amazon AWS", "datacenter: Hetzner", "webdriver"],
+        "{automation}"
+    );
+
+    let refused = h
+        .call_raw("analytics_summary", range(json!({"traffic":"bots"})))
+        .await;
+    assert!(refused.to_string().contains("traffic must be"), "{refused}");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn browsers_on_hosting_networks_are_collected_as_likely_automated() {
+    const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+    let h = harness_with(
+        |pool| {
+            plain_state(pool).with_asn(AsnDb::fixed(vec![
+                (
+                    "203.0.113.50".parse().unwrap(),
+                    16509,
+                    "Amazon.com, Inc.".into(),
+                ),
+                (
+                    "203.0.113.51".parse().unwrap(),
+                    13335,
+                    "Cloudflare, Inc.".into(),
+                ),
+                (
+                    "203.0.113.52".parse().unwrap(),
+                    7922,
+                    "Comcast Cable".into(),
+                ),
+            ]))
+        },
+        "UTC",
+    )
+    .await;
+    let (domain, write_key): (String, uuid::Uuid) =
+        sqlx::query_as("SELECT domain,write_key FROM sites WHERE id=$1")
+            .bind(h.site)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    for ip in [
+        "203.0.113.50",
+        "203.0.113.51",
+        "203.0.113.52",
+        "203.0.113.53",
+    ] {
+        let mut request = json_request(
+            "POST",
+            &format!("/api/collect/{write_key}"),
+            None,
+            json!({"name":"pageview","url":format!("https://{domain}/{ip}")}),
+        );
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, format!("https://{domain}").parse().unwrap());
+        request
+            .headers_mut()
+            .insert(header::USER_AGENT, CHROME.parse().unwrap());
+        request.extensions_mut().insert(ConnectInfo(
+            format!("{ip}:443").parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let response = h.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+    let stored: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT path,traffic_class::text,bot_reason,automation_name FROM events
+         WHERE site_id=$1 ORDER BY path",
+    )
+    .bind(h.site)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        vec![
+            (
+                "/203.0.113.50".into(),
+                "bot".into(),
+                Some("datacenter".into()),
+                Some("Amazon AWS".into())
+            ),
+            // A content-delivery relay (iCloud Private Relay and similar) stays human.
+            ("/203.0.113.51".into(), "human".into(), None, None),
+            ("/203.0.113.52".into(), "human".into(), None, None),
+            ("/203.0.113.53".into(), "human".into(), None, None),
+        ]
+    );
 }
