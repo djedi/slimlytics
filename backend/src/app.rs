@@ -6430,7 +6430,7 @@ async fn mcp_analytics_summary(
           "propertyKey":(!property_key.is_empty()).then_some(&property_key),
           "definitions":{
             "filters":"Only events matching every filter are counted, in both periods; sessions, bounce rate and duration are computed from those events. With an entry_page, exit_page, entry_source or entry_channel filter, a session that has a matching page view bounces only if it had one page view in the whole range.",
-            "traffic":"Which traffic the metrics count: human (default), suspected (people plus likely automated traffic) or all (also declared crawlers). trafficBreakdown always shows all three for the same filters: likelyAutomated is traffic a heuristic flagged (datacenter: a cloud or hosting network; webdriver; unparseable-ua; rapid browsing), declaredBots are crawlers that name themselves.",
+            "traffic":"Which traffic the metrics count: human (default), suspected (people plus likely automated traffic) or all (also declared crawlers). trafficBreakdown always shows all three for the same filters (a session filter such as entry_page there considers each session's page views of every class): likelyAutomated is traffic a heuristic flagged (datacenter: a cloud or hosting network; webdriver; unparseable-ua; rapid browsing), declaredBots are crawlers that name themselves.",
             "pageViews":"Page view events in the traffic view (human by default); dimension_report rows for the same dates, filters and stored events sum to it when not truncated.",
             "customEvents":"Events other than page views in the traffic view.",
             "visitor":"Distinct site-scoped rotating visitor identifier among events in the traffic view (human by default).",
@@ -6710,8 +6710,8 @@ async fn mcp_dimension_report(
             "truncated":"True when more rows exist than limit returned. Raise limit (at most 500, or 9175 with a time dimension) or add filters to see more.",
             "secondary":"With secondaryDimension, each row is one pair of values; views and visitors count that pair.",
             "filters":if events { "Only custom events matching every filter are counted." } else { "Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series)." },
-            "visitors":if events { "Distinct visitors with a counted custom event in the row." } else { "Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows." },
-            "sessions":if events { "Distinct sessions with a counted custom event in the row." } else { "Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary (except with an entry_page, exit_page, entry_source or entry_channel filter, whose sessions are taken over the whole requested range), and a bucket can have visitors but no views." },
+            "visitors":if events { "Distinct visitors with a counted custom event in the row." } else { "Distinct visitors with a page view in the row (in a plain time series, with any event), within the traffic view (human by default); a visitor can appear in several rows." },
+            "sessions":if events { "Distinct sessions with a counted custom event in the row." } else { "Distinct sessions with a page view in the row, within the traffic view. In a time series without secondaryDimension, visitors and sessions count every event of the bucket in the traffic view, as analytics_summary does for a day, so a daily bucket matches a one-day summary (except with an entry_page, exit_page, entry_source or entry_channel filter, whose sessions are taken over the whole requested range), and a bucket can have visitors but no views." },
             "events":"With event_name or event_property as the dimension, rows count custom events (events) instead of page views, with their visitors and sessions. event_property groups them by the propertyKey property's value ((not set) when absent).",
             "trafficClass":"traffic_class splits rows into human, likely automated and declared bot (use it with traffic all); automation names the heuristic and the network or crawler, such as datacenter: Amazon AWS.",
             "hostname":"hostname is the page URL's host, for a site served on several hosts; to scope a report to part of the site, filter page with starts_with (for example /blog/) or hostname.",
@@ -6724,7 +6724,7 @@ async fn mcp_dimension_report(
           "evidence":{
             "source":"Slimlytics event store",
             "trafficClass":traffic_name(traffic),
-            "eventName":if events { "custom events (not pageview)" } else if series { "pageview for views; all human events for visitors and sessions" } else { "pageview" },
+            "eventName":if events { "custom events (not pageview)" } else if series { "pageview for views; all events in the traffic view for visitors and sessions" } else { "pageview" },
             "dateBoundary":"site-local inclusive dates",
             "freshnessField":"dataThrough"
           }

@@ -38,7 +38,7 @@ install() {
       return 0
     fi
     url="https://download.db-ip.com/free/dbip-$edition-$month.mmdb.gz"
-    tmp="$(mktemp "$dir/.download.XXXXXX")"
+    tmp="$(mktemp "$dir/.download.XXXXXX")" || { printf 'Could not create a temporary file in %s\n' "$dir" >&2; return 1; }
     trap 'rm -f "$tmp" "$tmp.mmdb"' EXIT
     printf 'Downloading DB-IP %s %s…\n' "$edition" "$month"
     if ! curl --fail --silent --show-error --location --retry 3 --max-time 600 -o "$tmp" "$url"; then
@@ -54,11 +54,15 @@ install() {
       return 1
     fi
     # Every MaxMind-format database ends with this metadata marker; reject anything else.
-    tail -c 131072 "$tmp.mmdb" | LC_ALL=C grep -aq $'\xab\xcd\xefMaxMind.com' \
-      || die "Downloaded file is not a valid MMDB database: $url"
-    if ! { chmod 644 "$tmp.mmdb" && mv -f "$tmp.mmdb" "$target" \
-      && printf '%s\n' "$month" > "$version_file"; }; then
+    if ! tail -c 131072 "$tmp.mmdb" | LC_ALL=C grep -aq $'\xab\xcd\xefMaxMind.com'; then
       rm -f "$tmp" "$tmp.mmdb"
+      printf 'Downloaded file is not a valid MMDB database: %s\n' "$url" >&2
+      return 1
+    fi
+    # Write the version first, so a failure leaves the old database and version together.
+    if ! { chmod 644 "$tmp.mmdb" && printf '%s\n' "$month" > "$version_file.tmp" \
+      && mv -f "$tmp.mmdb" "$target" && mv -f "$version_file.tmp" "$version_file"; }; then
+      rm -f "$tmp" "$tmp.mmdb" "$version_file.tmp"
       printf 'Could not install %s\n' "$target" >&2
       return 1
     fi
