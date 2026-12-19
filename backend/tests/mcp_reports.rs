@@ -1577,3 +1577,158 @@ async fn time_buckets_follow_summer_time_for_zone_names_postgres_reads_as_abbrev
     assert_eq!(report["rows"][0]["value"], "2026-07-02");
     assert_eq!(report["rows"][0]["views"], 1);
 }
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn entry_and_exit_pages_describe_sessions() {
+    let h = harness_with(plain_state, "UTC").await;
+    let pv = |at, session, path, source: Option<&'static str>| Ev {
+        at,
+        visitor: session,
+        session: Some(session),
+        path,
+        utm_source: source,
+        ..Default::default()
+    };
+    h.insert(&[
+        pv("2026-10-07T10:00:00Z", "s1", "/", Some("google")),
+        pv("2026-10-07T10:01:00Z", "s1", "/pricing/", None),
+        pv("2026-10-07T11:00:00Z", "s2", "/blog/", Some("google")),
+        pv("2026-10-07T12:00:00Z", "s3", "/blog/", Some("newsletter")),
+        pv("2026-10-07T12:02:00Z", "s3", "/signup/", None),
+        Ev {
+            name: Some("signup"),
+            ..pv("2026-10-07T12:03:00Z", "s3", "/signup/", None)
+        },
+        // A session from before the range does not set the entry page.
+        pv("2026-10-06T23:59:00Z", "s4", "/old/", None),
+        pv("2026-10-07T00:00:30Z", "s4", "/pricing/", None),
+    ])
+    .await;
+    let range = |extra: Value| {
+        let mut arguments = json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"});
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        arguments
+    };
+    let rows = |report: &Value| -> std::collections::BTreeMap<String, Value> {
+        report["rows"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| (row["value"].as_str().unwrap().to_owned(), row.clone()))
+            .collect()
+    };
+    let entries = h
+        .call("dimension_report", range(json!({"dimension":"entry_page"})))
+        .await;
+    let entry = rows(&entries);
+    assert_eq!(entry["/blog/"]["views"], 3, "{entries}");
+    assert_eq!(entry["/blog/"]["sessions"], 2);
+    assert_eq!(entry["/blog/"]["bounceRate"], 50.0);
+    assert_eq!(entry["/"]["views"], 2);
+    assert_eq!(entry["/"]["bounceRate"], 0.0);
+    assert_eq!(entry["/pricing/"]["sessions"], 1);
+    assert!(!entry.contains_key("/old/"));
+
+    let exits = rows(
+        &h.call("dimension_report", range(json!({"dimension":"exit_page"})))
+            .await,
+    );
+    assert_eq!(exits["/signup/"]["sessions"], 1);
+    assert_eq!(exits["/blog/"]["sessions"], 1);
+    assert_eq!(exits["/pricing/"]["sessions"], 2);
+
+    // Entry page by source, and sessions that landed on /blog/.
+    let by_source = h
+        .call(
+            "dimension_report",
+            range(
+                json!({"dimension":"entry_page","secondaryDimension":"entry_source",
+                         "filters":[{"dimension":"entry_page","op":"eq","value":"/blog/"}]}),
+            ),
+        )
+        .await;
+    let pairs: Vec<(String, String, i64)> = by_source["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["secondary"].as_str().unwrap().to_owned(),
+                row["views"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        pairs,
+        // The newsletter session's later /signup/ view stays with its landing source.
+        vec![
+            ("/blog/".into(), "newsletter".into(), 2),
+            ("/blog/".into(), "google".into(), 1)
+        ],
+        "{by_source}"
+    );
+    let landed = h
+        .call(
+            "analytics_summary",
+            range(json!({"filters":[{"dimension":"entry_page","op":"eq","value":"/blog/"}]})),
+        )
+        .await;
+    assert_eq!(landed["metrics"]["pageViews"]["current"], 3, "{landed}");
+    assert_eq!(landed["metrics"]["sessions"]["current"], 2);
+    assert_eq!(landed["metrics"]["customEvents"]["current"], 1);
+
+    // Bounce counts whole sessions under a session filter, in both tools.
+    let both = json!([{"dimension":"entry_page","op":"eq","value":"/blog/"},
+                      {"dimension":"page","op":"eq","value":"/blog/"}]);
+    let summary = h
+        .call("analytics_summary", range(json!({"filters":both})))
+        .await;
+    assert_eq!(summary["metrics"]["bounceRate"], 50.0, "{summary}");
+    let report = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"entry_page","filters":both})),
+        )
+        .await;
+    assert_eq!(report["rows"][0]["bounceRate"], 50.0, "{report}");
+    // A session that matches only through a custom event is not in the engagement figures:
+    // s5 lands on /blog/ and its only /promo/ event is a custom one.
+    h.insert(&[
+        pv("2026-10-07T13:00:00Z", "s5", "/blog/", None),
+        Ev {
+            name: Some("promo_click"),
+            ..pv("2026-10-07T13:01:00Z", "s5", "/promo/", None)
+        },
+    ])
+    .await;
+    let with_signup = json!([{"dimension":"entry_page","op":"eq","value":"/blog/"},
+                             {"dimension":"page","op":"in","value":["/promo/","/signup/"]}]);
+    let summary = h
+        .call("analytics_summary", range(json!({"filters":with_signup})))
+        .await;
+    let report = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"entry_page","filters":with_signup})),
+        )
+        .await;
+    assert_eq!(summary["metrics"]["bounceRate"], 0.0, "{summary}");
+    assert_eq!(report["rows"][0]["bounceRate"], 0.0, "{report}");
+    let daily = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"date","filters":with_signup})),
+        )
+        .await;
+    assert_eq!(daily["rows"][0]["bounceRate"], 0.0, "{daily}");
+
+    // Plain reports carry no bounce rate.
+    let pages = h
+        .call("dimension_report", range(json!({"dimension":"page"})))
+        .await;
+    assert!(pages["rows"][0].get("bounceRate").is_none(), "{pages}");
+}

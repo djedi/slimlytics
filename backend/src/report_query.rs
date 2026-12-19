@@ -79,6 +79,23 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
         sql: "COALESCE(content_id,'(not set)')",
         time: false,
     },
+    // The first and last page of the event's session within the range: see `is_session`.
+    Dimension {
+        name: "entry_page",
+        sql: "COALESCE(entry_page,'(none)')",
+        time: false,
+    },
+    Dimension {
+        name: "exit_page",
+        sql: "COALESCE(exit_page,'(none)')",
+        time: false,
+    },
+    // The source of the session's first page view: where the visit came from.
+    Dimension {
+        name: "entry_source",
+        sql: "COALESCE(entry_source,'(none)')",
+        time: false,
+    },
     // Time buckets in the site's timezone, bound as $4 by every event report.
     Dimension {
         name: "date",
@@ -150,6 +167,12 @@ pub fn sql_timezone(name: &str) -> &str {
         "WET" => "Europe/Lisbon",
         other => other,
     }
+}
+
+/// Whether a dimension describes the event's session (its entry or exit page), which a
+/// report computes by joining each session's page views in the range.
+pub fn is_session(dimension: &Dimension) -> bool {
+    matches!(dimension.name, "entry_page" | "exit_page" | "entry_source")
 }
 
 pub fn find(dimensions: &'static [Dimension], name: &str) -> Option<&'static Dimension> {
