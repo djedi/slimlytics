@@ -208,7 +208,7 @@ pub struct ProbeResponse {
 
 pub struct PageProbe<'a> {
     pub site: &'a Site,
-    pub analytics_origin: &'a str,
+
     pub final_url: &'a Url,
     pub html: &'a str,
     pub csp_header: Option<&'a str>,
@@ -419,7 +419,7 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
         .and_then(|href| probe.final_url.join(href).ok())
         .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
         .unwrap_or_else(|| probe.final_url.clone());
-    let analytics = Url::parse(probe.analytics_origin).unwrap_or_else(|_| page_origin.clone());
+
     let mut found = Vec::new();
     for tag in tags {
         if tag.attr("type").is_some_and(|value| {
@@ -440,7 +440,8 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
                     kind: TrackerKind::Inline,
                     tag,
                     script_origin: page_origin.clone(),
-                    connect_origin: analytics.clone(),
+                    // Inline code can compute its endpoint; never infer it for CSP.
+                    connect_origin: page_origin.clone(),
                     key: None,
                 });
             }
@@ -685,6 +686,7 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
     });
     let mut script_blocked = false;
     let mut connect_blocked = false;
+    let mut unknown_endpoint = false;
     let mut nonce_needed = false;
     for policy in &policies {
         {
@@ -722,10 +724,17 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
             }
         }
         if let Some(sources) = directive(policy, &["connect-src", "default-src"]) {
+            if tracker.kind == TrackerKind::Inline {
+                unknown_endpoint = true;
+                continue;
+            }
             connect_blocked |= !sources
                 .iter()
                 .any(|source| source_allows(source, &tracker.connect_origin, &page));
         }
+    }
+    if !script_blocked && unknown_endpoint {
+        return check("csp", CheckStatus::Warn, "Cannot verify the inline tracker's collection endpoint without running JavaScript.", Some("Inspect the actual request in the browser Network panel and compare its URL with connect-src or default-src.".into()));
     }
     if !script_blocked && !connect_blocked {
         return check(
@@ -1358,7 +1367,7 @@ mod tests {
         fn run(&self) -> Vec<InstallCheck> {
             diagnose_page(&PageProbe {
                 site: &self.site,
-                analytics_origin: ANALYTICS,
+
                 final_url: &self.url,
                 html: &self.html,
                 csp_header: self.csp.as_deref(),
@@ -1517,6 +1526,14 @@ mod tests {
     }
 
     // ---- page diagnosis ----
+
+    #[test]
+    fn inline_endpoint_is_not_assumed_to_be_the_analytics_host() {
+        let mut page =
+            Page::new("<script nonce='ok'>Slimlytics.init({endpoint:'/local'})</script>");
+        page.csp = Some("script-src 'nonce-ok'; connect-src 'self'".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Warn);
+    }
 
     #[test]
     fn sandbox_headers_override_wildcards_but_meta_sandbox_is_ignored() {

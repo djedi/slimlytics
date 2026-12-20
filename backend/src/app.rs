@@ -1909,7 +1909,7 @@ async fn installation_check(
     );
     let checks = tracking_setup::diagnose_page(&tracking_setup::PageProbe {
         site: &site,
-        analytics_origin: &state.public_url,
+
         final_url: &page.final_url,
         html: &page.body,
         csp_header: page.csp.as_deref(),
