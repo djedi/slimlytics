@@ -333,6 +333,13 @@ jobs:
         run: |
           echo /opt/homebrew/bin >> "$GITHUB_PATH"
           echo /usr/local/bin >> "$GITHUB_PATH"
+      - name: Verify deployment rollback safety locally
+        timeout-minutes: 5
+        run: |
+          bash -n scripts/deploy-production.sh
+          bash -n scripts/rollback-drill.sh
+          python3 -I scripts/release_compat_test.py -v
+          make rollback-drill
       - name: Download the exact Linux artifact from this run
         if: needs.artifacts.outputs.bundle != ''
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
