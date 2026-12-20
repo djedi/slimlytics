@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
-.PHONY: help setup env tracker test test-backend test-cli test-frontend test-tracker check build up open dev dev-logs sync-account geoip probe-drill down logs clean deploy
+.PHONY: help setup env tracker test test-backend test-cli test-frontend test-tracker check build up open dev dev-logs sync-account geoip probe-drill rollback-drill down logs clean deploy
 
 help:
 	@printf '%s\n' \
@@ -18,6 +18,7 @@ help:
 	  'make sync-account   Copy the SYNC_EMAIL account from a remote deployment into local Docker' \
 	  'make geoip          Download the free DB-IP City and ASN Lite databases (locations, hosting networks)' \
 	  'make probe-drill    Prove the external availability probe alerts and recovers (local only)' \
+	  'make rollback-drill Prove failed deploys roll back only to compatible known-good releases (local only)' \
 	  'make down           Stop the Docker stack' \
 	  'make logs           Follow Docker logs'
 
@@ -38,6 +39,7 @@ tracker:
 test: test-backend test-cli test-tracker test-frontend
 	node --test scripts/server-log-forwarder.test.mjs scripts/availability-probe.test.mjs
 	python3 .github/scripts/local_pr_review_test.py -v
+	python3 -I scripts/release_compat_test.py -v
 
 test-backend:
 	cargo test --manifest-path backend/Cargo.toml --all-targets
@@ -58,6 +60,7 @@ check:
 	cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings
 	sh -n scripts/install-cli.sh
 	bash -n scripts/deploy-production.sh
+	bash -n scripts/rollback-drill.sh
 	bash -n scripts/build-prebuilt.sh
 	node --check scripts/server-log-forwarder.mjs
 	node --check scripts/availability-probe.mjs
@@ -107,6 +110,9 @@ geoip:
 
 probe-drill:
 	node scripts/availability-probe.mjs --drill
+
+rollback-drill:
+	bash scripts/rollback-drill.sh
 
 down:
 	docker compose down
