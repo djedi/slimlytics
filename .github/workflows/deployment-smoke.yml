@@ -1,0 +1,53 @@
+name: Deployment smoke
+
+# Authenticated smoke check of a deployed Slimlytics, run on demand after a deploy
+# (scripts/deploy-production.sh prints the command). See docs/E2E.md#deployment-smoke-checks.
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full git commit id the deployment must report on /health
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deployment-smoke
+  cancel-in-progress: false
+
+jobs:
+  smoke:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    # Fixture credentials live only in this environment: a synthetic non-admin account that can view
+    # one *.example.test site. Never store real customer or admin credentials here.
+    environment: deployment-smoke
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install locked Playwright and Chromium
+        working-directory: frontend/e2e
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx playwright install --with-deps --only-shell chromium
+      # Missing environment configuration fails here with the variable names, before any browser.
+      - name: Smoke the deployment
+        env:
+          SMOKE_BASE_URL: ${{ vars.SMOKE_BASE_URL }}
+          SMOKE_SITE_ID: ${{ vars.SMOKE_SITE_ID }}
+          SMOKE_EMAIL: ${{ secrets.SMOKE_EMAIL }}
+          SMOKE_PASSWORD: ${{ secrets.SMOKE_PASSWORD }}
+          SMOKE_EXPECTED_REVISION: ${{ inputs.revision }}
+        run: bash ./scripts/smoke-deployment.sh --reporter=./reporter.ts
+      - name: Keep sanitized browser diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deployment-smoke-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: frontend/e2e/test-results/**/diagnostics.json
+          if-no-files-found: warn
+          retention-days: 7

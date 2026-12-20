@@ -148,7 +148,14 @@ async fn main() -> Result<()> {
         .with_trust_proxy(trust_proxy)
         .with_public_url(
             &env::var("SLIMLYTICS_BASE_URL").unwrap_or_else(|_| "http://localhost:8080".into()),
-        )?;
+        )?
+        .with_revision(
+            env::var("SLIMLYTICS_REVISION")
+                .ok()
+                .filter(|value| !value.is_empty())
+                .as_deref(),
+        )
+        .context("SLIMLYTICS_REVISION must be a full git commit id")?;
     if let Some(path) = env::var("GEOIP_DATABASE_PATH")
         .ok()
         .filter(|value| !value.trim().is_empty())

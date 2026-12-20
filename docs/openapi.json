@@ -7364,6 +7364,14 @@
             "examples": [
               "ok"
             ]
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Full git commit id of the running release (SLIMLYTICS_REVISION); null when not configured.",
+            "pattern": "^([0-9a-f]{40}|[0-9a-f]{64})$"
           }
         }
       },

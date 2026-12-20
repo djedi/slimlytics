@@ -150,6 +150,8 @@ pub struct AppState {
     /// Previous-period distinct visitors per (site, period start, period end). Those periods
     /// have ended, so the all-sites dashboard reuses them instead of rescanning raw events.
     previous_visitors: Arc<DashMap<PreviousPeriodKey, (Instant, i64)>>,
+    /// Full git commit id of the running release, reported by `/health` for deployment smoke checks.
+    revision: Option<Arc<String>>,
 }
 impl AppState {
     pub fn new(pool: PgPool, jwt_secret: String, identity_secret: Vec<u8>) -> Self {
@@ -175,6 +177,7 @@ impl AppState {
             billing: None,
             http: reqwest::Client::new(),
             previous_visitors: Arc::new(DashMap::new()),
+            revision: None,
         }
     }
     fn subscribe_site(&self, site: Uuid) -> broadcast::Receiver<StreamMessage> {
@@ -252,6 +255,26 @@ impl AppState {
             ));
         }
         self.public_url = Arc::new(url.as_str().trim_end_matches('/').into());
+        Ok(self)
+    }
+    /// Accepts only a full lowercase git commit id (SHA-1 or SHA-256), so `/health` never
+    /// reports a branch name or an abbreviated, ambiguous id.
+    pub fn with_revision(mut self, value: Option<&str>) -> Result<Self, ApiError> {
+        self.revision = match value {
+            None => None,
+            Some(v)
+                if matches!(v.len(), 40 | 64)
+                    && v.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) =>
+            {
+                Some(Arc::new(v.to_owned()))
+            }
+            Some(_) => {
+                return Err(ApiError::BadRequest(
+                    "revision must be a full lowercase git commit id".into(),
+                ))
+            }
+        };
         Ok(self)
     }
     pub fn with_internal_ips(mut self, ips: Vec<IpAddr>) -> Self {
@@ -715,8 +738,12 @@ pub fn app(state: AppState) -> Router {
         .layer(TraceLayer::new_for_http())
         .with_state(state)
 }
-async fn health() -> impl IntoResponse {
-    (StatusCode::OK, Json(json!({"status":"ok"})))
+async fn health(State(state): State<AppState>) -> impl IntoResponse {
+    let revision = state.revision.as_deref().map(String::as_str);
+    (
+        StatusCode::OK,
+        Json(json!({"status":"ok","revision":revision})),
+    )
 }
 
 const OPENAPI_JSON: &str = include_str!("../../docs/openapi.json");

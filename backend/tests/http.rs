@@ -26,6 +26,39 @@ async fn liveness_does_not_depend_on_database() {
     assert_eq!(response.status(), 200);
 }
 
+async fn health_json(state: AppState) -> serde_json::Value {
+    let response = app(state)
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap()).unwrap()
+}
+
+#[tokio::test]
+async fn health_reports_the_deployed_revision_for_smoke_checks() {
+    let revision = "0123456789abcdef0123456789abcdef01234567";
+    let body = health_json(state().with_revision(Some(revision)).unwrap()).await;
+    assert_eq!(body["status"], "ok");
+    assert_eq!(body["revision"], revision);
+    // Without a configured revision the field is null, never a guess.
+    assert!(health_json(state()).await["revision"].is_null());
+}
+
+#[tokio::test]
+async fn revision_must_be_a_git_commit_id() {
+    for bad in [
+        "",
+        "main",
+        "0123456",
+        "../etc",
+        "0123456789ABCDEF0123456789abcdef01234567",
+    ] {
+        assert!(state().with_revision(Some(bad)).is_err(), "{bad:?}");
+    }
+    assert!(state().with_revision(None).is_ok());
+}
+
 #[tokio::test]
 async fn protected_routes_require_bearer_token() {
     let response = app(state())
