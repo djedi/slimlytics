@@ -1057,6 +1057,12 @@ pub fn diagnose_page(probe: &PageProbe<'_>) -> Vec<InstallCheck> {
         .map(|(_, framework)| *framework);
     checks.push(match (framework, primary) {
         (_, None) | (None, _) => check("spa", CheckStatus::Skip, "No tracker or client-side router detected.", None),
+        (Some(framework), Some(tracker)) if tracker.kind == TrackerKind::Inline => check(
+            "spa",
+            CheckStatus::Warn,
+            format!("{framework} detected. Static inspection cannot verify inline navigation tracking."),
+            Some("Navigate between routes and verify one page view per change. If autoTrack is false, call Slimlytics.page() after each navigation or enable automatic tracking.".into()),
+        ),
         (Some(framework), Some(tracker))
             if tracker.tag.attr("data-auto-track").is_some_and(|value| value.eq_ignore_ascii_case("false")) =>
         {
@@ -1857,6 +1863,17 @@ mod tests {
         let mut page = Page::first_party(" nonce=\"r4nd0m\"");
         page.csp = Some("script-src 'nonce-r4nd0m' 'strict-dynamic'; connect-src 'self'".into());
         assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn inline_spa_options_are_not_assumed_to_enable_navigation() {
+        let page = Page::new(
+            "<div id='__NEXT_DATA__'></div><script>Slimlytics.init({autoTrack:false})</script>",
+        );
+        let checks = page.run();
+        let spa = check(&checks, "spa");
+        assert_eq!(spa.status, CheckStatus::Warn);
+        assert!(spa.remedy.as_deref().unwrap().contains("autoTrack"));
     }
 
     #[test]
