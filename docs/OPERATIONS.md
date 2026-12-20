@@ -7,6 +7,21 @@
 
 Monitor readiness and alert when collection stops receiving events for an expected active site.
 
+### Dashboard states (All sites)
+
+The `/app` dashboard never treats a failed request as an empty workspace:
+
+| What you see | Meaning | What to do |
+| --- | --- | --- |
+| Grey skeleton cards | The site list is still loading. | Wait. |
+| "We couldn’t load your sites: …" with **Retry** | The API or network failed (e.g. #131's `Illegal invocation`). | Click **Retry**; the page also retries on its 15-second refresh and on focus, so it recovers without a reload. |
+| The same alert plus "Showing data from <time>" | The last successful list for the **same account, date range and traffic view** is shown. It is kept in memory only, never in browser storage, and dropped on sign-out or session expiry. | Retry when the API is back. |
+| "Your session expired" with **Sign in again** | The API returned 401 after a token refresh. No cached data is shown. | Sign in. |
+| "No sites yet" onboarding | The API answered successfully with zero sites. | Add a site. |
+| "No visits recorded on any site in this period" | Sites exist and their stats loaded, but none had traffic: usually the tracker isn't installed. | Follow [tracking setup](/docs#tracking-setup). |
+
+A deep link (`/app/{siteId}`) whose site list failed shows the failure instead of "site not found" and opens the site once a retry succeeds.
+
 ## Backups
 
 Run:

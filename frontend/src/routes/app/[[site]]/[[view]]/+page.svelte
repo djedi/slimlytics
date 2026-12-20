@@ -74,6 +74,14 @@
     type Site,
     type Visitor
   } from '#lib/api.ts';
+  import { ApiError, tokenSubject } from '#lib/api.ts';
+  import {
+    WorkspaceSnapshots,
+    isSessionExpired,
+    needsTrackingWarning,
+    workspaceStatus
+  } from '#lib/workspace-state.ts';
+  import WorkspaceState from '#lib/components/WorkspaceState.svelte';
   import { applyTheme, compactNumber, duration, flagEmoji, formatRate, ignoreVisitsLinks, portfolioTotals, sparklinePoints, type Theme } from '#lib/ui.ts';
   import {
     DEFAULT_RANGE,
@@ -121,6 +129,12 @@
   const api = new ApiClient(apiBase, fetch, demo);
   // An expired or revoked session must clear the stored token, or /login would bounce straight back here.
   api.onUnauthorized = () => {
+    // Never fall back to onboarding or another account's cached sites while signing in again.
+    sessionExpired = true;
+    sitesRequest++;
+    sites = [];
+    site = null;
+    snapshots.clear();
     api.forgetSession();
     source?.close();
     void goto('/login');
@@ -153,6 +167,24 @@
   let range = $state<DateRange>(DEFAULT_RANGE);
   let loading = $state(false);
   let error = $state('');
+  // The All sites page distinguishes loading, failure, expiry, and a genuinely empty workspace.
+  let sessionExpired = $state(false);
+  // When the sites on screen after a failed load were fetched (same account and query only).
+  let staleAt = $state<Date | null>(null);
+  // The last site-list load failed; a later successful background refresh clears its error.
+  let sitesFailed = $state(false);
+  const snapshots = new WorkspaceSnapshots();
+  const currentAccount = () => (demo ? 'demo' : tokenSubject(api.accessToken));
+  const workspace = $derived(
+    workspaceStatus({
+      loading,
+      loaded: sitesLoaded,
+      // Other notices (an unknown site link, a failed export) don't make the site list a failure.
+      error: sitesFailed ? error || 'Could not load sites.' : '',
+      sites,
+      expired: sessionExpired
+    })
+  );
   let menuOpen = $state(false);
   let overview = $state<Overview | null>(null);
   let report = $state<ReportRow[]>([]);
@@ -298,6 +330,7 @@
       return;
     }
     if (demo) api.setToken('demo');
+    range = rangeParam;
     ready = true;
     void loadSites();
     if (!demo)
@@ -313,14 +346,14 @@
     // while its EventSource is connected, and focus+visibilitychange bursts are coalesced.
     const refresh = (fromVisibility = false) => {
       clock = new Date();
-      if (document.visibilityState !== 'visible' || loading || summariesPending) return;
+      if (!ready || sessionExpired || document.visibilityState !== 'visible' || loading || summariesPending) return;
       const nowMs = Date.now();
       if (fromVisibility && nowMs - lastRefreshAt < 4_000) return;
       if (!site) {
         if (!quietRefreshing) {
           lastRefreshAt = nowMs;
           quietRefreshing = true;
-          void refreshSitesQuietly()
+          void (sitesFailed ? loadSites() : refreshSitesQuietly())
             .catch(() => {})
             .finally(() => (quietRefreshing = false));
         }
@@ -358,12 +391,20 @@
     };
     const interval = window.setInterval(() => refresh(false), 15_000);
     const onFocus = () => refresh(true);
+    const onStorage = () => {
+      if (demo || !ready || sessionExpired) return;
+      const stored = browserSession.load().token;
+      if (stored !== api.accessToken && (!currentAccount() || tokenSubject(stored) !== currentAccount()))
+        api.onUnauthorized?.();
+    };
+    window.addEventListener('storage', onStorage);
     window.addEventListener('focus', onFocus);
     document.addEventListener('visibilitychange', onFocus);
     return () => {
       closeSpyStream();
       window.clearInterval(interval);
       window.removeEventListener('focus', onFocus);
+      window.removeEventListener('storage', onStorage);
       document.removeEventListener('visibilitychange', onFocus);
     };
   });
@@ -391,7 +432,8 @@
   }) {
     range = nextRange;
     menuOpen = false;
-    error = routeNotice;
+    // Keep a site-list failure visible; it is cleared only by a successful load.
+    error = sitesFailed ? error : routeNotice;
     routeNotice = '';
     if (!siteId && (page.url.searchParams.has('code') || page.url.searchParams.has('error'))) {
       if (await finishBingOAuth()) return;
@@ -406,12 +448,19 @@
       // A site load still in flight no longer owns the spinner or the error banner.
       viewLoads++;
       latestViewWindow = '';
-      if (sitesRange !== dataKey(range)) await loadSites();
+      if (sitesRange !== dataKey(range) && !sessionExpired) await loadSites();
       else loading = false;
       return;
     }
     const next = sites.find((item) => item.id === siteId);
     const nextView = parseView(segment);
+    if (!next && sitesFailed) {
+      // The list didn't load, so the site may well exist: show the failure and retry, not "not found".
+      site = null;
+      view = 'rollup';
+      error = error || 'Could not load sites.';
+      return;
+    }
     if (!next) {
       routeNotice = 'That site was not found in your workspace.';
       return void goto(appHref(null, null, range), { replaceState: true });
@@ -444,6 +493,9 @@
   }
 
   async function logout() {
+    sitesRequest++;
+    snapshots.clear();
+    ready = false;
     source?.close();
     await api.logout();
     void goto('/');
@@ -502,9 +554,24 @@
     }
   }
 
+  function failSites(reason: unknown, key: string) {
+    if (isSessionExpired(reason)) sessionExpired = true;
+    if (sessionExpired || (reason instanceof ApiError && reason.status === 403)) snapshots.clear();
+    sitesFailed = true;
+    error = reason instanceof Error ? reason.message : 'Could not load sites.';
+    summariesPending = false;
+    const stale = snapshots.recall(currentAccount(), key);
+    sites = stale?.sites ?? [];
+    staleAt = stale?.at ?? null;
+    sitesRange = key;
+  }
+
   async function loadSites() {
+    // Back navigation must supersede a pending load even when returning to the last completed range.
+    sitesRange = null;
     loading = true;
     error = '';
+    const recovering = sitesFailed;
     void loadBilling().then(() => {
       if (page.url.searchParams.get('billing') === 'success') void confirmCheckout();
     });
@@ -516,11 +583,18 @@
     // single site skip the heavy multi-site aggregation so the site's own view loads faster.
     const listed = api.sites();
     const summaries = isDeepLink ? null : api.siteSummaries(requested, listed, traffic);
+    let listedAt: Date;
     summaries?.catch(() => {});
     try {
       const loaded = await listed;
       if (request !== sitesRequest) return;
+      // Never restore sites missing from a newer, authoritative list.
+      snapshots.clear();
       sites = loaded.map((item) => ({ ...item, overview: undefined }));
+      listedAt = new Date();
+      snapshots.remember(currentAccount(), requestedKey, sites, listedAt);
+      staleAt = null;
+      sitesFailed = false;
       if (summaries) {
         // The stats for this range are on their way; returning to All sites must not reload them.
         sitesRange = requestedKey;
@@ -530,10 +604,7 @@
         summariesPending = false;
       }
     } catch (reason) {
-      if (request === sitesRequest) {
-        error = reason instanceof Error ? reason.message : 'Could not load sites.';
-        summariesPending = false;
-      }
+      if (request === sitesRequest) failSites(reason, requestedKey);
       return;
     } finally {
       if (request === sitesRequest) {
@@ -541,12 +612,16 @@
         sitesLoaded = true;
       }
     }
+    // Retrying a deep link whose first list load failed: open the requested site now.
+    if (recovering && page.params.site && !site)
+      void applyRoute({ siteId: page.params.site, segment: page.params.view, nextRange: range });
     if (!summaries) return;
     try {
       const overviews = await summaries;
       if (request !== sitesRequest) return;
       // Apply to the current list: sites added or edited while the stats loaded must survive.
       sites = applySummaries(sites, overviews);
+      snapshots.remember(currentAccount(), requestedKey, sites, listedAt);
     } catch {
       // Cards without an overview show as unavailable; the periodic refresh retries.
     } finally {
@@ -560,6 +635,10 @@
   let sitesRequest = 0;
   // Counts local site edits so a background refresh fetched before one cannot undo it.
   let sitesEdits = 0;
+  function invalidateSnapshot() {
+    sitesEdits++;
+    snapshots.clear();
+  }
   // A background refresh is in flight; later ticks wait rather than superseding it forever.
   let quietRefreshing = false;
   let quietViewRefreshing = false;
@@ -587,11 +666,22 @@
     const request = ++sitesRequest;
     const edits = sitesEdits;
     const listed = api.sites();
-    const [loaded, overviews] = await Promise.all([listed, api.siteSummaries(requested, listed, traffic)]);
+    const loaded = await listed.catch((reason) => {
+      if (request === sitesRequest && edits === sitesEdits && !site) failSites(reason, requestedKey);
+      return null;
+    });
+    if (!loaded || request !== sitesRequest || edits !== sitesEdits || site) return;
+    // A successful list can revoke access even if the summary endpoint is down.
+    const overviews = await api.siteSummaries(requested, loaded, traffic).catch(() => new Map<string, SiteOverview>());
     // A site added or edited meanwhile is newer than this snapshot; the next tick picks it up.
-    if (request !== sitesRequest || edits !== sitesEdits) return;
+    if (request !== sitesRequest || edits !== sitesEdits || site) return;
     sites = applySummaries(loaded, overviews);
     sitesRange = requestedKey;
+    snapshots.remember(currentAccount(), requestedKey, sites);
+    // A background refresh that succeeds also recovers from an earlier failure.
+    if (sitesFailed && !site) error = '';
+    sitesFailed = false;
+    staleAt = null;
   }
   let viewLoads = 0;
   async function loadView() {
@@ -899,7 +989,7 @@
     const updated = await api.updateAntiAdblock(site.id, settings);
     const next = { ...updated, overview: site.overview };
     site = next;
-    sitesEdits++;
+    invalidateSnapshot();
     sites = sites.map((item) => (item.id === next.id ? { ...next, overview: item.overview } : item));
   }
   async function saveSiteIcon(settings: SiteIconSettings) {
@@ -907,7 +997,7 @@
     const updated = await api.updateSiteIcon(site.id, settings);
     // The user may have switched sites while the favicon was fetched: only replace the active
     // site if it is still the one saved.
-    sitesEdits++;
+    invalidateSnapshot();
     sites = sites.map((item) => (item.id === updated.id ? { ...updated, overview: item.overview } : item));
     if (site?.id === updated.id) site = { ...updated, overview: site.overview };
   }
@@ -915,7 +1005,7 @@
     if (!site) return;
     const updated = await api.updateExcludedPaths(site.id, paths);
     // Merge only this setting, so a slower save of another setting cannot undo it.
-    sitesEdits++;
+    invalidateSnapshot();
     sites = sites.map((item) => (item.id === updated.id ? { ...item, excludedPaths: updated.excludedPaths } : item));
     if (site?.id === updated.id) site = { ...site, excludedPaths: updated.excludedPaths };
   }
@@ -923,7 +1013,7 @@
     if (!site) return;
     const updated = await api.updateInternalDomains(site.id, domains);
     // Merge only this setting, so a slower save of another setting cannot undo it.
-    sitesEdits++;
+    invalidateSnapshot();
     sites = sites.map((item) => (item.id === updated.id ? { ...item, internalDomains: updated.internalDomains } : item));
     if (site?.id === updated.id) site = { ...site, internalDomains: updated.internalDomains };
   }
@@ -1330,7 +1420,7 @@
     if (!site || !confirm('Rotate the server ingestion key? Existing log shippers will stop working.')) return;
     const result = await api.rotateServerKey(site.id);
     site = { ...site, serverWriteKey: result.serverWriteKey };
-    sitesEdits++;
+    invalidateSnapshot();
     sites = sites.map((item) => item.id === site?.id ? { ...item, serverWriteKey: result.serverWriteKey } : item);
   }
   async function addGoal() {
@@ -1354,7 +1444,7 @@
         allowedOrigins: [origin]
       });
       const overview = await api.overview(created.id, range);
-      sitesEdits++;
+      invalidateSnapshot();
       // A background refresh may already have listed it.
       sites = [...sites.filter((item) => item.id !== created.id), { ...created, overview }];
       void refreshBillingQuietly();
@@ -1495,7 +1585,7 @@
           <a class="avatar" href="/account" aria-label="Account">{initials || 'ME'}</a>
         </div>
       </header>
-      {#if error}
+      {#if error && (site || !sitesFailed) && !sessionExpired}
         <div class="alert page-alert" role="alert">
           <span>{error}</span><button onclick={() => void (site ? loadView() : loadSites())}>Retry</button>
         </div>
@@ -1505,9 +1595,14 @@
           <span><strong>Not just people.</strong> {TRAFFIC_VIEW_NOTICE[traffic]}</span><button onclick={() => changeTraffic('human')}>Show people only</button>
         </div>
       {/if}
-      {#if loading}
+      {#if !site && workspace !== 'ready' && workspace !== 'empty' && !(workspace === 'error' && staleAt)}
+        <WorkspaceState status={workspace} {error} onretry={() => void loadSites()} onadd={() => (newSite = true)} />
+      {:else if loading && site}
         <div class="loading" role="status"><span></span><p>Loading analytics…</p></div>
       {:else if !site}
+        {#if workspace === 'error' && staleAt}
+          <WorkspaceState status="error" {error} {staleAt} onretry={() => void loadSites()} onadd={() => (newSite = true)} />
+        {/if}
         <section class="page-head">
           <div>
             <p class="eyebrow">Portfolio pulse</p>
@@ -1549,7 +1644,17 @@
             <p class="rollup-note" role="status">
               Totals exclude {unavailableSites}
               {unavailableSites === 1 ? 'site whose stats' : 'sites whose stats'} couldn’t load.
+              {#if !sitesFailed}<button onclick={() => void loadSites()}>Retry</button>{/if}
             </p>
+          {/if}
+          {#if !sitesFailed}
+            <WorkspaceState
+              status="ready"
+              {error}
+              trackingWarning={needsTrackingWarning(sites, summariesPending)}
+              onretry={() => void loadSites()}
+              onadd={() => (newSite = true)}
+            />
           {/if}
           <div class="rollup-toolbar">
             <h3>Sites</h3>
@@ -1571,14 +1676,8 @@
               <small>Start measuring another property</small>
             </button>
           </div>
-        {:else}
-          <div class="empty large">
-            <Globe2 size={34} /><h2>No sites yet</h2>
-            <p>Add your first website to begin measuring private, useful analytics.</p>
-            <button class="primary" onclick={() => (newSite = true)}
-              ><Plus />Add your first site</button
-            >
-          </div>
+        {:else if workspace === 'empty'}
+          <WorkspaceState status="empty" {error} onretry={() => void loadSites()} onadd={() => (newSite = true)} />
         {/if}
         {#if newSite}
           <div class="modal-backdrop" role="presentation"
