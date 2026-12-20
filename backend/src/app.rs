@@ -6,6 +6,8 @@ mod admin_routes;
 mod billing_routes;
 #[path = "mcp_oauth.rs"]
 mod mcp_oauth;
+#[path = "app/portfolio.rs"]
+mod portfolio_routes;
 #[path = "tracking_setup.rs"]
 mod tracking_setup;
 use crate::{
@@ -541,6 +543,7 @@ pub fn app(state: AppState) -> Router {
         .merge(billing_routes::routes())
         .merge(account_security::routes())
         .merge(admin_routes::routes())
+        .merge(portfolio_routes::routes())
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/api/openapi.json", get(openapi_document))

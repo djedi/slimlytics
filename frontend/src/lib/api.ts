@@ -1,5 +1,6 @@
 import { DEFAULT_RANGE, periodDates, periodDays, type DateRange, type Period } from './app-routes';
 import { trafficQuery, type TrafficView } from './traffic-view';
+import { EMPTY_PORTFOLIO, type Portfolio, type PortfolioGroup } from './portfolio';
 
 export interface TrendPoint { date: string; visitors: number; pageViews: number }
 /** One local hour of a single-day range; the counts are null for hours that have not started yet. */
@@ -546,6 +547,12 @@ export class ApiClient {
     return this.request<InstallationReport>(`/sites/${id}/installation-check`, { method: 'POST', body: JSON.stringify(path ? { path } : {}) });
   }
   deleteSite(id: string) { return this.request<void>(`/sites/${id}`, { method: 'DELETE' }, () => undefined); }
+  /** The caller's own pins and groups; never shared with other members of a site. */
+  portfolio() { return this.request<Portfolio>('/portfolio', {}, () => structuredClone(EMPTY_PORTFOLIO)); }
+  setFavorite(siteId: string, pinned: boolean) { return this.request<void>(`/sites/${siteId}/favorite`, { method: pinned ? 'PUT' : 'DELETE' }, () => undefined); }
+  createPortfolioGroup(name: string, siteIds: string[]) { return this.request<PortfolioGroup>('/portfolios', { method: 'POST', body: JSON.stringify({ name, siteIds }) }); }
+  updatePortfolioGroup(id: string, changes: { name?: string; siteIds?: string[] }) { return this.request<PortfolioGroup>(`/portfolios/${id}`, { method: 'PATCH', body: JSON.stringify(changes) }); }
+  deletePortfolioGroup(id: string) { return this.request<void>(`/portfolios/${id}`, { method: 'DELETE' }); }
   /** `traffic` widens the counts beyond people; only the overview, summaries, and dimension reports accept it. */
   async overview(id: string, range: DateRange = DEFAULT_RANGE, traffic: TrafficView = 'human'): Promise<Overview> {
     const wire = await this.request<WireOverview>(`/sites/${id}/overview?${dateQuery(range.period, this.zone(id))}&compare=${range.compare}${trafficQuery(traffic)}`, {}, () => ({

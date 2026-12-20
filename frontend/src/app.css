@@ -23,9 +23,19 @@
 .portfolio-summary strong .of{color:var(--muted);font-size:18px;font-weight:700}
 .portfolio-summary small{color:var(--muted);font-size:12px}
 .portfolio-summary .change{align-self:flex-start}
-.rollup-toolbar{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
+.rollup-toolbar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:12px;margin-bottom:14px}
 .rollup-toolbar h3{margin:0;font:700 15px var(--display)}
 .sort-picker{display:inline-flex;align-items:center;gap:8px;color:var(--muted);font-size:12px}
+.portfolio-controls select{max-width:min(42vw,22rem)}
+.portfolio-controls{display:flex;max-width:100%;align-items:center;gap:8px;margin-left:auto;flex-wrap:wrap}
+.portfolio-controls .secondary{display:inline-flex;align-items:center;gap:6px;height:34px}
+.portfolio-editor{order:1;flex:1 0 100%;box-sizing:border-box;min-width:0;overflow-wrap:anywhere;display:grid;gap:12px;margin:0 0 14px;padding:14px;border:1px solid var(--line);border-radius:10px;background:var(--surface)}
+.portfolio-editor fieldset{display:grid;gap:6px;max-height:240px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.portfolio-site{display:flex;align-items:center;gap:8px;font-size:13px}
+.portfolio-site small{color:var(--muted)}
+.pinnable-card{position:relative;display:grid}
+.pin-toggle{position:absolute;bottom:10px;right:10px;display:grid;place-items:center;width:28px;height:28px;border:1px solid var(--line);border-radius:999px;background:var(--surface);color:var(--muted);cursor:pointer;opacity:.75}
+.pin-toggle:hover,.pin-toggle:focus-visible,.pin-toggle.pinned{opacity:1;color:var(--text)}
 .sort-picker select{height:34px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);padding:0 8px}
 .rollup-grid{gap:18px}
 .add-site-card{display:grid;place-content:center;justify-items:center;gap:6px;min-height:260px;border:1.5px dashed var(--line);border-radius:16px;background:transparent;color:var(--muted);cursor:pointer;transition:border-color .2s ease,color .2s ease,background-color .2s ease}
