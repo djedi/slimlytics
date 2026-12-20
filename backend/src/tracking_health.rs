@@ -111,7 +111,8 @@ pub fn assess_cadence(
     };
 
     let silent = (now - last).num_minutes().max(0);
-    let expected = window_events as f64 / window_minutes as f64 * silent as f64;
+    let fractional_minutes = (now - last).num_milliseconds().max(0) as f64 / 60_000.0;
+    let expected = window_events as f64 / window_minutes as f64 * fractional_minutes;
     let expected_rounded = (expected * 10.0).round() / 10.0;
     let low_volume = typical_gap_minutes.is_none_or(|gap| gap >= 60);
     let mut state = if window_events == 0 {
@@ -131,7 +132,11 @@ pub fn assess_cadence(
         state = CadenceState::Delayed;
     }
 
-    let ago = describe_minutes(silent);
+    let ago = if silent == 0 {
+        "less than a minute".into()
+    } else {
+        describe_minutes(silent)
+    };
     let summary = match state {
         CadenceState::Healthy => format!("Receiving events normally; the last arrived {ago} ago."),
         CadenceState::Quiet => format!(
@@ -644,6 +649,26 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
     }
     let page = origin_url(probe.final_url);
     let nonce = tracker.tag.attr("nonce");
+    // Compute once per inline script, not once per untrusted policy expression.
+    let hashes = (tracker.kind == TrackerKind::Inline).then(|| {
+        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use sha2::{Digest, Sha256, Sha384, Sha512};
+        let text = tracker.tag.text.replace("\r\n", "\n").replace('\r', "\n");
+        [
+            format!(
+                "'sha256-{}'",
+                STANDARD.encode(Sha256::digest(text.as_bytes()))
+            ),
+            format!(
+                "'sha384-{}'",
+                STANDARD.encode(Sha384::digest(text.as_bytes()))
+            ),
+            format!(
+                "'sha512-{}'",
+                STANDARD.encode(Sha512::digest(text.as_bytes()))
+            ),
+        ]
+    });
     let mut script_blocked = false;
     let mut connect_blocked = false;
     let mut nonce_needed = false;
@@ -660,8 +685,9 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
                         .iter()
                         .any(|source| source == &format!("'nonce-{nonce}'"))
                 });
-                let allowed = if tracker.kind == TrackerKind::Inline {
+                let allowed = if let Some(hashes) = &hashes {
                     nonce_ok
+                        || sources.iter().any(|s| hashes.contains(s))
                         || (!strict_dynamic
                             && sources
                                 .iter()
@@ -1338,6 +1364,30 @@ mod tests {
     }
 
     // ---- cadence ----
+
+    #[test]
+    fn high_rate_silence_under_one_minute() {
+        let now = Utc::now();
+        let result = assess_cadence(
+            now,
+            Some(now - Duration::seconds(59)),
+            100 * FOURTEEN_DAYS,
+            FOURTEEN_DAYS,
+            None,
+            None,
+        );
+        assert_eq!(result.state, CadenceState::Outage);
+        assert_eq!(result.expected_events, Some(98.3));
+    }
+
+    #[test]
+    fn inline_hash_matches_exact_text() {
+        let mut page = Page::new("<script>Slimlytics.init({})</script>");
+        page.csp = Some("script-src 'sha256-UKrncl34LNziTzcNi1++dMvQo82zXoldLUYSsQa4yts='".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+        page.html = "<script> Slimlytics.init({})</script>".into();
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
+    }
 
     #[test]
     fn busy_site_that_goes_silent_is_an_outage_with_remedies() {
