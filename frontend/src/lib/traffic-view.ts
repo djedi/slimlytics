@@ -18,7 +18,8 @@ export const TRAFFIC_VIEW_NOTICE: Record<Exclude<TrafficView, 'human'>, string> 
 export const BOT_REASON_LABELS: Record<string, string> = {
   rapid: 'crawl-speed browsing',
   'unparseable-ua': 'unrecognisable browser',
-  webdriver: 'automated browser'
+  webdriver: 'automated browser',
+  datacenter: 'cloud or hosting network'
 };
 
 export function isTrafficView(value: unknown): value is TrafficView {

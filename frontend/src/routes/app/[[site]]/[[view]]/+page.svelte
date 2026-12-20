@@ -110,6 +110,8 @@
   import type { IconDimension } from '#lib/components/DimensionIcon.svelte';
   import SiteIcon from '#lib/components/SiteIcon.svelte';
   import SiteIconSettingsCard from '#lib/components/SiteIconSettings.svelte';
+  import InternalDomainsSettingsCard from '#lib/components/InternalDomainsSettings.svelte';
+  import ExcludedPathsSettingsCard from '#lib/components/ExcludedPathsSettings.svelte';
   import SpyView, { type StreamState } from '#lib/components/spy/SpyView.svelte';
   import VisitorDrawer from '#lib/components/spy/VisitorDrawer.svelte';
 
@@ -908,6 +910,22 @@
     sitesEdits++;
     sites = sites.map((item) => (item.id === updated.id ? { ...updated, overview: item.overview } : item));
     if (site?.id === updated.id) site = { ...updated, overview: site.overview };
+  }
+  async function saveExcludedPaths(paths: string[]) {
+    if (!site) return;
+    const updated = await api.updateExcludedPaths(site.id, paths);
+    // Merge only this setting, so a slower save of another setting cannot undo it.
+    sitesEdits++;
+    sites = sites.map((item) => (item.id === updated.id ? { ...item, excludedPaths: updated.excludedPaths } : item));
+    if (site?.id === updated.id) site = { ...site, excludedPaths: updated.excludedPaths };
+  }
+  async function saveInternalDomains(domains: string[]) {
+    if (!site) return;
+    const updated = await api.updateInternalDomains(site.id, domains);
+    // Merge only this setting, so a slower save of another setting cannot undo it.
+    sitesEdits++;
+    sites = sites.map((item) => (item.id === updated.id ? { ...item, internalDomains: updated.internalDomains } : item));
+    if (site?.id === updated.id) site = { ...site, internalDomains: updated.internalDomains };
   }
   async function connectSearchConsole() {
     if (!site) return;
@@ -1863,6 +1881,8 @@
             </dl>
           </div>
           <SiteIconSettingsCard {site} {apiBase} save={saveSiteIcon} />
+          {#key site.id}<InternalDomainsSettingsCard {site} save={saveInternalDomains} />{/key}
+          {#key site.id}<ExcludedPathsSettingsCard {site} save={saveExcludedPaths} />{/key}
           <div class="panel settings-card">
             <p class="eyebrow">Collection</p>
             <h2>{collectionHealth?.lastAcceptedAt ? 'Receiving events' : 'Waiting for events'}</h2>
