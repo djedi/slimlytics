@@ -3627,6 +3627,104 @@
         ]
       }
     },
+    "/api/sites/{siteId}/installation-check": {
+      "post": {
+        "tags": [
+          "Tracking setup"
+        ],
+        "summary": "Check the tracking installation",
+        "description": "Fetches a page on the site's own domain (HTTPS, default ports, at most 3 redirects, each hop re-validated; only the site's domain or its www. form; private, loopback and link-local addresses are refused) plus its first-party script and beacon routes, and reports per-check status with remedies: script tag, duplicate scripts, first-party proxy, script load, beacon, write key, allowed origin, Content-Security-Policy, SPA navigation, and confirmed ingestion. Write keys are only shown as their last four characters. Readable by every member of the site; limited to 6 checks per site per minute.",
+        "operationId": "checkInstallation",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "path": {
+                    "type": "string",
+                    "description": "Path on the site's domain to inspect, such as /pricing. Defaults to /.",
+                    "pattern": "^/(?!/)",
+                    "maxLength": 512
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Installation report. A page that could not be fetched (or was refused by the destination guard) yields a single failed page check.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/InstallationReport"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid path",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required or invalid/expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "Too many installation checks for this site",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "siteId",
+            "in": "path",
+            "required": true,
+            "description": "Site UUID",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
     "/api/sites/summary": {
       "get": {
         "tags": [
@@ -7978,6 +8076,102 @@
               "string",
               "null"
             ]
+          },
+          "cadence": {
+            "$ref": "#/components/schemas/TrackingCadence"
+          }
+        }
+      },
+      "TrackingCadence": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "Whether the current silence is normal for the site's own traffic. The event rate ending at the last acceptance (up to 14 days, capped at site age and half the retention period) predicts how many events the silence should have seen: under 3 is healthy (or quiet on a low-volume site), 3 to 10 is delayed, 10 or more is an outage. If any baseline history is outside retention, the state is delayed and the estimate is null. Rejections after the last accepted event within 24 hours escalate healthy or quiet to delayed.",
+        "required": ["state", "lastEventAt", "silentMinutes", "typicalGapMinutes", "expectedEvents", "windowEvents", "rejecting", "summary", "remedies"],
+        "properties": {
+          "state": {
+            "type": "string",
+            "enum": ["noData", "healthy", "quiet", "delayed", "outage"]
+          },
+          "lastEventAt": {
+            "type": ["string", "null"],
+            "format": "date-time"
+          },
+          "silentMinutes": {
+            "type": ["integer", "null"],
+            "minimum": 0
+          },
+          "typicalGapMinutes": {
+            "type": ["integer", "null"],
+            "minimum": 0
+          },
+          "expectedEvents": {
+            "type": ["number", "null"],
+            "minimum": 0
+          },
+          "windowEvents": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "rejecting": {
+            "type": "boolean"
+          },
+          "summary": {
+            "type": "string"
+          },
+          "remedies": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "InstallationCheck": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "status", "summary"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "enum": ["page", "scriptTag", "duplicateScripts", "firstPartyProxy", "scriptLoad", "beacon", "writeKey", "origin", "csp", "spa", "ingestion"]
+          },
+          "status": {
+            "type": "string",
+            "enum": ["pass", "warn", "fail", "skip"]
+          },
+          "summary": {
+            "type": "string"
+          },
+          "remedy": {
+            "type": "string"
+          }
+        }
+      },
+      "InstallationReport": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["checkedAt", "requestedUrl", "finalUrl", "checks", "cadence"],
+        "properties": {
+          "checkedAt": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "requestedUrl": {
+            "type": "string",
+            "format": "uri"
+          },
+          "finalUrl": {
+            "type": ["string", "null"],
+            "format": "uri"
+          },
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/InstallationCheck"
+            }
+          },
+          "cadence": {
+            "$ref": "#/components/schemas/TrackingCadence"
           }
         }
       },

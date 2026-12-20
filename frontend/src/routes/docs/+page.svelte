@@ -37,6 +37,10 @@
               Open Settings for your site and find Anti-adblock tracking. Copy the script tag into
               your site’s HTML, or choose your web server to generate first-party proxy routes.
             </li>
+            <li>
+              In Settings, use Check installation under Collection to test the script, proxy routes,
+              keys, allowed origin and Content-Security-Policy on your live page and confirm events arrive.
+            </li>
             <li>Open Overview and Spy as traffic arrives.</li>
           </ol>
           <a class="primary" href="/register">Start free in the cloud</a>

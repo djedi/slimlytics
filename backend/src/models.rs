@@ -436,6 +436,11 @@ pub struct CollectionHealth {
     pub last_rejected_at: Option<DateTime<Utc>>,
     pub last_rejection_code: Option<String>,
     pub last_tracker_version: Option<String>,
+    /// Whether the current silence is normal for the site's traffic or looks like an outage,
+    /// with remedies. Computed per request, not stored.
+    #[sqlx(skip)]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cadence: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]

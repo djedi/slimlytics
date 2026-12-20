@@ -1,5 +1,6 @@
 use crate::models::Site;
 use anyhow::{bail, Result};
+use chrono::{DateTime, Utc};
 use serde::Serialize;
 use url::Url;
 use uuid::Uuid;
@@ -169,6 +170,11 @@ fn regex_escape(value: &str) -> String {
     }
     escaped
 }
+
+// Installation checks and continuous tracking-health assessment built on the setup above.
+#[path = "tracking_health.rs"]
+mod health;
+pub use health::*;
 
 fn valid_proxy_path(value: &str, javascript: bool) -> bool {
     let Some(name) = value.strip_prefix('/') else {
