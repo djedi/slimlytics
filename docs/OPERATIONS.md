@@ -4,6 +4,7 @@
 
 - `GET /health` proves the API process is running.
 - `GET /ready` proves required dependencies, including PostgreSQL, are available.
+- Monitor these, the dashboard, ingestion and data freshness from outside the host with the synthetic probe in [MONITORING.md](MONITORING.md).
 
 Monitor readiness and alert when collection stops receiving events for an expected active site.
 
