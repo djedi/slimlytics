@@ -114,4 +114,4 @@ Slimlytics does not need to move its application or PostgreSQL database to Cloud
 
 The backend accepts Cloudflare location headers only when the request arrived through the configured trusted proxy chain. Do not expose the backend port publicly or trust browser-supplied forwarding/location headers.
 
-Without Cloudflare, mount a MaxMind GeoLite2/GeoIP2 City database into the backend container and set `GEOIP_DATABASE_PATH` to its container path. The database file is operational data and must not be committed.
+Without Cloudflare, mount a MaxMind GeoLite2/GeoIP2 City database into the backend container and set `GEOIP_DATABASE_PATH` to its container path. Optionally mount an ASN database (DB-IP ASN Lite or GeoLite2-ASN) and set `GEOIP_ASN_DATABASE_PATH` to classify browser traffic from cloud and hosting networks as likely automated; `make geoip` downloads both DB-IP files. The database files are operational data and must not be committed.
