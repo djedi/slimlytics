@@ -60,7 +60,7 @@ first-party script path and beacon path. It returns `checks`, each `pass`, `warn
 | `duplicateScripts` | Only one tracker is installed |
 | `firstPartyProxy` | The script loads through the site rather than directly from the analytics host |
 | `scriptLoad` | The first-party script path returns JavaScript (HTML means the site's fallback page answered because the proxy route is missing) |
-| `beacon` | The first-party collection path reaches Slimlytics (403 means the origin is not allowed) |
+| `beacon` | The collection GET must return `status: ok` and the current `keyFingerprint` (SHA-256 of the UUID bytes). A generic or stale response cannot confirm routing. Check the proxy target and clear stale caches. |
 | `writeKey` | Keys embedded in the page match the site's current write key; keys are reported only as their last four characters |
 | `origin` | The final page origin is one of the site's allowed origins |
 | `csp` | `Content-Security-Policy` headers and `<meta http-equiv>` policies allow the script (`script-src-elem`/`script-src`/`default-src`, including the nonce needed under `'strict-dynamic'`) and its requests (`connect-src`/`default-src`) |

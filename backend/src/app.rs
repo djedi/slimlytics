@@ -1887,8 +1887,8 @@ async fn installation_check(
                     error: Some("expected Slimlytics bootstrap not found; verify the proxy write key and beacon path".into()),
                     ..Default::default()
                 },
-                Ok(fetched) if !path_is_script && fetched.status == 200 && serde_json::from_str::<Value>(&fetched.body).ok().is_none_or(|body| body["status"] != "ok") => tracking_setup::ProbeResponse {
-                    error: Some("expected Slimlytics collection response not found".into()),
+                Ok(fetched) if !path_is_script && fetched.status == 200 && !matches_collection_probe(&fetched.body, site.write_key) => tracking_setup::ProbeResponse {
+                    error: Some("collection response did not confirm this site's current write key".into()),
                     ..Default::default()
                 },
                 Ok(fetched) => tracking_setup::ProbeResponse {
@@ -2029,6 +2029,30 @@ fn client_ip(headers: &HeaderMap, peer: IpAddr, trust_proxy: bool) -> IpAddr {
     }
 }
 
+fn collection_probe(key: Uuid) -> Value {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use sha2::{Digest, Sha256};
+    let fingerprint = STANDARD.encode(Sha256::digest(key.as_bytes()));
+    json!({"status":"ok", "keyFingerprint":fingerprint})
+}
+
+fn matches_collection_probe(body: &str, key: Uuid) -> bool {
+    serde_json::from_str::<Value>(body).is_ok_and(|value| {
+        value["status"] == "ok"
+            && value["keyFingerprint"] == collection_probe(key)["keyFingerprint"]
+    })
+}
+
+#[test]
+fn collection_probe_is_key_specific() {
+    let key = Uuid::new_v4();
+    let body = collection_probe(key).to_string();
+    assert!(!body.contains(&key.to_string()));
+    assert!(matches_collection_probe(&body, key));
+    assert!(!matches_collection_probe(&body, Uuid::new_v4()));
+    assert!(!matches_collection_probe(r#"{"status":"ok"}"#, key));
+}
+
 async fn collect_test(
     State(state): State<AppState>,
     Path(key): Path<Uuid>,
@@ -2056,7 +2080,7 @@ async fn collect_test(
         );
         response_headers.insert(header::VARY, "Origin".parse().unwrap());
     }
-    Ok((response_headers, Json(json!({"status":"ok"}))))
+    Ok((response_headers, Json(collection_probe(key))))
 }
 
 #[axum::debug_handler]

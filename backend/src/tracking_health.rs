@@ -684,14 +684,15 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
             ),
         ]
     });
-    let mut script_blocked = false;
+    let mut script_blocks = std::collections::BTreeSet::new();
     let mut connect_blocked = false;
     let mut unknown_endpoint = false;
-    let mut nonce_needed = false;
+
     for policy in &policies {
         {
-            if let Some(sources) =
-                directive(policy, &["script-src-elem", "script-src", "default-src"])
+            if let Some((name, sources)) = ["script-src-elem", "script-src", "default-src"]
+                .into_iter()
+                .find_map(|name| directive(policy, &[name]).map(|s| (name, s)))
             {
                 let strict_dynamic = sources
                     .iter()
@@ -712,7 +713,6 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
                                 .iter()
                                 .any(|s| s.starts_with("'nonce-") || s.starts_with("'sha")))
                 } else if strict_dynamic {
-                    nonce_needed |= !nonce_ok;
                     nonce_ok
                 } else {
                     nonce_ok
@@ -720,7 +720,9 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
                             .iter()
                             .any(|source| source_allows(source, &tracker.script_origin, &page))
                 };
-                script_blocked |= !allowed;
+                if !allowed {
+                    script_blocks.insert((name, strict_dynamic));
+                }
             }
         }
         if let Some(sources) = directive(policy, &["connect-src", "default-src"]) {
@@ -733,10 +735,10 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
                 .any(|source| source_allows(source, &tracker.connect_origin, &page));
         }
     }
-    if !script_blocked && unknown_endpoint {
+    if script_blocks.is_empty() && unknown_endpoint {
         return check("csp", CheckStatus::Warn, "Cannot verify the inline tracker's collection endpoint without running JavaScript.", Some("Inspect the actual request in the browser Network panel and compare its URL with connect-src or default-src.".into()));
     }
-    if !script_blocked && !connect_blocked {
+    if script_blocks.is_empty() && !connect_blocked {
         return check(
             "csp",
             CheckStatus::Pass,
@@ -746,15 +748,20 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
     }
     let mut blocked = Vec::new();
     let mut remedies = Vec::new();
-    if script_blocked {
-        blocked.push("script-src");
+    for (name, strict_dynamic) in script_blocks {
+        blocked.push(name);
+        let target = if name == "default-src" {
+            "a new script-src directive preserving the default sources"
+        } else {
+            name
+        };
         remedies.push(if tracker.kind == TrackerKind::Inline {
-            "authorize the inline initialization with a matching CSP nonce or move it to an allowed external script".into()
-        } else if nonce_needed {
-            "add the page's CSP nonce to the tracker <script> tag (script-src uses 'strict-dynamic', so host allowlists are ignored)".to_string()
+            format!("authorize the inline initialization with a matching nonce in {target}")
+        } else if strict_dynamic {
+            format!("use a matching nonce on the tracker <script> and in {target} ({name} uses 'strict-dynamic', so host allowlists are ignored)")
         } else {
             format!(
-                "allow {} in script-src",
+                "allow {} in {target}",
                 csp_source_for(&tracker.script_origin, &page)
             )
         });
@@ -957,12 +964,12 @@ pub fn diagnose_page(probe: &PageProbe<'_>) -> Vec<InstallCheck> {
                 || (tracker.kind == TrackerKind::FirstParty
                     && checks
                         .iter()
-                        .any(|c| c.id == "scriptLoad" && c.status != CheckStatus::Pass)) =>
+                        .any(|c| matches!(c.id, "scriptLoad" | "beacon") && c.status != CheckStatus::Pass)) =>
         {
             check(
                 "writeKey",
                 CheckStatus::Skip,
-                "Cannot verify the write key without a valid bootstrap or embedded key.",
+                "Cannot verify the write key without an embedded key or verified bootstrap and collection route.",
                 None,
             )
         }
@@ -1712,6 +1719,28 @@ mod tests {
         let csp = check(&page.run(), "csp").clone();
         assert_eq!(csp.status, CheckStatus::Fail);
         assert!(csp.remedy.unwrap().contains(ANALYTICS));
+    }
+
+    #[test]
+    fn review_effective_script_remedy() {
+        let mut page = Page::first_party("");
+        for sources in ["'none'", "'nonce-test' 'strict-dynamic'"] {
+            page.csp = Some(format!("script-src 'self'; script-src-elem {sources}"));
+            let checks = page.run();
+            let csp = check(&checks, "csp");
+            assert!(csp.remedy.as_ref().unwrap().contains("script-src-elem"));
+            assert!(csp.summary.contains("script-src-elem"));
+        }
+    }
+
+    #[test]
+    fn review_unverified_beacon_never_passes_key() {
+        let mut page = Page::first_party("");
+        page.beacon = Some(ProbeResponse {
+            error: Some("wrong key".into()),
+            ..Default::default()
+        });
+        assert_ne!(check(&page.run(), "writeKey").status, CheckStatus::Pass);
     }
 
     #[test]
