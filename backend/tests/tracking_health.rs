@@ -208,6 +208,23 @@ async fn collection_health_tells_a_quiet_site_from_an_outage() {
     let aged = health(sites[0]).await;
     assert_eq!(aged["cadence"]["state"], "outage");
     assert_eq!(aged["cadence"]["windowEvents"], 2000);
+    sqlx::query("UPDATE sites SET retention_days=14 WHERE id=$1")
+        .bind(sites[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM events WHERE site_id=$1 AND occurred_at < now()-interval '14 days'")
+        .bind(sites[0])
+        .execute(&pool)
+        .await
+        .unwrap();
+    let partial = health(sites[0]).await;
+    assert_eq!(partial["cadence"]["state"], "delayed");
+    assert!(partial["cadence"]["expectedEvents"].is_null());
+    assert!(partial["cadence"]["summary"]
+        .as_str()
+        .unwrap()
+        .contains("retained history"));
     assert!(!busy["cadence"]["remedies"].as_array().unwrap().is_empty());
     let quiet = health(sites[1]).await;
     assert_eq!(quiet["cadence"]["state"], "quiet", "{quiet}");

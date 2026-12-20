@@ -1777,12 +1777,15 @@ async fn collection_health(pool: &PgPool, site: Uuid) -> Result<CollectionHealth
     .bind(site)
     .fetch_one(pool)
     .await?;
-    // The window starts at the site's creation if it is younger than the full window, so a new
-    // site's rate is not diluted by days it did not exist.
+    // Reserve half of short retention periods for observing silence. Never estimate
+    // a lower rate from a baseline that cleanup may already have partially deleted.
     let (window_events, window_minutes): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM events WHERE site_id=$1 AND occurred_at <= $3 AND occurred_at > $3::timestamptz - make_interval(mins => $2::int))::bigint, \
-         LEAST($2::bigint, GREATEST(1, (EXTRACT(EPOCH FROM $3::timestamptz - created_at) / 60)::bigint)) \
-         FROM sites WHERE id=$1",
+        "WITH baseline AS (SELECT GREATEST(created_at, $3::timestamptz - \
+            make_interval(mins => LEAST($2::int, retention_days * 720))) AS starts, \
+            now() - make_interval(days => retention_days) AS cutoff FROM sites WHERE id=$1) \
+         SELECT CASE WHEN starts < cutoff THEN 0 ELSE (SELECT count(*) FROM events \
+            WHERE site_id=$1 AND occurred_at <= $3 AND occurred_at > starts) END, \
+            GREATEST(1, (EXTRACT(EPOCH FROM $3::timestamptz - starts) / 60)::bigint) FROM baseline",
     )
     .bind(site)
     .bind(CADENCE_WINDOW_MINUTES as i32)

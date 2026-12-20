@@ -8085,7 +8085,7 @@
       "TrackingCadence": {
         "type": "object",
         "additionalProperties": false,
-        "description": "Whether the current silence is normal for the site's own traffic. The 14-day event rate ending at the last acceptance (capped at the site's age) predicts how many events the silence should have seen: under 3 is healthy (or quiet on a low-volume site), 3 to 10 is delayed, 10 or more is an outage. Rejections after the last accepted event within 24 hours escalate healthy or quiet to delayed.",
+        "description": "Whether the current silence is normal for the site's own traffic. The event rate ending at the last acceptance (up to 14 days, capped at site age and half the retention period) predicts how many events the silence should have seen: under 3 is healthy (or quiet on a low-volume site), 3 to 10 is delayed, 10 or more is an outage. If any baseline history is outside retention, the state is delayed and the estimate is null. Rejections after the last accepted event within 24 hours escalate healthy or quiet to delayed.",
         "required": ["state", "lastEventAt", "silentMinutes", "typicalGapMinutes", "expectedEvents", "windowEvents", "rejecting", "summary", "remedies"],
         "properties": {
           "state": {

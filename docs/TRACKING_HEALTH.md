@@ -27,8 +27,11 @@ returns the existing counters plus a `cadence` object. Settings refreshes this e
 ```
 
 The baseline covers up to 14 days ending at the last accepted event, starting no earlier
-than site creation. Silence does not move the window forward. If retention removes all
-baseline events, the state becomes delayed. The rate predicts the following states:
+than site creation. It uses at most half the retention period so short-retention sites
+still have time to detect silence. Silence does not move the window forward. Once any
+part of the baseline crosses the retention cutoff, the estimate is inconclusive:
+`delayed` with insufficient retained history, zero usable events and null gap and
+expected count. This is not evidence of recovery. Otherwise the rate predicts:
 
 | Expected events during the silence | State |
 | --- | --- |

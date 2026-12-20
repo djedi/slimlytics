@@ -171,7 +171,7 @@ pub fn assess_cadence(
         last_event_at: Some(last),
         silent_minutes: Some(silent),
         typical_gap_minutes,
-        expected_events: Some(expected_rounded),
+        expected_events: (window_events > 0).then_some(expected_rounded),
         window_events,
         rejecting,
         summary,
@@ -272,6 +272,7 @@ fn find_tags(html: &str, name: &str) -> Vec<Tag> {
     let bytes = html.as_bytes();
 
     let mut tags = Vec::new();
+    let mut template_depth = 0usize;
     let mut from = 0;
     while let Some(found) = lower[from..].find('<') {
         let start = from + found;
@@ -280,6 +281,17 @@ fn find_tags(html: &str, name: &str) -> Vec<Tag> {
             from = lower[content..]
                 .find("-->")
                 .map_or(bytes.len(), |end| content + end + 3);
+            continue;
+        }
+        // Templates contain parsed but inert markup. Keep scanning their raw-text
+        // elements and comments so literal closing tags cannot end a template.
+        if lower[start..].starts_with("</template")
+            && bytes
+                .get(start + "</template".len())
+                .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+        {
+            template_depth = template_depth.saturating_sub(1);
+            from = start + "</template".len();
             continue;
         }
         if !bytes.get(start + 1).is_some_and(u8::is_ascii_alphabetic) {
@@ -361,7 +373,6 @@ fn find_tags(html: &str, name: &str) -> Vec<Tag> {
                 | "textarea"
                 | "style"
                 | "noscript"
-                | "template"
                 | "iframe"
                 | "xmp"
                 | "noembed"
@@ -384,7 +395,9 @@ fn find_tags(html: &str, name: &str) -> Vec<Tag> {
             at = end;
         }
         from = at.min(bytes.len());
-        if element == name {
+        if element == "template" {
+            template_depth += 1;
+        } else if template_depth == 0 && element == name {
             tags.push(tag);
         }
     }
@@ -1613,6 +1626,12 @@ mod tests {
 
     #[test]
     fn disabled_markup_is_not_an_installation() {
+        let inert = "<template><template></template><script>let x='</template>';</script><script src='/ef691dcaa3fd.js'></script></template>";
+        assert!(find_tags(inert, "script").is_empty());
+        assert_eq!(
+            find_tags(&format!("{inert}<script></script>"), "script").len(),
+            1
+        );
         let page = Page::new("<!-- <script src='/ef691dcaa3fd.js'></script> -->");
         assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Fail);
     }
