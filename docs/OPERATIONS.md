@@ -96,7 +96,7 @@ The managed deployment script rolls back a failed release only to a compatible, 
 
 Data, backups and migration history are never reverted automatically; database backups are never automatically restored because a database rollback is a separate destructive decision. The first deployment with this behavior has no known-good record for the release already running, so it cannot be rolled back automatically; it becomes known-good once it succeeds.
 
-The remote host needs Python 3. Keep the current `slimlytics-rollback-*` image tags; monitor disk usage and remove obsolete tags only after their snapshots expire. Missing images or failed post-checks alert and require manual intervention.
+The remote host needs Python 3. The deploy account must own the known-good directory (restricted to `0700`) and its records; writable or symlinked records are not trusted. Keep the current `slimlytics-rollback-*` image tags; monitor disk usage and remove obsolete tags only after their snapshots expire. Missing images or failed post-checks alert and require manual intervention.
 
 `make rollback-drill` exercises the real script against disposable local infrastructure — a temporary git origin, a local directory reached through an `ssh` shim, a Compose shim that emulates SQLx forward-only migrations, and a self-signed HTTPS stand-in for the public origin — covering a recorded first release, a failed smoke with safe rollback and post-rollback checks, a refused rollback after a migration, and a tampered known-good record. All fixture secrets are random per run.
 

@@ -355,7 +355,17 @@ status="$(deploy)"
 [[ "$status" == 0 && -f "$known_good/$rev_d.json" ]] || fail "release D exited $status"
 ok 'fixed release D deployed and recorded'
 chmod u+w "$known_good/$rev_d.json"
+rev_w="$(release 'broken with writable record')"
+printf '%s\n' "$rev_w" >>"$state/broken"
+status="$(deploy)"
+[[ "$status" == 75 && "$(<"$state/served")" == "$rev_w" ]] || fail 'writable rollback metadata trusted'
+ok 'writable known-good record refused'
+chmod 0444 "$known_good/$rev_d.json"
+rev_d="$(release 'verified replacement')"
+[[ "$(deploy)" == 0 ]] || fail 'replacement promotion failed'
+chmod u+w "$known_good/$rev_d.json"
 sed -i.bak 's/"schemaHead": 3/"schemaHead": 4/; s/"version": 3/"version": 4/' "$known_good/$rev_d.json"
+chmod 0444 "$known_good/$rev_d.json"
 rm -f "$known_good/$rev_d.json.bak"
 rev_e="$(release 'release E (broken)')"
 printf '%s\n' "$rev_e" >>"$state/broken"

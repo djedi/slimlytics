@@ -243,8 +243,10 @@ known_good_root=${10}
 
 [[ "$(id -un)" == "$deploy_user" && "$(id -u)" -ne 0 ]] || { echo 'Refusing deployment from an unexpected or root remote account.' >&2; exit 1; }
 [[ -d "$app" ]] || { echo "Missing app directory: $app" >&2; exit 1; }
-mkdir -p -- "$known_good_root"
+mkdir -p -m 0700 -- "$known_good_root"
 [[ "$(realpath -e -- "$known_good_root")" == "$known_good_root" ]] || { echo 'Invalid known-good record root.' >&2; exit 1; }
+[[ -O "$known_good_root" ]] || exit 1
+
 [[ "$(realpath -e -- "$app")" == "$app" ]] || { echo "Deployment path is not canonical: $app" >&2; exit 1; }
 [[ -f "$app/$sentinel" ]] && [[ "$(<"$app/$sentinel")" == "$sentinel_value" ]] || { echo 'Invalid production sentinel.' >&2; exit 1; }
 [[ -L "$app/$lock_name" && "$(readlink -- "$app/$lock_name")" == "$lock_token" ]] || { echo 'Deployment lock was lost or replaced.' >&2; exit 1; }
@@ -253,6 +255,7 @@ mkdir -p -- "$known_good_root"
 [[ "$(realpath -e -- "$rollback_root")" == "$rollback_root" && "$(dirname "$rollback")" == "$rollback_root" ]] || { echo 'Invalid rollback root.' >&2; exit 1; }
 command -v rsync >/dev/null
 command -v docker >/dev/null
+chmod 0700 "$known_good_root"
 mkdir "$rollback"
 rsync -ac --delete \
   --exclude .env --exclude backups --exclude .git --exclude '.deploy-lock*' \
@@ -289,7 +292,9 @@ revision="$(cat .deploy-revision 2>/dev/null || true)"
 printf 'revision %s\n' "$revision"
 digest="$(python3 -I -c "$7")"
 printf 'digest %s\n' "$digest"
-if [[ -n "$revision" && ! -L "$known_good_root/$revision.json" && -f "$known_good_root/$revision.json" ]]; then
+record="$known_good_root/$revision.json"
+if [[ -n "$revision" && ! -L "$record" && -f "$record" && -O "$record" ]] &&
+  python3 -I -c 'import os, stat, sys; sys.exit(stat.S_IMODE(os.lstat(sys.argv[1]).st_mode) != 0o444)' "$record"; then
   printf 'record present\n'
 else
   printf 'record absent\n'
@@ -698,6 +703,8 @@ record=$4
 target="$root/$revision.json"
 [[ ! -L "$target" ]]
 if [[ -e "$target" ]]; then
+  [[ -f "$target" && -O "$target" ]]
+  python3 -I -c 'import os, stat, sys; sys.exit(stat.S_IMODE(os.lstat(sys.argv[1]).st_mode) != 0o444)' "$target"
   [[ "$(<"$target")" == "$record" ]] || { echo "Existing known-good record for $revision differs; refusing to replace it." >&2; exit 1; }
   exit 0
 fi
