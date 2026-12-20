@@ -103,6 +103,7 @@
   import PortfolioControls from '#lib/components/rollup/PortfolioControls.svelte';
   import {
     EMPTY_PORTFOLIO,
+    PortfolioRequests,
     filterPortfolio,
     pinFirst,
     resolvePortfolioFilter,
@@ -661,7 +662,7 @@
   // never shows another user's organization, even briefly.
   let portfolioState = $state<{ account: string | undefined; value: Portfolio }>({ account: undefined, value: EMPTY_PORTFOLIO });
   let portfolioError = $state('');
-  let portfolioRequest = 0;
+  const portfolioRequests = new PortfolioRequests();
   let portfolioChoice = $state<string>('all');
   const portfolio = $derived(portfolioState.account === currentAccount() ? portfolioState.value : EMPTY_PORTFOLIO);
   // A remembered or chosen group that was deleted (here or elsewhere) shows everything.
@@ -670,18 +671,23 @@
   let pendingPins = $state<string[]>([]);
   let portfolioReady = $state(false);
   async function loadPortfolio() {
-    portfolioReady = false;
-    const request = ++portfolioRequest;
+    const current = portfolioRequests.read();
+    if (!current) return;
+    if (portfolioState.account !== currentAccount()) portfolioReady = false;
     const account = currentAccount();
     try {
       const value = await api.portfolio();
-      if (request !== portfolioRequest || currentAccount() !== account) return;
+      if (!current() || currentAccount() !== account) return;
       portfolioState = { account, value };
       portfolioError = '';
+      if (!portfolioReady) portfolioChoice = localStorage.getItem(filterKey()) ?? 'all';
       portfolioReady = true;
-      portfolioChoice = localStorage.getItem(filterKey()) ?? 'all';
     } catch {
-      if (request !== portfolioRequest || currentAccount() !== account) return;
+      if (!current() || currentAccount() !== account) return;
+      if (portfolioReady) {
+        portfolioError = 'Pins and groups couldn’t refresh; showing the last saved view.';
+        return;
+      }
       portfolioState = { account, value: EMPTY_PORTFOLIO };
       portfolioChoice = 'all';
       portfolioReady = false;
@@ -698,7 +704,7 @@
     if (pendingPins.includes(siteId)) return;
     pendingPins = [...pendingPins, siteId];
     try {
-      await api.setFavorite(siteId, !pinned);
+      await portfolioRequests.write(() => api.setFavorite(siteId, !pinned));
       if (account !== currentAccount()) return;
       const favorites = portfolio.favorites.filter((id) => id !== siteId);
       if (!pinned) favorites.push(siteId);
@@ -711,9 +717,9 @@
   }
   async function saveGroup(group: { id?: string; name: string; siteIds: string[] }) {
     const account = currentAccount();
-    const saved = group.id
-      ? await api.updatePortfolioGroup(group.id, { name: group.name, siteIds: group.siteIds })
-      : await api.createPortfolioGroup(group.name, group.siteIds);
+    const saved = await portfolioRequests.write(() => group.id
+      ? api.updatePortfolioGroup(group.id, { name: group.name, siteIds: group.siteIds })
+      : api.createPortfolioGroup(group.name, group.siteIds));
     if (currentAccount() !== account) return saved;
     if (portfolioState.account === account) {
       const groups = [...portfolio.groups.filter((item) => item.id !== saved.id), saved].sort((a, b) =>
@@ -726,7 +732,7 @@
   }
   async function deleteGroup(id: string) {
     const account = currentAccount();
-    await api.deletePortfolioGroup(id);
+    await portfolioRequests.write(() => api.deletePortfolioGroup(id));
     if (currentAccount() !== account) return;
     if (portfolioState.account === account)
       portfolioState = { account, value: { ...portfolio, groups: portfolio.groups.filter((group) => group.id !== id) } };
@@ -765,6 +771,7 @@
     return loaded.map((item) => ({ ...item, overview: overviews.get(item.id) ?? item.overview }));
   }
   async function refreshSitesQuietly() {
+    void loadPortfolio();
     const requested = range;
     const requestedKey = dataKey(requested);
     const request = ++sitesRequest;

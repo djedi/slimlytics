@@ -24,7 +24,8 @@ this browser; if that group is deleted elsewhere the view falls back to All site
 
 When you are removed from a site, or it is deleted, it disappears from your pins and groups
 automatically. Empty groups stay until you delete them. If pins and groups fail to load the
-dashboard shows all sites with a short notice.
+dashboard shows all sites with a short notice. Dashboard refreshes retry automatically. If a later
+refresh fails, the last loaded view and any open editor stay in place.
 
 ## API
 

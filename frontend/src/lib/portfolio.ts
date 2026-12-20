@@ -1,3 +1,25 @@
+/** Publish only the newest read that did not overlap any write. */
+export class PortfolioRequests {
+  private generation = 0;
+  private pending = 0;
+
+  read() {
+    if (this.pending) return;
+    const generation = ++this.generation;
+    return () => generation === this.generation;
+  }
+
+  async write<T>(operation: () => Promise<T>): Promise<T> {
+    this.generation++;
+    this.pending++;
+    try {
+      return await operation();
+    } finally {
+      this.pending--;
+    }
+  }
+}
+
 /** Per-user organization of the All sites view: pinned sites and named groups. */
 export interface PortfolioGroup {
   id: string;

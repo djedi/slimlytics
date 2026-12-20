@@ -3,6 +3,7 @@ import { fireEvent, render } from '@testing-library/svelte';
 import PortfolioControls from '../src/lib/components/rollup/PortfolioControls.svelte';
 import { ApiClient } from '../src/lib/api';
 import { filterPortfolio, pinFirst, portfolioFilters, resolvePortfolioFilter, type Portfolio } from '../src/lib/portfolio';
+import { PortfolioRequests } from '../src/lib/portfolio';
 import { portfolioTotals } from '../src/lib/ui';
 
 const site = (id: string, name: string, visitors: number) => ({
@@ -20,6 +21,21 @@ const portfolio: Portfolio = {
 };
 
 describe('portfolio organization', () => {
+  it('rejects stale reads and resumes polling after overlapping edits including failure', async () => {
+    const requests = new PortfolioRequests();
+    const first = requests.read()!;
+    const latest = requests.read()!;
+    expect(first()).toBe(false);
+    expect(latest()).toBe(true);
+    let finish!: () => void;
+    const pin = requests.write(() => new Promise<void>(resolve => { finish = resolve; }));
+    await expect(requests.write(async () => { throw new Error('duplicate'); })).rejects.toThrow('duplicate');
+    expect(requests.read()).toBeUndefined();
+    finish();
+    await pin;
+    expect(latest()).toBe(false);
+    expect(requests.read()!()).toBe(true);
+  });
   it('renders visible counts and keeps a failed edit without allowing conflicting actions', async () => {
     const onsave = vi.fn().mockRejectedValue(new Error('Duplicate name'));
     const ui = render(PortfolioControls, { sites: sites.map(s => ({ ...s, domain: `${s.id}.example.test` })),
