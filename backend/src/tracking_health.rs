@@ -200,6 +200,7 @@ pub struct InstallCheck {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProbeResponse {
+    pub redirected: bool,
     pub truncated: bool,
     pub status: Option<u16>,
     pub content_type: Option<String>,
@@ -871,6 +872,15 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
         return check("csp", CheckStatus::Warn, "Cannot verify the inline tracker's collection endpoint without running JavaScript.", Some("Inspect the actual request in the browser Network panel and compare its URL with connect-src or default-src.".into()));
     }
     if script_blocks.is_empty() && !connect_blocked {
+        if tracker.kind == TrackerKind::FirstParty
+            && probe
+                .script
+                .iter()
+                .chain(&probe.beacon)
+                .any(|route| route.redirected)
+        {
+            return check("csp", CheckStatus::Warn, "A first-party route redirected. CSP authorization for the redirect chain is unverified.", Some("Check each redirect in the browser Network panel against script-src and connect-src, or serve the routes directly.".into()));
+        }
         if relies_on_integrity {
             return check("csp", CheckStatus::Warn, "CSP matches the script's integrity metadata, but the script bytes were not verified.", Some("Confirm in the browser console that the script loads without an integrity error.".into()));
         }
@@ -1074,6 +1084,18 @@ pub fn diagnose_page(probe: &PageProbe<'_>) -> Vec<InstallCheck> {
         ),
     });
 
+    // A successful server GET does not establish browser loading or POST delivery across redirects.
+    for (id, route) in [("scriptLoad", &probe.script), ("beacon", &probe.beacon)] {
+        if route.as_ref().is_some_and(|r| r.redirected) {
+            if let Some(result) = checks
+                .iter_mut()
+                .find(|c| c.id == id && c.status == CheckStatus::Pass)
+            {
+                *result = check(id, CheckStatus::Warn, "The proxy returned the expected response only after a redirect.", Some("Serve this route directly or verify the redirected request in the browser Network panel.".into()));
+            }
+        }
+    }
+
     let current = site.write_key.to_string();
     let mismatched: Vec<&str> = trackers
         .iter()
@@ -1230,6 +1252,7 @@ impl FetchGuard {
 
 #[derive(Debug, Clone)]
 pub struct Fetched {
+    pub redirected: bool,
     pub truncated: bool,
     pub final_url: Url,
     pub status: u16,
@@ -1421,6 +1444,7 @@ async fn fetch_hops(mut url: Url, guard: &FetchGuard, max_bytes: usize) -> Resul
         url.set_query(None);
         url.set_fragment(None);
         return Ok(Fetched {
+            redirected: hop > 0,
             truncated,
             final_url: url,
             status,
@@ -1487,6 +1511,7 @@ mod tests {
             status: Some(200),
             content_type: Some("application/javascript; charset=utf-8".into()),
             error: None,
+            redirected: false,
             truncated: false,
         })
     }
@@ -1495,6 +1520,7 @@ mod tests {
             status: Some(200),
             content_type: Some("application/json".into()),
             error: None,
+            redirected: false,
             truncated: false,
         })
     }
@@ -1546,6 +1572,23 @@ mod tests {
             .iter()
             .find(|check| check.id == id)
             .unwrap_or_else(|| panic!("missing check {id}: {checks:?}"))
+    }
+
+    #[test]
+    fn redirected_proxy_is_not_browser_verified() {
+        for route in ["scriptLoad", "beacon"] {
+            let mut page = Page::first_party("");
+            page.csp = Some("script-src 'self'; connect-src 'self'".into());
+            let probe = if route == "scriptLoad" {
+                &mut page.script
+            } else {
+                &mut page.beacon
+            };
+            probe.as_mut().unwrap().redirected = true;
+            let checks = page.run();
+            assert_eq!(check(&checks, "csp").status, CheckStatus::Warn);
+            assert_eq!(check(&checks, route).status, CheckStatus::Warn);
+        }
     }
 
     #[test]
@@ -1838,6 +1881,7 @@ mod tests {
             status: Some(200),
             content_type: Some("text/html".into()),
             error: None,
+            redirected: false,
             truncated: false,
         });
         assert_eq!(check(&page.run(), "beacon").status, CheckStatus::Fail);
@@ -2055,6 +2099,7 @@ mod tests {
             status: Some(200),
             content_type: Some("text/html".into()),
             error: None,
+            redirected: false,
             truncated: false,
         });
         let load = check(&page.run(), "scriptLoad").clone();
@@ -2066,6 +2111,7 @@ mod tests {
             status: Some(404),
             content_type: None,
             error: None,
+            redirected: false,
             truncated: false,
         });
         assert_eq!(check(&page.run(), "beacon").status, CheckStatus::Fail);
@@ -2159,6 +2205,7 @@ mod tests {
         .await
         .unwrap();
         assert!(!fetched.truncated);
+        assert!(fetched.redirected);
         assert_eq!(fetched.status, 200);
         assert_eq!(fetched.final_url.path(), "/home");
         assert_eq!(fetched.csp.as_deref(), Some("default-src 'self'"));

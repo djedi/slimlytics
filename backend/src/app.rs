@@ -1902,6 +1902,7 @@ async fn installation_check(
                     ..Default::default()
                 },
                 Ok(fetched) => tracking_setup::ProbeResponse {
+                    redirected: fetched.redirected,
                     status: Some(fetched.status),
                     content_type: fetched.content_type,
                     truncated: false,
