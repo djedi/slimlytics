@@ -144,8 +144,7 @@ pub fn assess_cadence(
             describe_minutes(typical_gap_minutes.unwrap_or(window_minutes))
         ),
         CadenceState::Delayed if window_events == 0 => format!(
-            "No events in the last {}; the last arrived {ago} ago. If the site still has visitors, tracking has stopped.",
-            describe_minutes(window_minutes)
+            "Insufficient retained history to estimate cadence. The last event arrived {ago} ago."
         ),
         CadenceState::Delayed if rejecting => format!(
             "The last event was accepted {ago} ago and collection requests since then were rejected."
@@ -201,6 +200,7 @@ pub struct InstallCheck {
 
 #[derive(Debug, Clone, Default)]
 pub struct ProbeResponse {
+    pub truncated: bool,
     pub status: Option<u16>,
     pub content_type: Option<String>,
     pub error: Option<String>,
@@ -220,6 +220,10 @@ pub struct PageProbe<'a> {
 
 /// An event must have arrived this recently for ingestion to count as confirmed.
 const INGESTION_CONFIRMED_MINUTES: i64 = 30;
+
+pub fn incomplete_check(id: &'static str) -> InstallCheck {
+    check(id, CheckStatus::Warn, "Only part of the response was available; verification is inconclusive.", Some("Inspect the full response in the browser Network panel before changing the installation.".into()))
+}
 
 fn check(
     id: &'static str,
@@ -891,6 +895,7 @@ pub fn diagnose_page(probe: &PageProbe<'_>) -> Vec<InstallCheck> {
 
     let script_path = format!("{page_origin}{}", site.anti_adblock_js_path);
     checks.push(match &probe.script {
+        Some(ProbeResponse { truncated: true, .. }) => incomplete_check("scriptLoad"),
         None => check("scriptLoad", CheckStatus::Skip, "The first-party script route was not tested.", None),
         Some(ProbeResponse { error: Some(error), .. }) => check(
             "scriptLoad",
@@ -922,6 +927,7 @@ pub fn diagnose_page(probe: &PageProbe<'_>) -> Vec<InstallCheck> {
 
     let beacon_path = format!("{page_origin}{}", site.anti_adblock_beacon_path);
     checks.push(match &probe.beacon {
+        Some(ProbeResponse { truncated: true, .. }) => incomplete_check("beacon"),
         None => check("beacon", CheckStatus::Skip, "The first-party collection route was not tested.", None),
         Some(ProbeResponse { error: Some(error), .. }) => check(
             "beacon",
@@ -1097,6 +1103,7 @@ impl FetchGuard {
 
 #[derive(Debug, Clone)]
 pub struct Fetched {
+    pub truncated: bool,
     pub final_url: Url,
     pub status: u16,
     pub content_type: Option<String>,
@@ -1267,11 +1274,16 @@ async fn fetch_hops(mut url: Url, guard: &FetchGuard, max_bytes: usize) -> Resul
         let csp = header(reqwest::header::CONTENT_SECURITY_POLICY);
         let status = response.status().as_u16();
         let mut body = Vec::new();
-        while body.len() < max_bytes {
+        let mut truncated = status == 206;
+        loop {
             match response.chunk().await {
                 Ok(Some(chunk)) => {
                     let take = chunk.len().min(max_bytes - body.len());
                     body.extend_from_slice(&chunk[..take]);
+                    if take < chunk.len() {
+                        truncated = true;
+                        break;
+                    }
                 }
                 Ok(None) => break,
                 Err(error) => {
@@ -1282,6 +1294,7 @@ async fn fetch_hops(mut url: Url, guard: &FetchGuard, max_bytes: usize) -> Resul
         url.set_query(None);
         url.set_fragment(None);
         return Ok(Fetched {
+            truncated,
             final_url: url,
             status,
             content_type,
@@ -1347,6 +1360,7 @@ mod tests {
             status: Some(200),
             content_type: Some("application/javascript; charset=utf-8".into()),
             error: None,
+            truncated: false,
         })
     }
     fn beacon_ok() -> Option<ProbeResponse> {
@@ -1354,6 +1368,7 @@ mod tests {
             status: Some(200),
             content_type: Some("application/json".into()),
             error: None,
+            truncated: false,
         })
     }
 
@@ -1630,6 +1645,7 @@ mod tests {
             status: Some(200),
             content_type: Some("text/html".into()),
             error: None,
+            truncated: false,
         });
         assert_eq!(check(&page.run(), "beacon").status, CheckStatus::Fail);
         assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Fail);
@@ -1806,6 +1822,7 @@ mod tests {
             status: Some(200),
             content_type: Some("text/html".into()),
             error: None,
+            truncated: false,
         });
         let load = check(&page.run(), "scriptLoad").clone();
         assert_eq!(load.status, CheckStatus::Fail);
@@ -1816,6 +1833,7 @@ mod tests {
             status: Some(404),
             content_type: None,
             error: None,
+            truncated: false,
         });
         assert_eq!(check(&page.run(), "beacon").status, CheckStatus::Fail);
     }
@@ -1903,10 +1921,11 @@ mod tests {
         let fetched = guarded_get(
             Url::parse(&format!("http://localhost:{port}/")).unwrap(),
             &loopback_guard(),
-            1024,
+            13,
         )
         .await
         .unwrap();
+        assert!(!fetched.truncated);
         assert_eq!(fetched.status, 200);
         assert_eq!(fetched.final_url.path(), "/home");
         assert_eq!(fetched.csp.as_deref(), Some("default-src 'self'"));
@@ -1968,5 +1987,14 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(fetched.body.len(), 1024);
+        assert!(fetched.truncated);
+        let mut page = Page::first_party("");
+        page.script = Some(ProbeResponse {
+            truncated: true,
+            ..Default::default()
+        });
+        let results = page.run();
+        assert_eq!(check(&results, "scriptLoad").status, CheckStatus::Warn);
+        assert_eq!(check(&results, "writeKey").status, CheckStatus::Skip);
     }
 }

@@ -199,6 +199,15 @@ async fn collection_health_tells_a_quiet_site_from_an_outage() {
     let busy = health(sites[0]).await;
     assert_eq!(busy["cadence"]["state"], "outage", "{busy}");
     assert!(busy["cadence"]["lastEventAt"].is_string());
+    // Move the entire traffic history back until only one event would
+    // remain in a rolling window. Silence alone cannot imply recovery.
+    sqlx::query("UPDATE events SET occurred_at=occurred_at-interval '13 days 20 hours 55 minutes' WHERE site_id=$1")
+        .bind(sites[0]).execute(&pool).await.unwrap();
+    sqlx::query("UPDATE collection_health SET last_accepted_at=last_accepted_at-interval '13 days 20 hours 55 minutes' WHERE site_id=$1")
+        .bind(sites[0]).execute(&pool).await.unwrap();
+    let aged = health(sites[0]).await;
+    assert_eq!(aged["cadence"]["state"], "outage");
+    assert_eq!(aged["cadence"]["windowEvents"], 2000);
     assert!(!busy["cadence"]["remedies"].as_array().unwrap().is_empty());
     let quiet = health(sites[1]).await;
     assert_eq!(quiet["cadence"]["state"], "quiet", "{quiet}");

@@ -1780,12 +1780,13 @@ async fn collection_health(pool: &PgPool, site: Uuid) -> Result<CollectionHealth
     // The window starts at the site's creation if it is younger than the full window, so a new
     // site's rate is not diluted by days it did not exist.
     let (window_events, window_minutes): (i64, i64) = sqlx::query_as(
-        "SELECT (SELECT count(*) FROM events WHERE site_id=$1 AND occurred_at > now() - make_interval(mins => $2::int))::bigint, \
-         LEAST($2::bigint, GREATEST(1, (EXTRACT(EPOCH FROM now() - created_at) / 60)::bigint)) \
+        "SELECT (SELECT count(*) FROM events WHERE site_id=$1 AND occurred_at <= $3 AND occurred_at > $3::timestamptz - make_interval(mins => $2::int))::bigint, \
+         LEAST($2::bigint, GREATEST(1, (EXTRACT(EPOCH FROM $3::timestamptz - created_at) / 60)::bigint)) \
          FROM sites WHERE id=$1",
     )
     .bind(site)
     .bind(CADENCE_WINDOW_MINUTES as i32)
+    .bind(health.last_accepted_at.unwrap_or_else(Utc::now))
     .fetch_one(pool)
     .await?;
     let now = Utc::now();
@@ -1866,6 +1867,11 @@ async fn installation_check(
             })));
         }
     };
+    if page.truncated {
+        return Ok(Json(
+            json!({"checkedAt":checked_at,"requestedUrl":requested,"finalUrl":page.final_url,"checks":[tracking_setup::incomplete_check("page")],"cadence":health.cadence}),
+        ));
+    }
     let origin = page.final_url.origin().ascii_serialization();
     let probe = |path: &str| {
         let path_is_script = path == site.anti_adblock_js_path;
@@ -1883,6 +1889,7 @@ async fn installation_check(
                 };
             };
             match tracking_setup::guarded_get(url, &guard, 64 * 1024).await {
+                Ok(fetched) if fetched.truncated && (200..300).contains(&fetched.status) => tracking_setup::ProbeResponse { truncated: true, ..Default::default() },
                 Ok(fetched) if path_is_script && fetched.status == 200 && !fetched.body.contains(&expected_init) => tracking_setup::ProbeResponse {
                     error: Some("expected Slimlytics bootstrap not found; verify the proxy write key and beacon path".into()),
                     ..Default::default()
@@ -1894,6 +1901,7 @@ async fn installation_check(
                 Ok(fetched) => tracking_setup::ProbeResponse {
                     status: Some(fetched.status),
                     content_type: fetched.content_type,
+                    truncated: false,
                     error: None,
                 },
                 Err(error) => tracking_setup::ProbeResponse {

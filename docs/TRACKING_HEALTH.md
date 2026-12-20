@@ -26,8 +26,9 @@ returns the existing counters plus a `cadence` object. Settings refreshes this e
 }
 ```
 
-The site's own event rate over the trailing 14 days (or since creation, if younger) predicts how
-many events the current silence should have contained:
+The baseline covers up to 14 days ending at the last accepted event, starting no earlier
+than site creation. Silence does not move the window forward. If retention removes all
+baseline events, the state becomes delayed. The rate predicts the following states:
 
 | Expected events during the silence | State |
 | --- | --- |
@@ -82,7 +83,8 @@ The check never becomes a general-purpose fetcher:
 * Redirects are followed manually, at most 3, and every hop is re-validated with the same rules;
   a redirect to another host or a private address ends the check.
 * Bodies are capped (1 MiB page, 64 KiB probes) with 5 s connect and 10 s total timeouts. No
-  cookies or credentials are sent.
+  cookies or credentials are sent. Partial or oversized responses produce an inconclusive
+  warning, not a missing-script or key failure. Inspect the full response in browser DevTools.
 
 ## Testing
 
