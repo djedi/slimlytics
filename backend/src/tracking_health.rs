@@ -1,0 +1,1680 @@
+//! Installation verification and continuous tracking-health assessment.
+//!
+//! * [`assess_cadence`] tells a quiet site from an outage by comparing how long the site has been
+//!   silent with how many events its own recent traffic predicts for that silence.
+//! * [`diagnose_page`] inspects a fetched page and the first-party proxy responses for the common
+//!   installation faults (missing or duplicate scripts, key or origin mismatch, CSP, SPA routing,
+//!   proxy routes) and confirms ingestion.
+//! * [`guarded_get`] fetches only the site's own public hosts, re-validating every redirect hop
+//!   and refusing private, loopback and link-local destinations.
+
+use super::*;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CadenceState {
+    NoData,
+    Healthy,
+    Quiet,
+    Delayed,
+    Outage,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrackingCadence {
+    pub state: CadenceState,
+    pub last_event_at: Option<DateTime<Utc>>,
+    pub silent_minutes: Option<i64>,
+    pub typical_gap_minutes: Option<i64>,
+    pub expected_events: Option<f64>,
+    pub window_events: i64,
+    pub rejecting: bool,
+    pub summary: String,
+    pub remedies: Vec<String>,
+}
+
+/// Silence predicting fewer events than this is within normal variation.
+const QUIET_BELOW_EXPECTED: f64 = 3.0;
+/// Silence predicting at least this many events (Poisson P(0) < 0.005%) is treated as an outage.
+const OUTAGE_FROM_EXPECTED: f64 = 10.0;
+/// Rejections older than this no longer describe the current installation.
+const REJECTION_RELEVANCE_HOURS: i64 = 24;
+
+/// Human-readable length of a silence, e.g. "45 min", "3 h", "2 days".
+pub fn describe_minutes(minutes: i64) -> String {
+    match minutes {
+        ..=1 => "1 min".into(),
+        2..=119 => format!("{minutes} min"),
+        120..=2879 => format!("{} h", minutes / 60),
+        _ => format!("{} days", minutes / 1440),
+    }
+}
+
+/// What to do about the last collection rejection code recorded for the site.
+pub fn rejection_remedy(code: &str) -> String {
+    match code {
+        "origin" => "Events are arriving from a page origin that is not in this site's allowed origins. Add the website's exact origin (scheme and host, for example https://www.example.com) under allowed origins in Settings, or remove the tracker from pages on other domains.".into(),
+        "rate_limited" | "server_rate_limited" => "Collection is being rate limited. Check for a loop sending events (for example a custom event fired on every render) or for a duplicated tracker script.".into(),
+        "invalid_tracker_version" => "The page runs an unsupported tracker build. Replace the script with the current snippet from Anti-adblock tracking.".into(),
+        "invalid_properties" => "Custom event properties were rejected. Send at most the documented number of flat string, number or boolean properties per event.".into(),
+        "invalid_privacy_control" => "The tracker sent an invalid privacy signal. Update to the current snippet and do not modify the tracker's privacy fields.".into(),
+        _ => "Collection requests were rejected as malformed. Replace custom integrations or modified scripts with the current snippet.".into(),
+    }
+}
+
+/// Classifies the site's collection health from its own recent cadence: a silence is only
+/// alarming when the site's recent traffic predicts events during it.
+///
+/// `window_events` is the number of accepted events in the trailing `window_minutes`
+/// (capped at the site's age by the caller).
+pub fn assess_cadence(
+    now: DateTime<Utc>,
+    last_accepted_at: Option<DateTime<Utc>>,
+    window_events: i64,
+    window_minutes: i64,
+    last_rejected_at: Option<DateTime<Utc>>,
+    last_rejection_code: Option<&str>,
+) -> TrackingCadence {
+    let window_minutes = window_minutes.max(1);
+    let window_events = window_events.max(0);
+    let rejecting = last_rejected_at.is_some_and(|rejected| {
+        last_accepted_at.is_none_or(|accepted| rejected > accepted)
+            && now - rejected < chrono::Duration::hours(REJECTION_RELEVANCE_HOURS)
+    });
+    let typical_gap_minutes = (window_events > 0).then(|| window_minutes / window_events);
+    let mut remedies = Vec::new();
+    let rejection = rejecting
+        .then_some(last_rejection_code)
+        .flatten()
+        .map(rejection_remedy);
+
+    let Some(last) = last_accepted_at else {
+        remedies.push("Add the tracking snippet from Anti-adblock tracking to every page and install the server configuration, then run the installation check.".into());
+        remedies.extend(rejection);
+        return TrackingCadence {
+            state: CadenceState::NoData,
+            last_event_at: None,
+            silent_minutes: None,
+            typical_gap_minutes,
+            expected_events: None,
+            window_events,
+            rejecting,
+            summary: if rejecting {
+                "No events have been accepted yet, and recent collection requests were rejected."
+                    .into()
+            } else {
+                "No events have been received yet.".into()
+            },
+            remedies,
+        };
+    };
+
+    let silent = (now - last).num_minutes().max(0);
+    let expected = window_events as f64 / window_minutes as f64 * silent as f64;
+    let expected_rounded = (expected * 10.0).round() / 10.0;
+    let low_volume = typical_gap_minutes.is_none_or(|gap| gap >= 60);
+    let mut state = if window_events == 0 {
+        CadenceState::Delayed
+    } else if expected < QUIET_BELOW_EXPECTED {
+        if low_volume && silent > 60 {
+            CadenceState::Quiet
+        } else {
+            CadenceState::Healthy
+        }
+    } else if expected < OUTAGE_FROM_EXPECTED {
+        CadenceState::Delayed
+    } else {
+        CadenceState::Outage
+    };
+    if rejecting && matches!(state, CadenceState::Healthy | CadenceState::Quiet) {
+        state = CadenceState::Delayed;
+    }
+
+    let ago = describe_minutes(silent);
+    let summary = match state {
+        CadenceState::Healthy => format!("Receiving events normally; the last arrived {ago} ago."),
+        CadenceState::Quiet => format!(
+            "Quiet, which is normal for this site's traffic: about one event every {}, and the last arrived {ago} ago.",
+            describe_minutes(typical_gap_minutes.unwrap_or(window_minutes))
+        ),
+        CadenceState::Delayed if window_events == 0 => format!(
+            "No events in the last {}; the last arrived {ago} ago. If the site still has visitors, tracking has stopped.",
+            describe_minutes(window_minutes)
+        ),
+        CadenceState::Delayed if rejecting => format!(
+            "The last event was accepted {ago} ago and collection requests since then were rejected."
+        ),
+        CadenceState::Delayed => format!(
+            "Slower than usual: no events for {ago}, although recent traffic predicts about {expected_rounded}. This may be the start of an outage."
+        ),
+        CadenceState::Outage => format!(
+            "Likely outage: no events for {ago}, although recent traffic predicts about {expected_rounded}."
+        ),
+        CadenceState::NoData => unreachable!("handled above"),
+    };
+    remedies.extend(rejection);
+    if matches!(state, CadenceState::Delayed | CadenceState::Outage) {
+        remedies.extend([
+            "Run the installation check to test the script, proxy routes, CSP and keys on the live page.".to_string(),
+            "If the website was redeployed recently, confirm the Slimlytics proxy routes are still in its server configuration and SLIMLYTICS_PROXY_KEY is still set.".into(),
+            "If the write key was rotated, replace the tag on pages that still embed the old key.".into(),
+            "A new consent banner, Content-Security-Policy or tag manager change can stop the script; check the browser console on the live site.".into(),
+        ]);
+    }
+    TrackingCadence {
+        state,
+        last_event_at: Some(last),
+        silent_minutes: Some(silent),
+        typical_gap_minutes,
+        expected_events: Some(expected_rounded),
+        window_events,
+        rejecting,
+        summary,
+        remedies,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+    Skip,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InstallCheck {
+    pub id: &'static str,
+    pub status: CheckStatus,
+    pub summary: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remedy: Option<String>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProbeResponse {
+    pub status: Option<u16>,
+    pub content_type: Option<String>,
+    pub error: Option<String>,
+}
+
+pub struct PageProbe<'a> {
+    pub site: &'a Site,
+    pub analytics_origin: &'a str,
+    pub final_url: &'a Url,
+    pub html: &'a str,
+    pub csp_header: Option<&'a str>,
+    pub script: Option<ProbeResponse>,
+    pub beacon: Option<ProbeResponse>,
+    pub last_accepted_at: Option<DateTime<Utc>>,
+    pub now: DateTime<Utc>,
+}
+
+/// An event must have arrived this recently for ingestion to count as confirmed.
+const INGESTION_CONFIRMED_MINUTES: i64 = 30;
+
+fn check(
+    id: &'static str,
+    status: CheckStatus,
+    summary: impl Into<String>,
+    remedy: Option<String>,
+) -> InstallCheck {
+    InstallCheck {
+        id,
+        status,
+        summary: summary.into(),
+        remedy,
+    }
+}
+
+/// An HTML start tag's attributes (names lower-cased) and, for scripts, its inline text.
+#[derive(Debug, Default)]
+struct Tag {
+    attrs: Vec<(String, String)>,
+    text: String,
+}
+
+impl Tag {
+    fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+fn decode_entities(value: &str) -> String {
+    value
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&amp;", "&")
+}
+
+/// Finds start tags named `name` with a small tolerant scanner (no script execution and no
+/// external parser): enough for the attributes an installation check needs.
+fn find_tags(html: &str, name: &str) -> Vec<Tag> {
+    let lower = html.to_ascii_lowercase();
+    let bytes = html.as_bytes();
+    let open = format!("<{name}");
+    let close = format!("</{name}");
+    let mut tags = Vec::new();
+    let mut from = 0;
+    while let Some(found) = lower[from..].find(&open) {
+        let mut at = from + found + open.len();
+        from = at;
+        if !matches!(
+            bytes.get(at),
+            Some(b' ' | b'\t' | b'\n' | b'\r' | b'/' | b'>')
+        ) {
+            continue;
+        }
+        let mut tag = Tag::default();
+        loop {
+            while at < bytes.len() && (bytes[at].is_ascii_whitespace() || bytes[at] == b'/') {
+                at += 1;
+            }
+            if at >= bytes.len() || bytes[at] == b'>' {
+                at += 1;
+                break;
+            }
+            let start = at;
+            while at < bytes.len()
+                && !bytes[at].is_ascii_whitespace()
+                && !matches!(bytes[at], b'=' | b'>' | b'/')
+            {
+                at += 1;
+            }
+            let key = lower[start..at].to_string();
+            while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                at += 1;
+            }
+            let mut value = String::new();
+            if bytes.get(at) == Some(&b'=') {
+                at += 1;
+                while at < bytes.len() && bytes[at].is_ascii_whitespace() {
+                    at += 1;
+                }
+                match bytes.get(at) {
+                    Some(quote @ (b'"' | b'\'')) => {
+                        let end = html[at + 1..]
+                            .find(*quote as char)
+                            .map_or(bytes.len(), |end| at + 1 + end);
+                        value = html[at + 1..end].to_string();
+                        at = (end + 1).min(bytes.len());
+                    }
+                    _ => {
+                        let start = at;
+                        while at < bytes.len()
+                            && !bytes[at].is_ascii_whitespace()
+                            && bytes[at] != b'>'
+                        {
+                            at += 1;
+                        }
+                        value = html[start..at].to_string();
+                    }
+                }
+            }
+            if !key.is_empty() {
+                tag.attrs.push((key, decode_entities(&value)));
+            }
+        }
+        if name == "script" {
+            let start = at.min(bytes.len());
+            let end = lower[start..]
+                .find(&close)
+                .map_or(bytes.len(), |end| start + end);
+            tag.text = html[start..end].to_string();
+            at = end;
+        }
+        from = at.min(bytes.len());
+        tags.push(tag);
+    }
+    tags
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackerKind {
+    /// The site's own first-party script path, served through its reverse proxy.
+    FirstParty,
+    /// The analytics host's `/p/{writeKey}/…` bootstrap, loaded directly.
+    Bootstrap,
+    /// The standalone tracker with `data-write-key`.
+    Direct,
+    /// An inline `Slimlytics.init(…)` call.
+    Inline,
+}
+
+#[derive(Debug)]
+struct TrackerTag<'a> {
+    kind: TrackerKind,
+    tag: &'a Tag,
+    /// Where the script is loaded from (the page itself for inline and first-party scripts).
+    script_origin: Url,
+    /// Where it sends events.
+    connect_origin: Url,
+    key: Option<String>,
+}
+
+fn origin_url(url: &Url) -> Url {
+    Url::parse(&url.origin().ascii_serialization()).unwrap_or_else(|_| url.clone())
+}
+
+fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a>> {
+    let page_origin = origin_url(probe.final_url);
+    let analytics = Url::parse(probe.analytics_origin).unwrap_or_else(|_| page_origin.clone());
+    let mut found = Vec::new();
+    for tag in tags {
+        let Some(src) = tag.attr("src").filter(|src| !src.trim().is_empty()) else {
+            if tag.text.contains("Slimlytics.init") {
+                found.push(TrackerTag {
+                    kind: TrackerKind::Inline,
+                    tag,
+                    script_origin: page_origin.clone(),
+                    connect_origin: analytics.clone(),
+                    key: None,
+                });
+            }
+            continue;
+        };
+        let Ok(resolved) = probe.final_url.join(src.trim()) else {
+            continue;
+        };
+        let origin = origin_url(&resolved);
+        let segments: Vec<&str> = resolved
+            .path_segments()
+            .map_or(Vec::new(), Iterator::collect);
+        if origin == page_origin && resolved.path() == probe.site.anti_adblock_js_path {
+            found.push(TrackerTag {
+                kind: TrackerKind::FirstParty,
+                tag,
+                script_origin: page_origin.clone(),
+                connect_origin: page_origin.clone(),
+                key: None,
+            });
+        } else if segments.len() >= 2 && segments[0] == "p" && Uuid::parse_str(segments[1]).is_ok()
+        {
+            found.push(TrackerTag {
+                kind: TrackerKind::Bootstrap,
+                tag,
+                script_origin: origin.clone(),
+                connect_origin: origin,
+                key: Some(segments[1].to_ascii_lowercase()),
+            });
+        } else if let Some(key) = tag.attr("data-write-key") {
+            let connect_origin = tag
+                .attr("data-endpoint")
+                .and_then(|endpoint| resolved.join(endpoint).ok())
+                .map_or_else(|| origin.clone(), |endpoint| origin_url(&endpoint));
+            found.push(TrackerTag {
+                kind: TrackerKind::Direct,
+                tag,
+                script_origin: origin,
+                connect_origin,
+                key: Some(key.trim().to_ascii_lowercase()),
+            });
+        }
+    }
+    found
+}
+
+fn key_hint(key: &str) -> String {
+    let tail: String = key
+        .chars()
+        .rev()
+        .take(4)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect();
+    format!("…{tail}")
+}
+
+/// One Content-Security-Policy: directive name to source list.
+type Policy = Vec<(String, Vec<String>)>;
+
+fn parse_policies(raw: &str) -> Vec<Policy> {
+    raw.split(',')
+        .map(|policy| {
+            policy
+                .split(';')
+                .filter_map(|directive| {
+                    let mut parts = directive.split_ascii_whitespace();
+                    let name = parts.next()?.to_ascii_lowercase();
+                    Some((name, parts.map(str::to_owned).collect()))
+                })
+                .collect::<Policy>()
+        })
+        .filter(|policy: &Policy| !policy.is_empty())
+        .collect()
+}
+
+fn directive<'p>(policy: &'p Policy, names: &[&str]) -> Option<&'p [String]> {
+    names.iter().find_map(|name| {
+        policy
+            .iter()
+            .find(|(directive, _)| directive == name)
+            .map(|(_, sources)| sources.as_slice())
+    })
+}
+
+/// Whether one CSP source expression allows loading from `target` on a page at `page`.
+fn source_allows(source: &str, target: &Url, page: &Url) -> bool {
+    let source_lower = source.to_ascii_lowercase();
+    let web = matches!(target.scheme(), "http" | "https");
+    match source_lower.as_str() {
+        "*" => return web,
+        "'self'" => {
+            return target.origin() == page.origin()
+                || (page.scheme() == "http"
+                    && target.scheme() == "https"
+                    && target.host_str() == page.host_str())
+        }
+        _ if source_lower.starts_with('\'') => return false,
+        _ => {}
+    }
+    if let Some(scheme) = source_lower.strip_suffix(':') {
+        if !scheme.contains('/') {
+            return target.scheme() == scheme || (scheme == "http" && target.scheme() == "https");
+        }
+    }
+    let (scheme, rest) = match source_lower.split_once("://") {
+        Some((scheme, rest)) => (Some(scheme), rest),
+        None => (None, source_lower.as_str()),
+    };
+    let authority = rest.split('/').next().unwrap_or_default();
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, port)) if !host.ends_with(']') || authority.starts_with('[') => {
+            (host, Some(port))
+        }
+        _ => (authority, None),
+    };
+    let scheme_ok = match scheme {
+        Some(scheme) => {
+            target.scheme() == scheme || (scheme == "http" && target.scheme() == "https")
+        }
+        None => {
+            target.scheme() == page.scheme()
+                || (page.scheme() == "http" && target.scheme() == "https")
+        }
+    };
+    let Some(target_host) = target.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let host_ok = match host.strip_prefix("*.") {
+        Some(parent) => target_host.ends_with(&format!(".{parent}")),
+        None => target_host == host,
+    };
+    let port_ok = match port {
+        None => target.port().is_none(),
+        Some("*") => true,
+        Some(port) => target
+            .port_or_known_default()
+            .is_some_and(|actual| actual.to_string() == port),
+    };
+    scheme_ok && host_ok && port_ok
+}
+
+fn csp_source_for(target: &Url, page: &Url) -> String {
+    if target.origin() == page.origin() {
+        "'self'".into()
+    } else {
+        target.origin().ascii_serialization()
+    }
+}
+
+fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> InstallCheck {
+    let mut raw = Vec::new();
+    if let Some(header) = probe.csp_header {
+        raw.push(header.to_string());
+    }
+    for meta in find_tags(probe.html, "meta") {
+        if meta
+            .attr("http-equiv")
+            .is_some_and(|value| value.eq_ignore_ascii_case("content-security-policy"))
+        {
+            if let Some(content) = meta.attr("content") {
+                raw.push(content.to_string());
+            }
+        }
+    }
+    let policies: Vec<Policy> = raw.iter().flat_map(|raw| parse_policies(raw)).collect();
+    let Some(tracker) = tracker else {
+        return check(
+            "csp",
+            CheckStatus::Skip,
+            "No tracker script to evaluate against the Content-Security-Policy.",
+            None,
+        );
+    };
+    if policies.is_empty() {
+        return check(
+            "csp",
+            CheckStatus::Pass,
+            "No Content-Security-Policy restricts the tracker.",
+            None,
+        );
+    }
+    let page = origin_url(probe.final_url);
+    let nonce = tracker.tag.attr("nonce");
+    let mut script_blocked = false;
+    let mut connect_blocked = false;
+    let mut nonce_needed = false;
+    for policy in &policies {
+        if tracker.kind != TrackerKind::Inline {
+            if let Some(sources) =
+                directive(policy, &["script-src-elem", "script-src", "default-src"])
+            {
+                let strict_dynamic = sources
+                    .iter()
+                    .any(|s| s.eq_ignore_ascii_case("'strict-dynamic'"));
+                let nonce_ok = nonce.is_some_and(|nonce| {
+                    sources
+                        .iter()
+                        .any(|source| source == &format!("'nonce-{nonce}'"))
+                });
+                let allowed = if strict_dynamic {
+                    nonce_needed |= !nonce_ok;
+                    nonce_ok
+                } else {
+                    nonce_ok
+                        || sources
+                            .iter()
+                            .any(|source| source_allows(source, &tracker.script_origin, &page))
+                };
+                script_blocked |= !allowed;
+            }
+        }
+        if let Some(sources) = directive(policy, &["connect-src", "default-src"]) {
+            connect_blocked |= !sources
+                .iter()
+                .any(|source| source_allows(source, &tracker.connect_origin, &page));
+        }
+    }
+    if !script_blocked && !connect_blocked {
+        return check(
+            "csp",
+            CheckStatus::Pass,
+            "The Content-Security-Policy allows the tracker script and its event requests.",
+            None,
+        );
+    }
+    let mut blocked = Vec::new();
+    let mut remedies = Vec::new();
+    if script_blocked {
+        blocked.push("script-src");
+        remedies.push(if nonce_needed {
+            "add the page's CSP nonce to the tracker <script> tag (script-src uses 'strict-dynamic', so host allowlists are ignored)".to_string()
+        } else {
+            format!(
+                "allow {} in script-src",
+                csp_source_for(&tracker.script_origin, &page)
+            )
+        });
+    }
+    if connect_blocked {
+        blocked.push("connect-src");
+        remedies.push(format!(
+            "allow {} in connect-src",
+            csp_source_for(&tracker.connect_origin, &page)
+        ));
+    }
+    check(
+        "csp",
+        CheckStatus::Fail,
+        format!(
+            "The page's Content-Security-Policy blocks the tracker ({}).",
+            blocked.join(", ")
+        ),
+        Some(format!(
+            "Update the Content-Security-Policy to {}.",
+            remedies.join(" and ")
+        )),
+    )
+}
+
+const SPA_MARKERS: &[(&str, &str)] = &[
+    ("__next_data__", "Next.js"),
+    ("id=\"__next\"", "Next.js"),
+    ("id=\"__nuxt\"", "Nuxt"),
+    ("data-sveltekit", "SvelteKit"),
+    ("__sveltekit", "SvelteKit"),
+    ("ng-version", "Angular"),
+    ("data-reactroot", "React"),
+    ("id=\"___gatsby\"", "Gatsby"),
+    ("data-v-app", "Vue"),
+];
+
+/// Checks a fetched page and the first-party proxy probes for installation faults.
+pub fn diagnose_page(probe: &PageProbe<'_>) -> Vec<InstallCheck> {
+    let site = probe.site;
+    let page_origin = probe.final_url.origin().ascii_serialization();
+    let tags = find_tags(probe.html, "script");
+    let trackers = tracker_tags(&tags, probe);
+    let primary = trackers
+        .iter()
+        .find(|tracker| tracker.kind == TrackerKind::FirstParty)
+        .or_else(|| trackers.first());
+    let snippet = format!(
+        r#"<script async src="{}"></script>"#,
+        site.anti_adblock_js_path
+    );
+    let mut checks = vec![check(
+        "page",
+        CheckStatus::Pass,
+        format!("Fetched {}.", probe.final_url),
+        None,
+    )];
+
+    checks.push(match primary {
+        None => check(
+            "scriptTag",
+            CheckStatus::Fail,
+            format!("No Slimlytics script was found in the HTML of {}.", probe.final_url),
+            Some(format!(
+                "Add {snippet} to the <head> of the page's server-rendered HTML template (not injected later by other JavaScript) and deploy. If a tag manager or consent tool adds it, confirm it fires on this page."
+            )),
+        ),
+        Some(tracker) => check(
+            "scriptTag",
+            CheckStatus::Pass,
+            match tracker.kind {
+                TrackerKind::FirstParty => "Found the first-party Slimlytics script.",
+                TrackerKind::Bootstrap => "Found the Slimlytics bootstrap script.",
+                TrackerKind::Direct => "Found the Slimlytics tracker script.",
+                TrackerKind::Inline => "Found an inline Slimlytics.init call.",
+            },
+            None,
+        ),
+    });
+
+    checks.push(match trackers.len() {
+        0 => check("duplicateScripts", CheckStatus::Skip, "No tracker script to count.", None),
+        1 => check("duplicateScripts", CheckStatus::Pass, "The tracker is installed once.", None),
+        count => check(
+            "duplicateScripts",
+            CheckStatus::Warn,
+            format!("{count} Slimlytics scripts are installed on this page."),
+            Some(format!(
+                "Keep only {snippet}. Extra copies re-initialize the tracker and can send page views under an old key or count them twice."
+            )),
+        ),
+    });
+
+    checks.push(match primary.map(|tracker| tracker.kind) {
+        None => check("firstPartyProxy", CheckStatus::Skip, "No tracker script found.", None),
+        Some(TrackerKind::FirstParty) => check(
+            "firstPartyProxy",
+            CheckStatus::Pass,
+            format!("The script loads from your site at {}.", site.anti_adblock_js_path),
+            None,
+        ),
+        Some(_) => check(
+            "firstPartyProxy",
+            CheckStatus::Warn,
+            format!(
+                "The tracker loads from {} rather than through your site, so content blockers often stop it.",
+                primary.map_or(String::new(), |tracker| tracker.script_origin.origin().ascii_serialization())
+            ),
+            Some(format!(
+                "Install the server configuration from Anti-adblock tracking and replace the tag with {snippet}."
+            )),
+        ),
+    });
+
+    let script_path = format!("{page_origin}{}", site.anti_adblock_js_path);
+    checks.push(match &probe.script {
+        None => check("scriptLoad", CheckStatus::Skip, "The first-party script route was not tested.", None),
+        Some(ProbeResponse { error: Some(error), .. }) => check(
+            "scriptLoad",
+            CheckStatus::Fail,
+            format!("Could not load {script_path}: {error}."),
+            Some("Install the server configuration from Anti-adblock tracking and reload the web server.".into()),
+        ),
+        Some(ProbeResponse { status: Some(200), content_type, .. })
+            if content_type.as_deref().is_some_and(|value| value.to_ascii_lowercase().contains("javascript")) =>
+        {
+            check("scriptLoad", CheckStatus::Pass, format!("{script_path} returns JavaScript."), None)
+        }
+        Some(ProbeResponse { status: Some(200), content_type, .. }) => check(
+            "scriptLoad",
+            CheckStatus::Fail,
+            format!(
+                "{script_path} returned {} instead of JavaScript: the proxy route is missing and the site's fallback page answered.",
+                if content_type.as_deref().is_some_and(|value| value.to_ascii_lowercase().contains("html")) { "HTML".to_string() } else { content_type.clone().unwrap_or_else(|| "an unknown type".into()) }
+            ),
+            Some("Add the serverConfig from Anti-adblock tracking before the site's catch-all route and reload the web server.".into()),
+        ),
+        Some(ProbeResponse { status, .. }) => check(
+            "scriptLoad",
+            CheckStatus::Fail,
+            format!("{script_path} returned HTTP {}.", status.map_or("error".into(), |s| s.to_string())),
+            Some("Install the serverConfig from Anti-adblock tracking (with the current paths) and reload the web server.".into()),
+        ),
+    });
+
+    let beacon_path = format!("{page_origin}{}", site.anti_adblock_beacon_path);
+    checks.push(match &probe.beacon {
+        None => check("beacon", CheckStatus::Skip, "The first-party collection route was not tested.", None),
+        Some(ProbeResponse { error: Some(error), .. }) => check(
+            "beacon",
+            CheckStatus::Fail,
+            format!("Could not reach {beacon_path}: {error}."),
+            Some("Install the collection route from the serverConfig and reload the web server.".into()),
+        ),
+        Some(ProbeResponse { status: Some(200), content_type, .. }) if content_type.as_deref().is_some_and(|v| v.starts_with("application/json")) => check(
+            "beacon",
+            CheckStatus::Pass,
+            format!("{beacon_path} reaches Slimlytics."),
+            None,
+        ),
+        Some(ProbeResponse { status, .. }) => check(
+            "beacon",
+            CheckStatus::Fail,
+            format!("{beacon_path} returned HTTP {}.", status.map_or("error".into(), |s| s.to_string())),
+            Some(if *status == Some(403) {
+                format!("Slimlytics refused the request's origin. Add {page_origin} to allowed origins in Settings.")
+            } else {
+                "Install the collection route from the serverConfig (it must forward to this site's current write key) and reload the web server.".into()
+            }),
+        ),
+    });
+
+    let current = site.write_key.to_string();
+    let mismatched: Vec<&str> = trackers
+        .iter()
+        .filter_map(|tracker| tracker.key.as_deref())
+        .filter(|key| *key != current)
+        .collect();
+    checks.push(match (primary, mismatched.first()) {
+        (None, _) => check(
+            "writeKey",
+            CheckStatus::Skip,
+            "No tracker script found.",
+            None,
+        ),
+        (Some(_), Some(key)) => check(
+            "writeKey",
+            CheckStatus::Fail,
+            format!(
+                "The page sends events with write key {}, but this site's current key is {}.",
+                key_hint(key),
+                key_hint(&current)
+            ),
+            Some(format!(
+                "The key was rotated or belongs to another site. Replace the tag with {snippet}."
+            )),
+        ),
+        (Some(tracker), None)
+            if tracker.kind == TrackerKind::Inline
+                || (tracker.kind == TrackerKind::FirstParty
+                    && checks
+                        .iter()
+                        .any(|c| c.id == "scriptLoad" && c.status != CheckStatus::Pass)) =>
+        {
+            check(
+                "writeKey",
+                CheckStatus::Skip,
+                "Cannot verify the write key without a valid bootstrap or embedded key.",
+                None,
+            )
+        }
+        (Some(_), None) => check(
+            "writeKey",
+            CheckStatus::Pass,
+            if trackers.iter().any(|tracker| tracker.key.is_some()) {
+                "The page uses this site's current write key."
+            } else {
+                "The first-party proxy applies this site's write key."
+            },
+            None,
+        ),
+    });
+
+    let host = probe.final_url.host_str().unwrap_or_default();
+    checks.push(if site.allowed_origins.iter().any(|origin| origin == &page_origin) {
+        check(
+            "origin",
+            CheckStatus::Pass,
+            format!("{page_origin} is an allowed origin for this site."),
+            None,
+        )
+    } else {
+        check(
+            "origin",
+            CheckStatus::Fail,
+            format!("Events from {page_origin} are rejected: it is not one of this site's allowed origins."),
+            Some(format!(
+                "Add {page_origin} to allowed origins in Settings{}.",
+                if host.eq_ignore_ascii_case(&site.domain) { String::new() } else { format!(", or serve the page from {}", site.domain) }
+            )),
+        )
+    });
+
+    checks.push(csp_check(probe, primary));
+
+    let lower = probe.html.to_ascii_lowercase();
+    let framework = SPA_MARKERS
+        .iter()
+        .find(|(marker, _)| lower.contains(marker))
+        .map(|(_, framework)| *framework);
+    checks.push(match (framework, primary) {
+        (_, None) | (None, _) => check("spa", CheckStatus::Skip, "No tracker or client-side router detected.", None),
+        (Some(framework), Some(tracker))
+            if tracker.tag.attr("data-auto-track").is_some_and(|value| value.eq_ignore_ascii_case("false")) =>
+        {
+            check(
+                "spa",
+                CheckStatus::Warn,
+                format!("{framework} navigation detected, but automatic tracking is turned off, so route changes are not recorded."),
+                Some("Remove data-auto-track=\"false\" from the tag, or call Slimlytics.page() after every client-side route change.".into()),
+            )
+        }
+        (Some(framework), _) => check(
+            "spa",
+            CheckStatus::Pass,
+            format!("{framework} navigation detected; the tracker records History API route changes automatically."),
+            None,
+        ),
+    });
+
+    let ingestion_remedy = Some(format!(
+        "Open {} in a normal browser window (automated browsers are recorded as bot traffic) with content blockers off, then check again. If nothing arrives, fix the failed checks above.",
+        probe.final_url
+    ));
+    checks.push(match probe.last_accepted_at {
+        Some(last) if probe.now - last <= chrono::Duration::minutes(INGESTION_CONFIRMED_MINUTES) => check(
+            "ingestion",
+            CheckStatus::Pass,
+            format!(
+                "Ingestion confirmed: the last event arrived {} ago.",
+                describe_minutes((probe.now - last).num_minutes().max(0))
+            ),
+            None,
+        ),
+        Some(last) => check(
+            "ingestion",
+            CheckStatus::Warn,
+            format!(
+                "No event in the last {INGESTION_CONFIRMED_MINUTES} minutes; the last arrived {} ago.",
+                describe_minutes((probe.now - last).num_minutes().max(0))
+            ),
+            ingestion_remedy,
+        ),
+        None => check(
+            "ingestion",
+            CheckStatus::Fail,
+            "No event has been received from this site yet.",
+            ingestion_remedy,
+        ),
+    });
+    checks
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchGuard {
+    domain: String,
+    #[cfg(test)]
+    loopback_for_tests: bool,
+}
+
+impl FetchGuard {
+    pub fn for_site(domain: &str) -> Self {
+        Self {
+            domain: domain.to_ascii_lowercase(),
+            #[cfg(test)]
+            loopback_for_tests: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Fetched {
+    pub final_url: Url,
+    pub status: u16,
+    pub content_type: Option<String>,
+    pub csp: Option<String>,
+    pub body: String,
+}
+
+/// Redirect hops followed before giving up.
+const MAX_REDIRECTS: usize = 3;
+
+impl FetchGuard {
+    fn loopback(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.loopback_for_tests
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+
+    /// The site's domain and its `www.` twin are the only hosts a check may contact.
+    fn host_allowed(&self, host: &str) -> bool {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        let apex = self.domain.strip_prefix("www.").unwrap_or(&self.domain);
+        host == self.domain || host == apex || host == format!("www.{apex}")
+    }
+}
+
+/// Refuses anything but plain HTTP(S) to the site's own public host on the default ports.
+pub fn validate_destination(url: &Url, guard: &FetchGuard) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("only http and https URLs are checked".into());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("URLs with credentials are not checked".into());
+    }
+    let host = match url.host() {
+        Some(url::Host::Domain(domain)) => domain.to_ascii_lowercase(),
+        Some(url::Host::Ipv4(ip)) => ip.to_string(),
+        Some(url::Host::Ipv6(ip)) => ip.to_string(),
+        None => return Err("the URL has no host".into()),
+    };
+    if !guard.host_allowed(&host) {
+        return Err(format!(
+            "{host} is not this site's domain ({})",
+            guard.domain
+        ));
+    }
+    if guard.loopback() {
+        return Ok(());
+    }
+    if host == "localhost" || host.ends_with(".localhost") {
+        return Err(format!("{host} is not a public host"));
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        if !crate::webhooks::is_public_ip(ip) {
+            return Err(format!("{host} is not a public address"));
+        }
+    }
+    if url.scheme() != "https" || url.port().is_some() {
+        return Err("only HTTPS on port 443 is checked".into());
+    }
+    Ok(())
+}
+
+/// GETs `url`, following at most [`MAX_REDIRECTS`] redirects manually so every hop is
+/// re-validated, connecting only to the public addresses its own DNS lookup returned (pinned,
+/// so a second lookup cannot rebind to a private one), and reading at most `max_bytes`.
+pub async fn guarded_get(
+    url: Url,
+    guard: &FetchGuard,
+    max_bytes: usize,
+) -> Result<Fetched, String> {
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        fetch_hops(url, guard, max_bytes),
+    )
+    .await
+    .map_err(|_| "check timed out".to_string())?
+}
+
+async fn fetch_hops(mut url: Url, guard: &FetchGuard, max_bytes: usize) -> Result<Fetched, String> {
+    for hop in 0..=MAX_REDIRECTS {
+        validate_destination(&url, guard).map_err(|error| {
+            if hop == 0 {
+                error
+            } else {
+                "refused redirect to an unsafe destination".into()
+            }
+        })?;
+        let host = url.host_str().unwrap_or_default().to_string();
+        let port = url.port_or_known_default().unwrap_or(443);
+        let lookup = host
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_string();
+        let mut addresses: Vec<std::net::SocketAddr> = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            tokio::net::lookup_host((lookup.as_str(), port)),
+        )
+        .await
+        .map_err(|_| format!("DNS lookup for {host} timed out"))?
+        .map_err(|error| format!("DNS lookup for {host} failed: {error}"))?
+        .collect();
+        addresses.sort_by_key(|address| !address.is_ipv4());
+        if addresses.is_empty() {
+            return Err(format!("{host} did not resolve"));
+        }
+        if !guard.loopback()
+            && addresses
+                .iter()
+                .any(|address| !crate::webhooks::is_public_ip(address.ip()))
+        {
+            return Err(format!("{host} resolves to a non-public address"));
+        }
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(5))
+            .timeout(std::time::Duration::from_secs(10))
+            .resolve(&lookup, addresses[0])
+            .build()
+            .map_err(|error| error.to_string())?;
+        let mut response = client
+            .get(url.clone())
+            .header(
+                reqwest::header::USER_AGENT,
+                "SlimlyticsInstallationCheck/1.0",
+            )
+            .header(
+                reqwest::header::ACCEPT,
+                "text/html,application/xhtml+xml,*/*;q=0.5",
+            )
+            .send()
+            .await
+            .map_err(|error| format!("request to {host} failed: {}", without_url(&error)))?;
+        if response.status().is_redirection() {
+            let location = response
+                .headers()
+                .get(reqwest::header::LOCATION)
+                .and_then(|value| value.to_str().ok())
+                .ok_or_else(|| format!("{host} sent a redirect without a Location"))?;
+            url = url
+                .join(location)
+                .map_err(|_| "refused redirect to an invalid URL".to_string())?;
+            continue;
+        }
+        let header = |name: reqwest::header::HeaderName| {
+            let values: Vec<&str> = response
+                .headers()
+                .get_all(name)
+                .iter()
+                .filter_map(|value| value.to_str().ok())
+                .collect();
+            (!values.is_empty()).then(|| values.join(", "))
+        };
+        let content_type = header(reqwest::header::CONTENT_TYPE);
+        let csp = header(reqwest::header::CONTENT_SECURITY_POLICY);
+        let status = response.status().as_u16();
+        let mut body = Vec::new();
+        while body.len() < max_bytes {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    let take = chunk.len().min(max_bytes - body.len());
+                    body.extend_from_slice(&chunk[..take]);
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    return Err(format!("reading {host} failed: {}", without_url(&error)))
+                }
+            }
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        return Ok(Fetched {
+            final_url: url,
+            status,
+            content_type,
+            csp,
+            body: String::from_utf8_lossy(&body).into_owned(),
+        });
+    }
+    Err(format!("too many redirects (more than {MAX_REDIRECTS})"))
+}
+
+fn without_url(error: &reqwest::Error) -> String {
+    let mut message = error.to_string();
+    if let Some(url) = error.url() {
+        message = message.replace(&format!(" for url ({url})"), "");
+    }
+    if error.is_timeout() {
+        "timed out".into()
+    } else if error.is_connect() {
+        "could not connect".into()
+    } else {
+        message
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Duration;
+
+    fn site() -> Site {
+        Site {
+            id: Uuid::new_v4(),
+            name: "Shop".into(),
+            domain: "shop.example.com".into(),
+            timezone: "UTC".into(),
+            allowed_origins: vec![
+                "https://shop.example.com".into(),
+                "https://www.shop.example.com".into(),
+            ],
+            retention_days: 365,
+            write_key: Uuid::new_v4(),
+            server_write_key: Uuid::new_v4(),
+            proxy_key: Uuid::new_v4(),
+            anti_adblock_server: "caddy".into(),
+            anti_adblock_js_path: "/ef691dcaa3fd.js".into(),
+            anti_adblock_beacon_path: "/9b3c2d1e4f5a".into(),
+            icon_mode: "initials".into(),
+            icon_background: None,
+            icon_background_end: None,
+            icon_foreground: None,
+            icon_updated_at: None,
+            internal_domains: Vec::new(),
+            excluded_paths: Vec::new(),
+            created_at: Utc::now(),
+        }
+    }
+
+    const ANALYTICS: &str = "https://slimlytics.com";
+    const FOURTEEN_DAYS: i64 = 14 * 24 * 60;
+
+    fn js_ok() -> Option<ProbeResponse> {
+        Some(ProbeResponse {
+            status: Some(200),
+            content_type: Some("application/javascript; charset=utf-8".into()),
+            error: None,
+        })
+    }
+    fn beacon_ok() -> Option<ProbeResponse> {
+        Some(ProbeResponse {
+            status: Some(200),
+            content_type: Some("application/json".into()),
+            error: None,
+        })
+    }
+
+    struct Page {
+        site: Site,
+        url: Url,
+        html: String,
+        csp: Option<String>,
+        script: Option<ProbeResponse>,
+        beacon: Option<ProbeResponse>,
+        last: Option<DateTime<Utc>>,
+    }
+
+    impl Page {
+        fn new(html: impl Into<String>) -> Self {
+            Self {
+                site: site(),
+                url: Url::parse("https://shop.example.com/").unwrap(),
+                html: html.into(),
+                csp: None,
+                script: js_ok(),
+                beacon: beacon_ok(),
+                last: Some(Utc::now() - Duration::minutes(2)),
+            }
+        }
+        fn first_party(extra: &str) -> Self {
+            Self::new(format!(
+                "<!doctype html><html><head><script async src=\"/ef691dcaa3fd.js\"{extra}></script></head><body></body></html>"
+            ))
+        }
+        fn run(&self) -> Vec<InstallCheck> {
+            diagnose_page(&PageProbe {
+                site: &self.site,
+                analytics_origin: ANALYTICS,
+                final_url: &self.url,
+                html: &self.html,
+                csp_header: self.csp.as_deref(),
+                script: self.script.clone(),
+                beacon: self.beacon.clone(),
+                last_accepted_at: self.last,
+                now: Utc::now(),
+            })
+        }
+    }
+
+    fn check<'a>(checks: &'a [InstallCheck], id: &str) -> &'a InstallCheck {
+        checks
+            .iter()
+            .find(|check| check.id == id)
+            .unwrap_or_else(|| panic!("missing check {id}: {checks:?}"))
+    }
+
+    // ---- cadence ----
+
+    #[test]
+    fn busy_site_that_goes_silent_is_an_outage_with_remedies() {
+        let now = Utc::now();
+        // ~100 events an hour over two weeks, silent for an hour.
+        let cadence = assess_cadence(
+            now,
+            Some(now - Duration::minutes(60)),
+            100 * 24 * 14,
+            FOURTEEN_DAYS,
+            None,
+            None,
+        );
+        assert_eq!(cadence.state, CadenceState::Outage);
+        assert_eq!(cadence.typical_gap_minutes, Some(0));
+        assert!(cadence.expected_events.unwrap() > 50.0);
+        assert!(!cadence.remedies.is_empty());
+        assert_eq!(cadence.last_event_at, Some(now - Duration::minutes(60)));
+    }
+
+    #[test]
+    fn low_traffic_site_silent_for_hours_is_quiet_not_down() {
+        let now = Utc::now();
+        // ~2 events a day; silent for 12 hours is unremarkable.
+        let cadence = assess_cadence(
+            now,
+            Some(now - Duration::hours(12)),
+            28,
+            FOURTEEN_DAYS,
+            None,
+            None,
+        );
+        assert!(
+            matches!(cadence.state, CadenceState::Quiet | CadenceState::Healthy),
+            "{cadence:?}"
+        );
+        assert_eq!(cadence.typical_gap_minutes, Some(720));
+        assert!(cadence.summary.contains("normal"), "{}", cadence.summary);
+    }
+
+    #[test]
+    fn recent_event_on_a_busy_site_is_healthy() {
+        let now = Utc::now();
+        let cadence = assess_cadence(
+            now,
+            Some(now - Duration::minutes(1)),
+            100 * 24 * 14,
+            FOURTEEN_DAYS,
+            None,
+            None,
+        );
+        assert_eq!(cadence.state, CadenceState::Healthy);
+        assert!(cadence.remedies.is_empty());
+    }
+
+    #[test]
+    fn moderately_overdue_site_is_delayed() {
+        let now = Utc::now();
+        // 1 event an hour, silent for 6 hours: unusual but not conclusive.
+        let cadence = assess_cadence(
+            now,
+            Some(now - Duration::hours(6)),
+            24 * 14,
+            FOURTEEN_DAYS,
+            None,
+            None,
+        );
+        assert_eq!(cadence.state, CadenceState::Delayed, "{cadence:?}");
+    }
+
+    #[test]
+    fn never_received_reports_no_data_with_install_remedy() {
+        let cadence = assess_cadence(Utc::now(), None, 0, FOURTEEN_DAYS, None, None);
+        assert_eq!(cadence.state, CadenceState::NoData);
+        assert!(cadence.remedies.iter().any(|r| r.contains("snippet")));
+    }
+
+    #[test]
+    fn rejections_after_the_last_event_escalate_and_explain_the_code() {
+        let now = Utc::now();
+        let cadence = assess_cadence(
+            now,
+            Some(now - Duration::hours(12)),
+            28,
+            FOURTEEN_DAYS,
+            Some(now - Duration::minutes(5)),
+            Some("origin"),
+        );
+        assert!(cadence.rejecting);
+        assert_eq!(cadence.state, CadenceState::Delayed);
+        assert!(
+            cadence
+                .remedies
+                .iter()
+                .any(|r| r.contains("allowed origins")),
+            "{:?}",
+            cadence.remedies
+        );
+    }
+
+    #[test]
+    fn events_only_before_the_window_count_as_delayed() {
+        let now = Utc::now();
+        let cadence = assess_cadence(
+            now,
+            Some(now - Duration::days(30)),
+            0,
+            FOURTEEN_DAYS,
+            None,
+            None,
+        );
+        assert_eq!(cadence.state, CadenceState::Delayed);
+    }
+
+    // ---- page diagnosis ----
+
+    #[test]
+    fn ignore_script_literals_and_reject_html_beacon() {
+        let mut page =
+            Page::new("<script>const sample = `<script src='/ef691dcaa3fd.js'>`;</script>");
+        page.beacon = Some(ProbeResponse {
+            status: Some(200),
+            content_type: Some("text/html".into()),
+            error: None,
+        });
+        assert_eq!(check(&page.run(), "beacon").status, CheckStatus::Fail);
+        assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn correct_first_party_install_passes_every_check() {
+        let page = Page::first_party("");
+        let checks = page.run();
+        for id in [
+            "page",
+            "scriptTag",
+            "duplicateScripts",
+            "firstPartyProxy",
+            "scriptLoad",
+            "beacon",
+            "writeKey",
+            "origin",
+            "csp",
+            "ingestion",
+        ] {
+            assert_eq!(
+                check(&checks, id).status,
+                CheckStatus::Pass,
+                "{id}: {checks:?}"
+            );
+        }
+        assert!(checks.iter().all(|c| c.status != CheckStatus::Fail));
+    }
+
+    #[test]
+    fn missing_script_fails_with_snippet_remedy() {
+        let page = Page::new("<html><head><script src=\"/app.js\"></script></head></html>");
+        let checks = page.run();
+        let tag = check(&checks, "scriptTag");
+        assert_eq!(tag.status, CheckStatus::Fail);
+        assert!(tag.remedy.as_deref().unwrap().contains("/ef691dcaa3fd.js"));
+    }
+
+    #[test]
+    fn duplicate_scripts_warn() {
+        let mut page = Page::new(String::new());
+        page.html = format!(
+            "<script async src='/ef691dcaa3fd.js'></script>\
+             <SCRIPT src=\"https://slimlytics.com/tracker.js\" data-write-key=\"{}\"></SCRIPT>",
+            page.site.write_key
+        );
+        let checks = page.run();
+        let duplicate = check(&checks, "duplicateScripts");
+        assert_eq!(duplicate.status, CheckStatus::Warn);
+        assert!(duplicate.summary.contains('2'));
+    }
+
+    #[test]
+    fn stale_or_foreign_write_key_fails_without_exposing_it_fully() {
+        let other = Uuid::new_v4();
+        let page = Page::new(format!(
+            "<script src=\"https://slimlytics.com/tracker.js\" data-write-key=\"{other}\" data-endpoint=\"https://slimlytics.com/api/collect\"></script>"
+        ));
+        let checks = page.run();
+        let key = check(&checks, "writeKey");
+        assert_eq!(key.status, CheckStatus::Fail);
+        let json = serde_json::to_string(&checks).unwrap();
+        assert!(!json.contains(&other.to_string()), "{json}");
+        assert!(!json.contains(&page.site.write_key.to_string()), "{json}");
+        let other = other.to_string();
+        assert!(key.summary.contains(&other[other.len() - 4..]));
+        // Loaded straight from the analytics host: works, but blockable.
+        assert_eq!(check(&checks, "firstPartyProxy").status, CheckStatus::Warn);
+    }
+
+    #[test]
+    fn bootstrap_path_with_another_key_is_a_mismatch() {
+        let other = Uuid::new_v4();
+        let page = Page::new(format!(
+            "<script src=\"https://slimlytics.com/p/{other}/9b3c2d1e4f5a\"></script>"
+        ));
+        assert_eq!(check(&page.run(), "writeKey").status, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn page_served_from_an_unlisted_origin_fails_origin_check() {
+        let mut page = Page::first_party("");
+        page.url = Url::parse("https://staging.shop.example.com/").unwrap();
+        let origin = check(&page.run(), "origin").clone();
+        assert_eq!(origin.status, CheckStatus::Fail);
+        assert!(origin
+            .remedy
+            .unwrap()
+            .contains("https://staging.shop.example.com"));
+    }
+
+    #[test]
+    fn csp_blocking_the_script_or_beacon_fails_with_directive_remedy() {
+        let mut page = Page::first_party("");
+        page.csp = Some("default-src 'none'; script-src https://cdn.example.net".into());
+        let csp = check(&page.run(), "csp").clone();
+        assert_eq!(csp.status, CheckStatus::Fail);
+        let remedy = csp.remedy.unwrap();
+        assert!(remedy.contains("script-src"), "{remedy}");
+        assert!(remedy.contains("connect-src"), "{remedy}");
+
+        page.csp = Some("default-src 'self'".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn csp_in_meta_tag_and_direct_install_needs_analytics_origin() {
+        let page = Page::new(format!(
+            "<meta http-equiv=\"Content-Security-Policy\" content=\"script-src 'self'; connect-src 'self'\">\
+             <script src=\"https://slimlytics.com/tracker.js\" data-write-key=\"{}\"></script>",
+            Uuid::nil()
+        ));
+        let mut page = page;
+        page.html = page
+            .html
+            .replace(&Uuid::nil().to_string(), &page.site.write_key.to_string());
+        let csp = check(&page.run(), "csp").clone();
+        assert_eq!(csp.status, CheckStatus::Fail);
+        assert!(csp.remedy.unwrap().contains(ANALYTICS));
+    }
+
+    #[test]
+    fn strict_dynamic_requires_a_nonce_on_the_tag() {
+        let mut page = Page::first_party("");
+        page.csp = Some("script-src 'nonce-r4nd0m' 'strict-dynamic'; connect-src 'self'".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
+        let mut page = Page::first_party(" nonce=\"r4nd0m\"");
+        page.csp = Some("script-src 'nonce-r4nd0m' 'strict-dynamic'; connect-src 'self'".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn spa_with_auto_tracking_disabled_warns() {
+        let mut page = Page::first_party(" data-auto-track=\"false\"");
+        page.html
+            .push_str("<div id=\"__next\"></div><script id=\"__NEXT_DATA__\"></script>");
+        assert_eq!(check(&page.run(), "spa").status, CheckStatus::Warn);
+        let mut page = Page::first_party("");
+        page.html.push_str("<div id=\"__next\"></div>");
+        assert_eq!(check(&page.run(), "spa").status, CheckStatus::Pass);
+        assert_eq!(
+            check(&Page::first_party("").run(), "spa").status,
+            CheckStatus::Skip
+        );
+    }
+
+    #[test]
+    fn proxy_route_serving_html_or_404_fails() {
+        let mut page = Page::first_party("");
+        page.script = Some(ProbeResponse {
+            status: Some(200),
+            content_type: Some("text/html".into()),
+            error: None,
+        });
+        let load = check(&page.run(), "scriptLoad").clone();
+        assert_eq!(load.status, CheckStatus::Fail);
+        assert!(load.summary.contains("HTML"), "{}", load.summary);
+
+        page.script = js_ok();
+        page.beacon = Some(ProbeResponse {
+            status: Some(404),
+            content_type: None,
+            error: None,
+        });
+        assert_eq!(check(&page.run(), "beacon").status, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn ingestion_is_confirmed_only_by_a_recent_event() {
+        let mut page = Page::first_party("");
+        page.last = Some(Utc::now() - Duration::hours(3));
+        assert_eq!(check(&page.run(), "ingestion").status, CheckStatus::Warn);
+        page.last = None;
+        assert_eq!(check(&page.run(), "ingestion").status, CheckStatus::Fail);
+    }
+
+    // ---- destination guard ----
+
+    #[test]
+    fn guard_refuses_private_foreign_and_credentialed_destinations() {
+        let guard = FetchGuard::for_site("shop.example.com");
+        for bad in [
+            "https://127.0.0.1/",
+            "https://10.0.0.5/",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://[::1]/",
+            "https://localhost/",
+            "https://evil.example.net/",
+            "https://shop.example.com.evil.net/",
+            "https://user:pw@shop.example.com/",
+            "https://shop.example.com:8443/",
+            "http://shop.example.com/",
+            "ftp://shop.example.com/",
+            "file:///etc/passwd",
+        ] {
+            let url = Url::parse(bad).unwrap();
+            assert!(validate_destination(&url, &guard).is_err(), "{bad}");
+        }
+        for good in [
+            "https://shop.example.com/pricing",
+            "https://www.shop.example.com/",
+        ] {
+            assert!(
+                validate_destination(&Url::parse(good).unwrap(), &guard).is_ok(),
+                "{good}"
+            );
+        }
+    }
+
+    #[test]
+    fn guard_refuses_a_site_whose_domain_is_a_private_address() {
+        let guard = FetchGuard::for_site("10.0.0.5");
+        assert!(validate_destination(&Url::parse("https://10.0.0.5/").unwrap(), &guard).is_err());
+    }
+
+    /// A one-shot local HTTP server answering each connection with the next canned response.
+    async fn serve(responses: Vec<String>) -> u16 {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for response in responses {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buffer = [0u8; 4096];
+                let _ = socket.read(&mut buffer).await;
+                let response = response.replace("{port}", &port.to_string());
+                socket.write_all(response.as_bytes()).await.unwrap();
+                let _ = socket.shutdown().await;
+            }
+        });
+        port
+    }
+
+    fn loopback_guard() -> FetchGuard {
+        FetchGuard {
+            domain: "localhost".into(),
+            loopback_for_tests: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_get_follows_same_site_redirects_and_reads_csp() {
+        let port = serve(vec![
+            "HTTP/1.1 301 Moved\r\nLocation: http://localhost:{port}/home\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Security-Policy: default-src 'self'\r\nContent-Length: 13\r\nConnection: close\r\n\r\n<html></html>".into(),
+        ])
+        .await;
+        let fetched = guarded_get(
+            Url::parse(&format!("http://localhost:{port}/")).unwrap(),
+            &loopback_guard(),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched.status, 200);
+        assert_eq!(fetched.final_url.path(), "/home");
+        assert_eq!(fetched.csp.as_deref(), Some("default-src 'self'"));
+        assert_eq!(fetched.body, "<html></html>");
+    }
+
+    #[tokio::test]
+    async fn guarded_get_refuses_redirects_to_other_hosts_or_private_addresses() {
+        for location in [
+            "http://169.254.169.254/latest/meta-data/",
+            "http://evil.example.net/",
+            "http://127.0.0.1:{port}/",
+        ] {
+            let port = serve(vec![format!(
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )])
+            .await;
+            let error = guarded_get(
+                Url::parse(&format!("http://localhost:{port}/")).unwrap(),
+                &loopback_guard(),
+                1024,
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("redirect"), "{location}: {error}");
+        }
+    }
+
+    #[tokio::test]
+    async fn guarded_get_stops_redirect_loops_and_caps_the_body() {
+        let hop = "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/again\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_string();
+        let port = serve(vec![
+            hop.clone(),
+            hop.clone(),
+            hop.clone(),
+            hop.clone(),
+            hop,
+        ])
+        .await;
+        let error = guarded_get(
+            Url::parse(&format!("http://localhost:{port}/")).unwrap(),
+            &loopback_guard(),
+            1024,
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("too many redirects"), "{error}");
+
+        let body = "x".repeat(5000);
+        let port = serve(vec![format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 5000\r\nConnection: close\r\n\r\n{body}"
+        )])
+        .await;
+        let fetched = guarded_get(
+            Url::parse(&format!("http://localhost:{port}/")).unwrap(),
+            &loopback_guard(),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched.body.len(), 1024);
+    }
+}

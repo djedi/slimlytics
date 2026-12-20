@@ -1,0 +1,97 @@
+# Installation checks and tracking health
+
+Slimlytics can verify an installation on the live website and tell a quiet site from a broken
+one. Both appear in the dashboard under **Settings → Collection** and are available over the API.
+
+## Collection cadence
+
+`GET /api/sites/{id}/collection-health` (any site member, or an API token with `sites:read`)
+returns the existing counters plus a `cadence` object. Settings refreshes this every minute while visible; it never automatically fetches your website. Example:
+
+```json
+{
+  "acceptedTotal": 4200,
+  "lastAcceptedAt": "2026-12-20T08:00:00Z",
+  "cadence": {
+    "state": "outage",
+    "lastEventAt": "2026-12-20T08:00:00Z",
+    "silentMinutes": 180,
+    "typicalGapMinutes": 1,
+    "expectedEvents": 120.0,
+    "windowEvents": 20000,
+    "rejecting": false,
+    "summary": "Likely outage: no events for 3 h, although recent traffic predicts about 120.",
+    "remedies": ["Run the installation check …", "…"]
+  }
+}
+```
+
+The site's own event rate over the trailing 14 days (or since creation, if younger) predicts how
+many events the current silence should have contained:
+
+| Expected events during the silence | State |
+| --- | --- |
+| none received ever | `noData` |
+| fewer than 3 | `healthy`, or `quiet` on a low-volume site (usual gap ≥ 1 h) that has been silent for over an hour |
+| 3 to under 10 | `delayed` |
+| 10 or more (Poisson chance of a true lull below 0.005%) | `outage` |
+| no events in the window but older ones exist | `delayed` |
+
+A collection rejection newer than the last accepted event, within 24 hours, sets `rejecting` and
+raises `healthy`/`quiet` to `delayed`, with a remedy for the rejection code (for example an
+origin missing from allowed origins). `delayed` and `outage` include the standard remedies.
+
+The external probe in [MONITORING.md](MONITORING.md) can keep using `lastAcceptedAt`; `cadence.state`
+gives a per-site signal that does not page for naturally quiet sites.
+
+## Installation check
+
+`POST /api/sites/{id}/installation-check` with an optional body `{"path": "/pricing"}`
+(default `/`, no query string or fragment). Any site member may run it; API tokens need `sites:write`. Limited to 6 checks per site per minute (HTTP 429).
+
+The server fetches `https://{site domain}{path}` and, on the final page's origin, the site's
+first-party script path and beacon path. It returns `checks`, each `pass`, `warn`, `fail` or
+`skip` with a `summary` and, when something needs fixing, a `remedy`:
+
+| `id` | What it verifies |
+| --- | --- |
+| `page` | The page could be fetched (any failure, refusal or non-2xx ends the report here) |
+| `scriptTag` | A Slimlytics script (first-party path, `/p/{key}/…` bootstrap, `data-write-key` tracker or inline `Slimlytics.init`) is in the served HTML |
+| `duplicateScripts` | Only one tracker is installed |
+| `firstPartyProxy` | The script loads through the site rather than directly from the analytics host |
+| `scriptLoad` | The first-party script path returns JavaScript (HTML means the site's fallback page answered because the proxy route is missing) |
+| `beacon` | The first-party collection path reaches Slimlytics (403 means the origin is not allowed) |
+| `writeKey` | Keys embedded in the page match the site's current write key; keys are reported only as their last four characters |
+| `origin` | The final page origin is one of the site's allowed origins |
+| `csp` | `Content-Security-Policy` headers and `<meta http-equiv>` policies allow the script (`script-src-elem`/`script-src`/`default-src`, including the nonce needed under `'strict-dynamic'`) and its requests (`connect-src`/`default-src`) |
+| `spa` | A client-side router (Next.js, Nuxt, SvelteKit, Angular, React, Gatsby, Vue) is detected; warns when `data-auto-track="false"` would leave route changes untracked |
+| `ingestion` | An event arrived in the last 30 minutes. Open the page in a normal browser (automated browsers are recorded as bot traffic) and check again to confirm |
+
+The page is inspected as served; scripts injected later by a tag manager are not visible to the
+check, so the `scriptTag` remedy says to confirm the tag manager fires.
+
+### Destination guard
+
+The check never becomes a general-purpose fetcher:
+
+* Only the site's domain or its `www.`/apex twin, over HTTPS on port 443, without
+  credentials in the URL. Callers supply a path only; the host comes from the site record.
+* Every address the host resolves to must be public (loopback, private, link-local including
+  `169.254.169.254`, CGNAT, unique-local, documentation and multicast ranges are refused). The
+  connection is pinned to the checked address so DNS cannot rebind between check and connect.
+* Redirects are followed manually, at most 3, and every hop is re-validated with the same rules;
+  a redirect to another host or a private address ends the check.
+* Bodies are capped (1 MiB page, 64 KiB probes) with 5 s connect and 10 s total timeouts. No
+  cookies or credentials are sent.
+
+## Testing
+
+```sh
+cd backend
+cargo test --lib tracking_setup              # cadence, page diagnosis, guard + local redirect server
+TEST_DATABASE_URL=postgres://… cargo test --test tracking_health -- --ignored   # HTTP, permissions, rate limit
+cd ../frontend && npm test -- --run tests/tracking-health.test.ts
+```
+
+The DB tests generate their passwords and signing secrets at runtime and only need a disposable
+PostgreSQL database.

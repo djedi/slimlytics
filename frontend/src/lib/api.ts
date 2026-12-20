@@ -112,6 +112,29 @@ export interface CollectionHealth {
   lastRejectedAt?: string | null;
   lastRejectionCode?: string | null;
   lastTrackerVersion?: string | null;
+  /** Whether the current silence is normal for the site's traffic, with remedies. */
+  cadence?: TrackingCadence;
+}
+export type CadenceState = 'noData' | 'healthy' | 'quiet' | 'delayed' | 'outage';
+export interface TrackingCadence {
+  state: CadenceState;
+  lastEventAt: string | null;
+  silentMinutes: number | null;
+  typicalGapMinutes: number | null;
+  expectedEvents: number | null;
+  windowEvents: number;
+  rejecting: boolean;
+  summary: string;
+  remedies: string[];
+}
+export type InstallationCheckId = 'page' | 'scriptTag' | 'duplicateScripts' | 'firstPartyProxy' | 'scriptLoad' | 'beacon' | 'writeKey' | 'origin' | 'csp' | 'spa' | 'ingestion';
+export interface InstallationCheck { id: InstallationCheckId; status: 'pass' | 'warn' | 'fail' | 'skip'; summary: string; remedy?: string }
+export interface InstallationReport {
+  checkedAt: string;
+  requestedUrl: string;
+  finalUrl: string | null;
+  checks: InstallationCheck[];
+  cadence: TrackingCadence;
 }
 export interface Journey { steps: string[]; sessions: number; visitors: number }
 export interface Attribution {
@@ -518,6 +541,10 @@ export class ApiClient {
   rotateProxyKey(id: string) { return this.request<{ proxyKey: string }>(`/sites/${id}/rotate-proxy-key`, { method: 'POST' }); }
   rotateServerKey(id: string) { return this.request<{ serverWriteKey: string }>(`/sites/${id}/rotate-server-key`, { method: 'POST' }); }
   collectionHealth(id: string) { return this.request<CollectionHealth>(`/sites/${id}/collection-health`, {}, () => ({ acceptedTotal: 0, rejectedTotal: 0 })); }
+  /** Fetches a page on the site's own domain server-side and diagnoses the tracker installation. */
+  installationCheck(id: string, path?: string) {
+    return this.request<InstallationReport>(`/sites/${id}/installation-check`, { method: 'POST', body: JSON.stringify(path ? { path } : {}) });
+  }
   deleteSite(id: string) { return this.request<void>(`/sites/${id}`, { method: 'DELETE' }, () => undefined); }
   /** `traffic` widens the counts beyond people; only the overview, summaries, and dimension reports accept it. */
   async overview(id: string, range: DateRange = DEFAULT_RANGE, traffic: TrafficView = 'human'): Promise<Overview> {

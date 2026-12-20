@@ -101,6 +101,7 @@
   import SiteCard from '#lib/components/rollup/SiteCard.svelte';
   import { planAlert } from '#lib/billing.ts';
   import AntiAdblockSettingsPanel from '#lib/components/AntiAdblockSettings.svelte';
+  import TrackingHealthCard from '#lib/components/TrackingHealthCard.svelte';
   import ReportTable from '#lib/components/ReportTable.svelte';
   import TrafficChart from '#lib/components/TrafficChart.svelte';
   import DateRangePicker from '#lib/components/DateRangePicker.svelte';
@@ -216,6 +217,23 @@
   let aiReferrers = $state<ReportRow[]>([]);
   let aiCrawlers = $state<ReportRow[]>([]);
   let collectionHealth = $state<CollectionHealth | null>(null);
+  // Refresh only the counters, never the outbound installation probe or editable settings.
+  $effect(() => {
+    const id = site?.id;
+    if (!id || view !== 'settings' || demo) return;
+    let active = true;
+    let pending = false;
+    const timer = window.setInterval(async () => {
+      if (pending || document.hidden) return;
+      pending = true;
+      try {
+        const latest = await api.collectionHealth(id);
+        if (active) collectionHealth = latest;
+      } catch { /* Keep the last successful reading until the next poll. */ }
+      finally { pending = false; }
+    }, 60_000);
+    return () => { active = false; window.clearInterval(timer); };
+  });
   // Status and reports are keyed by site (and range), so one site's data can never render
   // under another; the page only ever reads the selected site's entry.
   let searchConsoleBySite = $state<Record<string, SearchConsoleStatus>>({});
@@ -887,12 +905,15 @@
       const generation = bumpBing(id);
       let status: SearchConsoleStatus;
       let bingStatus: BingStatus;
-      [collectionHealth, status, bingStatus, reportSubscriptions] = await Promise.all([
+      collectionHealth = null;
+      const settings = await Promise.all([
         api.collectionHealth(id),
         api.searchConsoleStatus(id),
         api.bingStatus(id),
         api.reportSubscriptions(id)
       ]);
+      if (!current()) return;
+      [collectionHealth, status, bingStatus, reportSubscriptions] = settings;
       if (changes === searchConsoleChanges) setSearchConsole(id, status);
       if (generation === bingGenerations[id]) setBing(id, bingStatus);
     }
@@ -1982,36 +2003,14 @@
           <SiteIconSettingsCard {site} {apiBase} save={saveSiteIcon} />
           {#key site.id}<InternalDomainsSettingsCard {site} save={saveInternalDomains} />{/key}
           {#key site.id}<ExcludedPathsSettingsCard {site} save={saveExcludedPaths} />{/key}
-          <div class="panel settings-card">
-            <p class="eyebrow">Collection</p>
-            <h2>{collectionHealth?.lastAcceptedAt ? 'Receiving events' : 'Waiting for events'}</h2>
-            <dl>
-              <div>
-                <dt>Accepted</dt>
-                <dd>{collectionHealth?.acceptedTotal.toLocaleString() ?? 0}</dd>
-              </div>
-              <div>
-                <dt>Rejected</dt>
-                <dd>{collectionHealth?.rejectedTotal.toLocaleString() ?? 0}</dd>
-              </div>
-              <div>
-                <dt>Last event</dt>
-                <dd>{collectionHealth?.lastAcceptedAt
-                    ? new Date(collectionHealth.lastAcceptedAt).toLocaleString()
-                    : 'Never'}</dd>
-              </div>
-              <div>
-                <dt>Tracker</dt>
-                <dd>{collectionHealth?.lastTrackerVersion ?? 'Unknown'}</dd>
-              </div>
-              {#if collectionHealth?.lastRejectionCode}
-                <div>
-                  <dt>Last rejection</dt>
-                  <dd><code>{collectionHealth.lastRejectionCode}</code></dd>
-                </div>
-              {/if}
-            </dl>
-          </div>
+          {#key site.id}
+            {@const checkedSite = site.id}
+            <TrackingHealthCard
+              health={collectionHealth}
+              domain={site.domain}
+              check={(path) => api.installationCheck(checkedSite, path)}
+            />
+          {/key}
           {#if siteOrigin && ignoreVisitsLinks(siteOrigin)}
             {@const ignoreLinks = ignoreVisitsLinks(siteOrigin)!}
             <div class="panel settings-card">

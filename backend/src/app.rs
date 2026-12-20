@@ -131,6 +131,8 @@ pub struct AppState {
     oauth_register_limiter: RateLimiter,
     /// Unauthenticated passkey sign-in challenges, keyed by client IP.
     passkey_limiter: RateLimiter,
+    /// Installation checks fetch the customer's website, so they are limited per site.
+    install_check_limiter: RateLimiter,
     /// Per-site SSE broadcast channels so events on one site never wake subscribers of another.
     stream_channels: Arc<DashMap<Uuid, broadcast::Sender<StreamMessage>>>,
     /// Short-TTL cache of site collection metadata keyed by write_key.
@@ -164,6 +166,7 @@ impl AppState {
             login_limiter: RateLimiter::new(10, Duration::from_secs(60)),
             oauth_register_limiter: RateLimiter::new(20, Duration::from_secs(3600)),
             passkey_limiter: RateLimiter::new(30, Duration::from_secs(60)),
+            install_check_limiter: RateLimiter::new(6, Duration::from_secs(60)),
             stream_channels: Arc::new(DashMap::new()),
             site_collect_cache: Arc::new(DashMap::new()),
             internal_ips: Arc::new(Vec::new()),
@@ -595,6 +598,10 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/sites/{site_id}/collection-health",
             get(get_collection_health),
+        )
+        .route(
+            "/api/sites/{site_id}/installation-check",
+            post(installation_check),
         )
         .route("/api/sites/summary", get(site_summaries))
         .route("/api/sites/{site_id}/overview", get(overview))
@@ -1753,18 +1760,171 @@ async fn get_collection_health(
     Path(site): Path<Uuid>,
 ) -> Result<Json<CollectionHealth>, ApiError> {
     require_site(&state.pool, user, site, false).await?;
-    Ok(Json(
-        sqlx::query_as(
-            "SELECT COALESCE(accepted_total,0)::bigint accepted_total, \
-             COALESCE(rejected_total,0)::bigint rejected_total, \
-             last_accepted_at,last_rejected_at,last_rejection_code,last_tracker_version \
-             FROM sites LEFT JOIN collection_health ON collection_health.site_id=sites.id \
-             WHERE sites.id=$1",
-        )
-        .bind(site)
-        .fetch_one(&state.pool)
-        .await?,
-    ))
+    Ok(Json(collection_health(&state.pool, site).await?))
+}
+
+/// Trailing window whose event rate sets a site's expected cadence.
+const CADENCE_WINDOW_MINUTES: i64 = 14 * 24 * 60;
+
+async fn collection_health(pool: &PgPool, site: Uuid) -> Result<CollectionHealth, ApiError> {
+    let mut health: CollectionHealth = sqlx::query_as(
+        "SELECT COALESCE(accepted_total,0)::bigint accepted_total, \
+         COALESCE(rejected_total,0)::bigint rejected_total, \
+         last_accepted_at,last_rejected_at,last_rejection_code,last_tracker_version \
+         FROM sites LEFT JOIN collection_health ON collection_health.site_id=sites.id \
+         WHERE sites.id=$1",
+    )
+    .bind(site)
+    .fetch_one(pool)
+    .await?;
+    // The window starts at the site's creation if it is younger than the full window, so a new
+    // site's rate is not diluted by days it did not exist.
+    let (window_events, window_minutes): (i64, i64) = sqlx::query_as(
+        "SELECT (SELECT count(*) FROM events WHERE site_id=$1 AND occurred_at > now() - make_interval(mins => $2::int))::bigint, \
+         LEAST($2::bigint, GREATEST(1, (EXTRACT(EPOCH FROM now() - created_at) / 60)::bigint)) \
+         FROM sites WHERE id=$1",
+    )
+    .bind(site)
+    .bind(CADENCE_WINDOW_MINUTES as i32)
+    .fetch_one(pool)
+    .await?;
+    let now = Utc::now();
+    let cadence = tracking_setup::assess_cadence(
+        now,
+        health.last_accepted_at,
+        window_events,
+        window_minutes,
+        health.last_rejected_at,
+        health.last_rejection_code.as_deref(),
+    );
+    health.cadence = Some(serde_json::to_value(cadence).map_err(|_| ApiError::Internal)?);
+    Ok(health)
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct InstallationCheckInput {
+    /// Path on the site's own domain to inspect; defaults to the home page.
+    path: Option<String>,
+}
+
+/// Largest page body inspected for the tracker tag.
+const INSTALL_CHECK_MAX_BYTES: usize = 1024 * 1024;
+
+/// Fetches the site's own page and first-party proxy routes (only on the site's domain, through
+/// the destination guard) and reports what is wrong with the installation and how to fix it.
+async fn installation_check(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(site_id): Path<Uuid>,
+    body: Option<Json<InstallationCheckInput>>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&state.pool, user, site_id, false).await?;
+    let input = body.map(|Json(input)| input).unwrap_or_default();
+    let path = input.path.unwrap_or_else(|| "/".into());
+    if !path.starts_with('/')
+        || path.starts_with("//")
+        || path.len() > 512
+        || path.contains('?')
+        || path
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || c == '\\' || c == '#')
+    {
+        return Err(ApiError::BadRequest(
+            "path must be a path on the site's domain, such as /pricing".into(),
+        ));
+    }
+    if !state.install_check_limiter.check(&site_id.to_string()) {
+        return Err(ApiError::RateLimited);
+    }
+    let site = fetch_site(&state.pool, site_id).await?;
+    let guard = tracking_setup::FetchGuard::for_site(&site.domain);
+    let requested = Url::parse(&format!("https://{}{path}", site.domain))
+        .map_err(|_| ApiError::BadRequest("invalid path".into()))?;
+    let checked_at = Utc::now();
+    let health = collection_health(&state.pool, site_id).await?;
+    let page =
+        tracking_setup::guarded_get(requested.clone(), &guard, INSTALL_CHECK_MAX_BYTES).await;
+    let page = match page {
+        Ok(page) if (200..300).contains(&page.status) => page,
+        outcome => {
+            let summary = match outcome {
+                Ok(page) => format!("{} returned HTTP {}.", page.final_url, page.status),
+                Err(error) => format!("Could not check {requested}: {error}."),
+            };
+            return Ok(Json(json!({
+                "checkedAt": checked_at,
+                "requestedUrl": requested,
+                "finalUrl": null,
+                "checks": [{
+                    "id": "page",
+                    "status": "fail",
+                    "summary": summary,
+                    "remedy": format!("Make sure https://{} is publicly reachable over HTTPS and redirects only to {} or its www. form; installation checks never follow redirects to other hosts or private addresses.", site.domain, site.domain),
+                }],
+                "cadence": health.cadence,
+            })));
+        }
+    };
+    let origin = page.final_url.origin().ascii_serialization();
+    let probe = |path: &str| {
+        let path_is_script = path == site.anti_adblock_js_path;
+        let expected_init = format!(
+            r#"Slimlytics.init({{"writeKey":"{}","endpoint":"{}","appendWriteKey":false}})"#,
+            site.write_key, site.anti_adblock_beacon_path
+        );
+        let guard = guard.clone();
+        let url = Url::parse(&format!("{origin}{path}"));
+        async move {
+            let Ok(url) = url else {
+                return tracking_setup::ProbeResponse {
+                    error: Some("invalid URL".into()),
+                    ..Default::default()
+                };
+            };
+            match tracking_setup::guarded_get(url, &guard, 64 * 1024).await {
+                Ok(fetched) if path_is_script && fetched.status == 200 && !fetched.body.contains(&expected_init) => tracking_setup::ProbeResponse {
+                    error: Some("expected Slimlytics bootstrap not found; verify the proxy write key and beacon path".into()),
+                    ..Default::default()
+                },
+                Ok(fetched) if !path_is_script && fetched.status == 200 && serde_json::from_str::<Value>(&fetched.body).ok().is_none_or(|body| body["status"] != "ok") => tracking_setup::ProbeResponse {
+                    error: Some("expected Slimlytics collection response not found".into()),
+                    ..Default::default()
+                },
+                Ok(fetched) => tracking_setup::ProbeResponse {
+                    status: Some(fetched.status),
+                    content_type: fetched.content_type,
+                    error: None,
+                },
+                Err(error) => tracking_setup::ProbeResponse {
+                    error: Some(error),
+                    ..Default::default()
+                },
+            }
+        }
+    };
+    let (script, beacon) = tokio::join!(
+        probe(&site.anti_adblock_js_path),
+        probe(&site.anti_adblock_beacon_path)
+    );
+    let checks = tracking_setup::diagnose_page(&tracking_setup::PageProbe {
+        site: &site,
+        analytics_origin: &state.public_url,
+        final_url: &page.final_url,
+        html: &page.body,
+        csp_header: page.csp.as_deref(),
+        script: Some(script),
+        beacon: Some(beacon),
+        last_accepted_at: health.last_accepted_at,
+        now: checked_at,
+    });
+    Ok(Json(json!({
+        "checkedAt": checked_at,
+        "requestedUrl": requested,
+        "finalUrl": page.final_url,
+        "checks": checks,
+        "cadence": health.cadence,
+    })))
 }
 
 async fn delete_site(
