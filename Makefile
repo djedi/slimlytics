@@ -1,7 +1,7 @@
 SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
-.PHONY: help setup env tracker test test-backend test-cli test-frontend test-tracker check build up open dev dev-logs sync-account geoip down logs clean deploy
+.PHONY: help setup env tracker test test-backend test-cli test-frontend test-tracker check build up open dev dev-logs sync-account geoip probe-drill down logs clean deploy
 
 help:
 	@printf '%s\n' \
@@ -17,6 +17,7 @@ help:
 	  'make dev-logs       Follow live-reload frontend and backend logs' \
 	  'make sync-account   Copy the SYNC_EMAIL account from a remote deployment into local Docker' \
 	  'make geoip          Download the free DB-IP City and ASN Lite databases (locations, hosting networks)' \
+	  'make probe-drill    Prove the external availability probe alerts and recovers (local only)' \
 	  'make down           Stop the Docker stack' \
 	  'make logs           Follow Docker logs'
 
@@ -35,7 +36,7 @@ tracker:
 	cp tracker/dist/slimlytics.js frontend/src/lib/server/generated/tracker.iife.txt
 
 test: test-backend test-cli test-tracker test-frontend
-	node --test scripts/server-log-forwarder.test.mjs
+	node --test scripts/server-log-forwarder.test.mjs scripts/availability-probe.test.mjs
 	python3 .github/scripts/local_pr_review_test.py -v
 
 test-backend:
@@ -59,6 +60,7 @@ check:
 	bash -n scripts/deploy-production.sh
 	bash -n scripts/build-prebuilt.sh
 	node --check scripts/server-log-forwarder.mjs
+	node --check scripts/availability-probe.mjs
 	npm --prefix tracker run check
 	npm --prefix frontend run check
 
@@ -102,6 +104,9 @@ geoip:
 	./scripts/update-geoip.sh
 	@if docker compose ps --status running --services 2>/dev/null | grep -qx backend; then \
 	  docker compose restart backend >/dev/null && echo 'Backend restarted with the GeoIP database.'; fi
+
+probe-drill:
+	node scripts/availability-probe.mjs --drill
 
 down:
 	docker compose down
