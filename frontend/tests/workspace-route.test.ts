@@ -21,6 +21,8 @@ it('recovers from #131 in the mounted dashboard and reports subsequent focus fai
   let broken = true;
   vi.stubGlobal('fetch', async (url: string) => {
     if (url.endsWith('/sites') && broken) throw new TypeError('Illegal invocation');
+    // A successful list must remain available even when the independent summary fails.
+    if (url.includes('/sites/summary?')) return new Response(null, { status: 503 });
     return Response.json(url.endsWith('/me') ? { email: 'fixture@example.test' } : []);
   });
   render(Dashboard);

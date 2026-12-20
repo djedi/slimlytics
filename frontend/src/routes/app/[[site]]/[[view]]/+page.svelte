@@ -583,6 +583,7 @@
     // single site skip the heavy multi-site aggregation so the site's own view loads faster.
     const listed = api.sites();
     const summaries = isDeepLink ? null : api.siteSummaries(requested, listed, traffic);
+    let listedAt: Date;
     summaries?.catch(() => {});
     try {
       const loaded = await listed;
@@ -590,6 +591,8 @@
       // Never restore sites missing from a newer, authoritative list.
       snapshots.clear();
       sites = loaded.map((item) => ({ ...item, overview: undefined }));
+      listedAt = new Date();
+      snapshots.remember(currentAccount(), requestedKey, sites, listedAt);
       staleAt = null;
       sitesFailed = false;
       if (summaries) {
@@ -618,7 +621,7 @@
       if (request !== sitesRequest) return;
       // Apply to the current list: sites added or edited while the stats loaded must survive.
       sites = applySummaries(sites, overviews);
-      snapshots.remember(currentAccount(), requestedKey, sites);
+      snapshots.remember(currentAccount(), requestedKey, sites, listedAt);
     } catch {
       // Cards without an overview show as unavailable; the periodic refresh retries.
     } finally {
