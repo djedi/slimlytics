@@ -256,13 +256,51 @@ impl Tag {
     }
 }
 
-fn decode_entities(value: &str) -> String {
-    value
-        .replace("&quot;", "\"")
-        .replace("&#39;", "'")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&amp;", "&")
+fn decode_entities(mut value: &str) -> String {
+    // Decode once: &amp;#47; is literal text, not a slash.
+    let mut out = String::with_capacity(value.len());
+    while let Some((prefix, rest)) = value.split_once('&') {
+        out.push_str(prefix);
+        value = rest;
+        if let Some(number) = rest.strip_prefix('#') {
+            let (digits, radix) = match number.strip_prefix(['x', 'X']) {
+                Some(hex) => (hex, 16),
+                None => (number, 10),
+            };
+            let len = digits
+                .bytes()
+                .take_while(|b| (*b as char).is_digit(radix))
+                .count();
+            if len > 0 {
+                let ch = u32::from_str_radix(&digits[..len], radix)
+                    .ok()
+                    .and_then(char::from_u32);
+                out.push(
+                    ch.filter(|c| *c != '\0')
+                        .unwrap_or(char::REPLACEMENT_CHARACTER),
+                );
+                value = digits[len..].strip_prefix(';').unwrap_or(&digits[len..]);
+                continue;
+            }
+        }
+        let mut decoded = '&';
+        for (name, ch) in [
+            ("quot;", '"'),
+            ("apos;", '\''),
+            ("lt;", '<'),
+            ("gt;", '>'),
+            ("amp;", '&'),
+        ] {
+            if let Some(tail) = rest.strip_prefix(name) {
+                value = tail;
+                decoded = ch;
+                break;
+            }
+        }
+        out.push(decoded);
+    }
+    out.push_str(value);
+    out
 }
 
 /// Finds start tags named `name` with a small tolerant scanner (no script execution and no
@@ -1472,6 +1510,19 @@ mod tests {
             .iter()
             .find(|check| check.id == id)
             .unwrap_or_else(|| panic!("missing check {id}: {checks:?}"))
+    }
+
+    #[test]
+    fn numeric_attribute_references() {
+        let mut page = Page::new(r#"<script src="&#47;ef691dcaa3fd.js"></script>"#);
+        assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Pass);
+        let key = page.site.write_key.to_string().replace('-', "&#x2D;");
+        page.html = format!(r#"<script src="/tracker.js" data-write-key="{key}"></script>"#);
+        assert_eq!(check(&page.run(), "writeKey").status, CheckStatus::Pass);
+        assert_eq!(
+            decode_entities("&amp;#47;&#38;lt;&#x2fZ&#0;"),
+            "&#47;&lt;/Z�"
+        );
     }
 
     // ---- cadence ----
