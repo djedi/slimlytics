@@ -238,6 +238,7 @@ fn check(
 /// An HTML start tag's attributes (names lower-cased) and, for scripts, its inline text.
 #[derive(Debug, Default)]
 struct Tag {
+    offset: usize,
     attrs: Vec<(String, String)>,
     text: String,
 }
@@ -296,7 +297,10 @@ fn find_tags(html: &str, name: &str) -> Vec<Tag> {
         ) {
             continue;
         }
-        let mut tag = Tag::default();
+        let mut tag = Tag {
+            offset: start,
+            ..Default::default()
+        };
         loop {
             while at < bytes.len() && (bytes[at].is_ascii_whitespace() || bytes[at] == b'/') {
                 at += 1;
@@ -413,12 +417,11 @@ fn origin_url(url: &Url) -> Url {
 fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a>> {
     let page_origin = origin_url(probe.final_url);
     // Base URLs affect browser resolution only, never the outbound fetch allowlist.
-    let base = find_tags(probe.html, "base")
+    let document_base = find_tags(probe.html, "base")
         .iter()
-        .find_map(|tag| tag.attr("href"))
-        .and_then(|href| probe.final_url.join(href).ok())
-        .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
-        .unwrap_or_else(|| probe.final_url.clone());
+        .find_map(|tag| tag.attr("href").map(|href| (tag.offset, href)))
+        .and_then(|(offset, href)| probe.final_url.join(href).ok().map(|url| (offset, url)))
+        .filter(|(_, url)| !matches!(url.scheme(), "data" | "javascript"));
 
     let mut found = Vec::new();
     for tag in tags {
@@ -447,6 +450,10 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
             }
             continue;
         };
+        let base = document_base
+            .as_ref()
+            .filter(|(offset, _)| *offset < tag.offset)
+            .map_or(probe.final_url, |(_, url)| url);
         let Ok(resolved) = base.join(src.trim()) else {
             continue;
         };
@@ -635,6 +642,9 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
             }
         }
     }
+    // Policies are in document order. Later meta elements cannot block the
+    // script request retroactively, but still govern future event requests.
+    let mut script_policy_count = policies.len();
     for meta in find_tags(probe.html, "meta") {
         if meta
             .attr("http-equiv")
@@ -642,6 +652,9 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
         {
             if let Some(content) = meta.attr("content") {
                 policies.extend(parse_policies(content));
+                if tracker.is_some_and(|script| meta.offset < script.tag.offset) {
+                    script_policy_count = policies.len();
+                }
             }
         }
     }
@@ -688,8 +701,8 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
     let mut connect_blocked = false;
     let mut unknown_endpoint = false;
 
-    for policy in &policies {
-        {
+    for (index, policy) in policies.iter().enumerate() {
+        if index < script_policy_count {
             if let Some((name, sources)) = ["script-src-elem", "script-src", "default-src"]
                 .into_iter()
                 .find_map(|name| directive(policy, &[name]).map(|s| (name, s)))
@@ -1553,6 +1566,24 @@ mod tests {
         assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
         page.csp = Some("sandbox allow-scripts allow-same-origin; default-src 'self'".into());
         assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn meta_policy_only_restricts_subsequent_requests() {
+        let script = r#"<script src="/ef691dcaa3fd.js"></script>"#;
+        let meta = r#"<meta http-equiv="Content-Security-Policy" content="script-src 'none'; connect-src 'self'">"#;
+        let mut page = Page::new(format!("<head>{script}{meta}</head>"));
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+        page.html = page.html.replace("'self'", "'none'");
+        let checks = page.run();
+        let result = check(&checks, "csp");
+        assert_eq!(result.status, CheckStatus::Fail);
+        assert!(result.summary.contains("connect-src"));
+        assert!(!result.summary.contains("script-src"));
+        page.html = format!("<head>{meta}{script}</head>");
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
+        page.html = format!("<head>{script}<base href='https://cdn.example.com/'></head>");
+        assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Pass);
     }
 
     #[test]
