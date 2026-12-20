@@ -264,8 +264,20 @@ fn find_tags(html: &str, name: &str) -> Vec<Tag> {
     let close = format!("</{name}");
     let mut tags = Vec::new();
     let mut from = 0;
-    while let Some(found) = lower[from..].find(&open) {
-        let mut at = from + found + open.len();
+    while let Some(found) = lower[from..].find('<') {
+        let start = from + found;
+        if lower[start..].starts_with("<!--") {
+            let content = start + 4;
+            from = lower[content..]
+                .find("-->")
+                .map_or(bytes.len(), |end| content + end + 3);
+            continue;
+        }
+        if !lower[start..].starts_with(&open) {
+            from = start + 1;
+            continue;
+        }
+        let mut at = start + open.len();
         from = at;
         if !matches!(
             bytes.get(at),
@@ -369,6 +381,18 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
     let analytics = Url::parse(probe.analytics_origin).unwrap_or_else(|_| page_origin.clone());
     let mut found = Vec::new();
     for tag in tags {
+        if tag.attr("type").is_some_and(|value| {
+            !matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "" | "module"
+                    | "text/javascript"
+                    | "application/javascript"
+                    | "text/ecmascript"
+                    | "application/ecmascript"
+            )
+        }) {
+            continue;
+        }
         let Some(src) = tag.attr("src").filter(|src| !src.trim().is_empty()) else {
             if tag.text.contains("Slimlytics.init") {
                 found.push(TrackerTag {
@@ -392,8 +416,10 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
             found.push(TrackerTag {
                 kind: TrackerKind::FirstParty,
                 tag,
-                script_origin: page_origin.clone(),
-                connect_origin: page_origin.clone(),
+                script_origin: resolved.clone(),
+                connect_origin: page_origin
+                    .join(&probe.site.anti_adblock_beacon_path)
+                    .unwrap_or_else(|_| page_origin.clone()),
                 key: None,
             });
         } else if segments.len() >= 2 && segments[0] == "p" && Uuid::parse_str(segments[1]).is_ok()
@@ -401,19 +427,30 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
             found.push(TrackerTag {
                 kind: TrackerKind::Bootstrap,
                 tag,
-                script_origin: origin.clone(),
-                connect_origin: origin,
+                script_origin: resolved.clone(),
+                connect_origin: page_origin
+                    .join(&format!("/{}", segments.get(2).unwrap_or(&"")))
+                    .unwrap_or_else(|_| page_origin.clone()),
                 key: Some(segments[1].to_ascii_lowercase()),
             });
         } else if let Some(key) = tag.attr("data-write-key") {
-            let connect_origin = tag
+            let endpoint = tag
                 .attr("data-endpoint")
-                .and_then(|endpoint| resolved.join(endpoint).ok())
-                .map_or_else(|| origin.clone(), |endpoint| origin_url(&endpoint));
+                .filter(|v| !v.is_empty())
+                .unwrap_or("/api/collect");
+            let endpoint = if endpoint.contains("{writeKey}") {
+                endpoint.replacen("{writeKey}", key.trim(), 1)
+            } else {
+                format!("{}/{}", endpoint.trim_end_matches('/'), key.trim())
+            };
+            let connect_origin = probe
+                .final_url
+                .join(&endpoint)
+                .unwrap_or_else(|_| page_origin.clone());
             found.push(TrackerTag {
                 kind: TrackerKind::Direct,
                 tag,
-                script_origin: origin,
+                script_origin: resolved,
                 connect_origin,
                 key: Some(key.trim().to_ascii_lowercase()),
             });
@@ -516,7 +553,20 @@ fn source_allows(source: &str, target: &Url, page: &Url) -> bool {
             .port_or_known_default()
             .is_some_and(|actual| actual.to_string() == port),
     };
-    scheme_ok && host_ok && port_ok
+    let path_ok = source
+        .split_once("://")
+        .map_or(source, |(_, rest)| rest)
+        .find('/')
+        .is_none_or(|_| {
+            let rest = source.split_once("://").map_or(source, |(_, rest)| rest);
+            let path = &rest[authority.len()..];
+            if path.ends_with('/') {
+                target.path().starts_with(path)
+            } else {
+                target.path() == path
+            }
+        });
+    scheme_ok && host_ok && port_ok && path_ok
 }
 
 fn csp_source_for(target: &Url, page: &Url) -> String {
@@ -565,7 +615,7 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
     let mut connect_blocked = false;
     let mut nonce_needed = false;
     for policy in &policies {
-        if tracker.kind != TrackerKind::Inline {
+        {
             if let Some(sources) =
                 directive(policy, &["script-src-elem", "script-src", "default-src"])
             {
@@ -577,7 +627,16 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
                         .iter()
                         .any(|source| source == &format!("'nonce-{nonce}'"))
                 });
-                let allowed = if strict_dynamic {
+                let allowed = if tracker.kind == TrackerKind::Inline {
+                    nonce_ok
+                        || (!strict_dynamic
+                            && sources
+                                .iter()
+                                .any(|s| s.eq_ignore_ascii_case("'unsafe-inline'"))
+                            && !sources
+                                .iter()
+                                .any(|s| s.starts_with("'nonce-") || s.starts_with("'sha")))
+                } else if strict_dynamic {
                     nonce_needed |= !nonce_ok;
                     nonce_ok
                 } else {
@@ -607,7 +666,9 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
     let mut remedies = Vec::new();
     if script_blocked {
         blocked.push("script-src");
-        remedies.push(if nonce_needed {
+        remedies.push(if tracker.kind == TrackerKind::Inline {
+            "authorize the inline initialization with a matching CSP nonce or move it to an allowed external script".into()
+        } else if nonce_needed {
             "add the page's CSP nonce to the tracker <script> tag (script-src uses 'strict-dynamic', so host allowlists are ignored)".to_string()
         } else {
             format!(
@@ -1351,6 +1412,32 @@ mod tests {
     }
 
     // ---- page diagnosis ----
+
+    #[test]
+    fn disabled_markup_is_not_an_installation() {
+        let page = Page::new("<!-- <script src='/ef691dcaa3fd.js'></script> -->");
+        assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn csp_checks_inline_and_case_sensitive_paths() {
+        let mut page = Page::new("<script>Slimlytics.init({})</script>");
+        page.csp = Some("script-src 'self'".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
+        page.html = "<script nonce='ok'>Slimlytics.init({})</script>".into();
+        page.csp = Some("script-src 'nonce-ok'".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+        let mut page = Page::first_party("");
+        for policy in [
+            "script-src https://shop.example.com/assets/",
+            "connect-src https://shop.example.com/9B3c2d1e4f5a",
+        ] {
+            page.csp = Some(policy.into());
+            assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
+        }
+        page.csp = Some("script-src https://shop.example.com/ef691dcaa3fd.js; connect-src https://shop.example.com/".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+    }
 
     #[test]
     fn ignore_script_literals_and_reject_html_beacon() {
