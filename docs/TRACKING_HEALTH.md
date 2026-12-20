@@ -75,6 +75,9 @@ When an external script relies on hash authorization, each applicable policy mus
 supported integrity hashes or authorize the script another way. A hash match gives a warning,
 not proof that the served bytes match. Check the browser console for integrity errors.
 
+An inline initializer's nonce or hash does not authorize the library that defines `Slimlytics`.
+Under script restrictions, an allowed initializer therefore still gets a warning. Check the
+browser console for blocked library loads and verify the collection URL in the Network panel.
 For inline initialization, the check cannot determine `autoTrack` without running JavaScript.
 On a detected SPA, navigate between routes and confirm one page view per change in the Network panel.
 

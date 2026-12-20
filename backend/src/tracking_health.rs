@@ -801,6 +801,7 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
     let mut script_blocks = std::collections::BTreeSet::new();
     let mut connect_blocked = false;
     let mut unknown_endpoint = false;
+    let mut unverified_library = false;
 
     for (index, policy) in policies.iter().enumerate() {
         if index < script_policy_count {
@@ -813,6 +814,9 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
                     .any(|s| s.eq_ignore_ascii_case("'strict-dynamic'"));
                 let nonce_ok = nonce.as_ref().is_some_and(|n| sources.contains(n));
                 let allowed = if let Some(hashes) = &hashes {
+                    // Authorization of the init call does not extend to the script
+                    // or bundle that defines Slimlytics.
+                    unverified_library = true;
                     nonce_ok
                         || sources.iter().any(|s| hashes.contains(s))
                         || (!strict_dynamic
@@ -854,6 +858,14 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
                 .iter()
                 .any(|source| source_allows(source, &tracker.connect_origin, &page));
         }
+    }
+    if script_blocks.is_empty() && unverified_library {
+        return check(
+            "csp",
+            CheckStatus::Warn,
+            "CSP permits the inline initialization, but the tracker library was not verified.",
+            Some("Check the browser console for CSP errors loading the library before Slimlytics.init. Verify the collection request against connect-src or default-src in the Network panel.".into()),
+        );
     }
     if script_blocks.is_empty() && unknown_endpoint {
         return check("csp", CheckStatus::Warn, "Cannot verify the inline tracker's collection endpoint without running JavaScript.", Some("Inspect the actual request in the browser Network panel and compare its URL with connect-src or default-src.".into()));
@@ -1600,10 +1612,24 @@ mod tests {
     }
 
     #[test]
+    fn inline_nonce_does_not_authorize_the_external_library() {
+        let mut page = Page::new(
+            "<script src='/tracker.js'></script><script nonce='ok'>Slimlytics.init({})</script>",
+        );
+        page.csp = Some("script-src 'nonce-ok'".into());
+        let checks = page.run();
+        let result = check(&checks, "csp");
+        assert_eq!(result.status, CheckStatus::Warn);
+        assert!(result.summary.contains("library"));
+        page.csp = Some("script-src 'none'".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
+    }
+
+    #[test]
     fn inline_hash_matches_exact_text() {
         let mut page = Page::new("<script>Slimlytics.init({})</script>");
         page.csp = Some("script-src 'sha256-UKrncl34LNziTzcNi1++dMvQo82zXoldLUYSsQa4yts='".into());
-        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Warn);
         page.html = "<script> Slimlytics.init({})</script>".into();
         assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
     }
@@ -1791,7 +1817,7 @@ mod tests {
         assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
         page.html = "<script nonce='ok'>Slimlytics.init({})</script>".into();
         page.csp = Some("script-src 'nonce-ok'".into());
-        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Warn);
         let mut page = Page::first_party("");
         for policy in [
             "script-src https://shop.example.com/assets/",
