@@ -1,0 +1,52 @@
+name: Browser E2E
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  playwright:
+    # PR code (including forks) only runs on a fresh GitHub-hosted VM here.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      COMPOSE_PROJECT_NAME: slimlytics-e2e-${{ github.run_id }}-${{ github.run_attempt }}
+      COMPOSE_FILE: compose.yaml:compose.ci.yaml
+      BIND_ADDRESS: 127.0.0.1
+      HTTP_PORT: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Generate disposable Compose environment
+        run: ./scripts/generate-env.sh
+      - name: Install locked Playwright and browser dependencies
+        working-directory: frontend/e2e
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          npx playwright install --with-deps --only-shell chromium firefox webkit
+      - name: Build and start disposable production images
+        run: docker compose up -d --build --wait --wait-timeout 180
+      - name: Exercise dashboard in Chromium, Firefox and WebKit
+        run: |
+          port="$(docker compose port caddy 80)"
+          export E2E_BASE_URL="http://127.0.0.1:${port##*:}"
+          curl --fail --silent --show-error "$E2E_BASE_URL/ready"
+          cd frontend/e2e
+          npx playwright test --project=chromium --project=firefox --project=webkit --reporter=./reporter.ts
+      - name: Keep sanitized browser diagnostics
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: e2e-diagnostics-${{ github.run_id }}-${{ github.run_attempt }}
+          path: frontend/e2e/test-results/**/diagnostics.json
+          if-no-files-found: warn
+          retention-days: 7
+      - name: Remove disposable stack and volumes
+        if: always()
+        run: docker compose down -v

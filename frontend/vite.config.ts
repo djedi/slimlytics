@@ -24,5 +24,11 @@ export default defineConfig({
     hmr: hmrClientPort ? { clientPort: hmrClientPort } : undefined,
     watch: usePolling ? { usePolling: true, interval: 300 } : undefined
   },
-  test: { environment: 'jsdom', setupFiles: ['./tests/setup.ts'], restoreMocks: true }
+  // Browser specs under e2e/ run with Playwright against the production stack, not Vitest.
+  test: {
+    environment: 'jsdom',
+    setupFiles: ['./tests/setup.ts'],
+    restoreMocks: true,
+    exclude: ['**/node_modules/**', 'e2e/**']
+  }
 });
