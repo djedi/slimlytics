@@ -260,8 +260,7 @@ fn decode_entities(value: &str) -> String {
 fn find_tags(html: &str, name: &str) -> Vec<Tag> {
     let lower = html.to_ascii_lowercase();
     let bytes = html.as_bytes();
-    let open = format!("<{name}");
-    let close = format!("</{name}");
+
     let mut tags = Vec::new();
     let mut from = 0;
     while let Some(found) = lower[from..].find('<') {
@@ -273,11 +272,18 @@ fn find_tags(html: &str, name: &str) -> Vec<Tag> {
                 .map_or(bytes.len(), |end| content + end + 3);
             continue;
         }
-        if !lower[start..].starts_with(&open) {
+        if !bytes.get(start + 1).is_some_and(u8::is_ascii_alphabetic) {
             from = start + 1;
             continue;
         }
-        let mut at = start + open.len();
+        let mut at = start + 1;
+        while at < bytes.len()
+            && !bytes[at].is_ascii_whitespace()
+            && !matches!(bytes[at], b'/' | b'>')
+        {
+            at += 1;
+        }
+        let element = &lower[start + 1..at];
         from = at;
         if !matches!(
             bytes.get(at),
@@ -335,16 +341,39 @@ fn find_tags(html: &str, name: &str) -> Vec<Tag> {
                 tag.attrs.push((key, decode_entities(&value)));
             }
         }
-        if name == "script" {
+        if matches!(
+            element,
+            "script"
+                | "title"
+                | "textarea"
+                | "style"
+                | "noscript"
+                | "template"
+                | "iframe"
+                | "xmp"
+                | "noembed"
+                | "noframes"
+        ) {
+            let close = format!("</{element}");
             let start = at.min(bytes.len());
             let end = lower[start..]
-                .find(&close)
+                .match_indices(&close)
+                .find(|(pos, _)| {
+                    bytes
+                        .get(start + pos + close.len())
+                        .is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+                })
+                .map(|(pos, _)| pos)
                 .map_or(bytes.len(), |end| start + end);
-            tag.text = html[start..end].to_string();
+            if element == name {
+                tag.text = html[start..end].to_string();
+            }
             at = end;
         }
         from = at.min(bytes.len());
-        tags.push(tag);
+        if element == name {
+            tags.push(tag);
+        }
     }
     tags
 }
@@ -378,6 +407,13 @@ fn origin_url(url: &Url) -> Url {
 
 fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a>> {
     let page_origin = origin_url(probe.final_url);
+    // Base URLs affect browser resolution only, never the outbound fetch allowlist.
+    let base = find_tags(probe.html, "base")
+        .iter()
+        .find_map(|tag| tag.attr("href"))
+        .and_then(|href| probe.final_url.join(href).ok())
+        .filter(|url| !matches!(url.scheme(), "data" | "javascript"))
+        .unwrap_or_else(|| probe.final_url.clone());
     let analytics = Url::parse(probe.analytics_origin).unwrap_or_else(|_| page_origin.clone());
     let mut found = Vec::new();
     for tag in tags {
@@ -405,7 +441,7 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
             }
             continue;
         };
-        let Ok(resolved) = probe.final_url.join(src.trim()) else {
+        let Ok(resolved) = base.join(src.trim()) else {
             continue;
         };
         let origin = origin_url(&resolved);
@@ -417,7 +453,7 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
                 kind: TrackerKind::FirstParty,
                 tag,
                 script_origin: resolved.clone(),
-                connect_origin: page_origin
+                connect_origin: base
                     .join(&probe.site.anti_adblock_beacon_path)
                     .unwrap_or_else(|_| page_origin.clone()),
                 key: None,
@@ -428,7 +464,7 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
                 kind: TrackerKind::Bootstrap,
                 tag,
                 script_origin: resolved.clone(),
-                connect_origin: page_origin
+                connect_origin: base
                     .join(&format!("/{}", segments.get(2).unwrap_or(&"")))
                     .unwrap_or_else(|_| page_origin.clone()),
                 key: Some(segments[1].to_ascii_lowercase()),
@@ -443,10 +479,7 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
             } else {
                 format!("{}/{}", endpoint.trim_end_matches('/'), key.trim())
             };
-            let connect_origin = probe
-                .final_url
-                .join(&endpoint)
-                .unwrap_or_else(|_| page_origin.clone());
+            let connect_origin = base.join(&endpoint).unwrap_or_else(|_| page_origin.clone());
             found.push(TrackerTag {
                 kind: TrackerKind::Direct,
                 tag,
@@ -1412,6 +1445,16 @@ mod tests {
     }
 
     // ---- page diagnosis ----
+
+    #[test]
+    fn base_and_meta_in_script_text_are_inert_but_real_base_changes_destination() {
+        let mut page = Page::first_party("");
+        page.html.push_str(r#"<script>const example = `<base href='https://cdn.example.com/'><meta http-equiv="Content-Security-Policy" content="default-src 'none'">`;</script>"#);
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+        page.html
+            .insert_str(0, "<base href='https://cdn.example.com/'>");
+        assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Fail);
+    }
 
     #[test]
     fn disabled_markup_is_not_an_installation() {
