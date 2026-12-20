@@ -46,7 +46,7 @@ export async function createSites(request: APIRequestContext, account: Account, 
 }
 
 /** Signs in through the real login form, so the browser's own fetch carries the credentials. */
-export async function signIn(page: Page, account: Account) {
+export async function signIn(page: Page, account: Pick<Account, 'email' | 'password'>) {
   await page.goto('/login');
   await page.getByLabel('Email address').fill(account.email);
   await page.getByLabel('Password', { exact: true }).fill(account.password);

@@ -1,5 +1,9 @@
 .git
-.github
+.github/*
+!.github/workflows/
+.github/workflows/*
+!.github/workflows/e2e.yml
+!.github/workflows/deployment-smoke.yml
 .hermes
 .env
 .env.*

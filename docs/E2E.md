@@ -63,6 +63,73 @@ Only point `E2E_BASE_URL` at a disposable stack: the suite registers accounts an
 The helpers that need no browser (sanitizer, seed plan, guard, CI wiring) are unit-tested by
 `frontend/tests/e2e-harness.test.ts` in the normal `npm test` run.
 
+## Deployment smoke checks
+
+`scripts/smoke-deployment.sh` (spec: `frontend/e2e/smoke/deployment.spec.ts`, config:
+`frontend/e2e/smoke.config.ts`) checks a deployed instance with an authenticated session.
+It reuses the browser journey's sign-in and browser guard, but it never registers accounts or
+creates sites on the target. In Chromium it:
+
+1. requires `/health` to report **exactly** `SMOKE_EXPECTED_REVISION` (the backend reads
+   `SLIMLYTICS_REVISION`; `deploy-production.sh` persists it in `.deploy-revision.env` and checks it again after deploying)
+   and requires `/ready` to return 200;
+2. signs in over the API and **aborts before writing anything** unless the account is
+   non-admin, `/api/admin/overview` refuses it (403), and it can see exactly one site,
+   `SMOKE_SITE_ID`, on a `*.example.test` domain;
+3. signs in through the real login form;
+4. sends one marker page view (`/smoke/<run>`) with the browser's own `fetch`. The marker is
+   flagged as automation, so it only shows under All traffic;
+5. checks `/api/sites/summary` for the sole site's exact view and trend counts in both modes,
+   and requires today's overview to contain integer metrics, a non-empty trend and an
+   All-traffic page view count that rose by exactly 1. People page views must not change;
+6. requires the dashboard to show the same People and All-traffic numbers as the API.
+
+Any uncaught exception, `console.error`, API 4xx/5xx or failed request also fails the run,
+and the run keeps the same sanitized `diagnostics.json`.
+
+| Variable | Meaning |
+| --- | --- |
+| `SMOKE_BASE_URL` | HTTPS origin (plain HTTP only on loopback) |
+| `SMOKE_EXPECTED_REVISION` | full 40/64-hex commit id; branch names and short ids are rejected |
+| `SMOKE_EMAIL`, `SMOKE_PASSWORD` | the synthetic fixture account |
+| `SMOKE_SITE_ID` | the fixture's only site |
+
+If any variable is missing or invalid, the script exits nonzero. The error names each
+variable but never prints its value, and no browser starts.
+
+**Fixture (one-time, by an operator):** register a dedicated account (e.g.
+`smoke@example.test` or `smoke-<lowercase-id>@example.test`), keep it non-admin, and grant
+it only the `viewer` role on one dedicated site owned by a separate operator account
+on a `*.example.test` domain with timezone UTC. Its collect allowlist must contain only the
+deployment's own origin. Never use a real customer or admin account. The only data the smoke
+writes is one automated page view per run in that site.
+
+**CI:**
+- `Browser E2E` builds a disposable stack with `SLIMLYTICS_REVISION=${{ github.sha }}`.
+  `scripts/provision-smoke-fixture.mjs` (loopback only) creates a throwaway fixture, and the
+  smoke runs against it on every PR.
+- `Deployment smoke` runs by `workflow_dispatch` on main with read-only permissions. Restrict
+  the GitHub environment to main and require operator approval before releasing secrets. Its only
+  input is `revision`. It reads `vars.SMOKE_BASE_URL`, `vars.SMOKE_SITE_ID`,
+  `secrets.SMOKE_EMAIL` and `secrets.SMOKE_PASSWORD` from the `deployment-smoke` GitHub
+  environment. A successful `deploy-production.sh` prints the exact command:
+  `gh workflow run deployment-smoke.yml -f revision=<sha>`.
+
+Run it locally against the disposable stack from [Running locally](#running-locally):
+
+```sh
+fixture=$(mktemp)
+node scripts/provision-smoke-fixture.mjs "$E2E_BASE_URL" > "$fixture" || exit 1
+set -a; . "$fixture"; rm -f "$fixture"
+SMOKE_EXPECTED_REVISION=$SLIMLYTICS_REVISION; set +a   # start with compose.ci.yaml overlay and export SLIMLYTICS_REVISION=$(git rev-parse HEAD)
+docker compose exec -T db psql -U slimlytics -d slimlytics -v ON_ERROR_STOP=1 \
+  -v site="$SMOKE_SITE_ID" -v email="$SMOKE_EMAIL" <<'SQL'
+UPDATE site_memberships SET role='viewer'
+WHERE site_id=:'site' AND user_id=(SELECT id FROM users WHERE email=:'email');
+SQL
+bash scripts/smoke-deployment.sh
+```
+
 ## Maintenance
 
 - Update the pinned Playwright dependency and lockfile together and reinstall the browsers.

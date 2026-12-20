@@ -5,6 +5,8 @@ services:
       interval: 1s
       retries: 60
   backend:
+    environment:
+      SLIMLYTICS_REVISION: ${SLIMLYTICS_REVISION:-}
     healthcheck:
       interval: 1s
       retries: 60

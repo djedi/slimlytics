@@ -245,6 +245,10 @@ rsync -a --delete \
   --exclude /.prebuilt \
   "$rollback/" "$app/"
 cd "$app"
+# Report the restored release on /health; an unreadable or malformed record reports null instead.
+rollback_revision="$(cat .deploy-revision 2>/dev/null || true)"
+[[ "$rollback_revision" =~ ^[0-9a-f]{40}$ ]] || rollback_revision=''
+export SLIMLYTICS_REVISION="$rollback_revision"
 compose=(docker compose -f compose.yaml -f compose.proxy.yaml)
 "${compose[@]}" config -q
 "${compose[@]}" up -d --build --remove-orphans --wait --wait-timeout 240
@@ -296,6 +300,9 @@ apply_marker=$9
 [[ -L "$app/$lock_name" && "$(readlink -- "$app/$lock_name")" == "$lock_token" ]] || { echo 'Deployment lock was lost or replaced before Compose application.' >&2; exit 1; }
 cd "$app"
 printf '%s\n' "$revision" > .deploy-revision
+# /health reports this, so smoke checks can prove which release is serving.
+export SLIMLYTICS_REVISION="$revision"
+printf 'SLIMLYTICS_REVISION=%s\n' "$revision" > .deploy-revision.env
 # Refresh the monthly GeoIP database; a download failure must not block the release.
 ./scripts/update-geoip.sh || echo 'Warning: GeoIP update failed; continuing with the existing database.' >&2
 compose=(docker compose -f compose.yaml -f compose.proxy.yaml)
@@ -324,7 +331,7 @@ $apply_complete || {
 }
 
 printf 'Verifying public health, redirect, exact API contract, and Scalar CSS...\n'
-PUBLIC_URL="$public_url" EXPECTED_SCALAR_ASSETS_JSON="$expected_scalar_assets_json" python3 - <<'PY'
+PUBLIC_URL="$public_url" EXPECTED_REVISION="$revision" EXPECTED_SCALAR_ASSETS_JSON="$expected_scalar_assets_json" python3 - <<'PY'
 import hashlib
 import json
 import os
@@ -346,6 +353,12 @@ def require(condition, message):
 for endpoint in ('/health', '/ready'):
     with urllib.request.urlopen(base + endpoint, timeout=30) as response:
         require(response.status == 200, f'{endpoint} returned {response.status}')
+        if endpoint == '/health':
+            deployed_revision = json.load(response).get('revision')
+            require(
+                deployed_revision == os.environ['EXPECTED_REVISION'],
+                f'/health reports revision {deployed_revision!r}, expected {os.environ["EXPECTED_REVISION"]}',
+            )
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -394,3 +407,4 @@ trap - ERR HUP INT TERM
 release_lock
 trap - EXIT
 printf 'Deployed %s successfully to %s\n' "$short_revision" "$public_url"
+printf 'Run the authenticated smoke: gh workflow run deployment-smoke.yml -f revision=%s\n' "$revision"
