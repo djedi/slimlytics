@@ -59,6 +59,7 @@ services:
       TRUST_PROXY: ${TRUST_PROXY:-false}
       # Populated by `make geoip` (DB-IP City Lite). Missing file = locations disabled.
       GEOIP_DATABASE_PATH: ${GEOIP_DATABASE_PATH:-/data/geoip/dbip-city-lite.mmdb}
+      GEOIP_ASN_DATABASE_PATH: ${GEOIP_ASN_DATABASE_PATH:-/data/geoip/dbip-asn-lite.mmdb}
       # Hosted-plan billing (off by default; self-hosted installs need none of this).
       BILLING_ENABLED: ${BILLING_ENABLED:-false}
       BILLING_PLANS_FILE: ${BILLING_PLANS_FILE:-}

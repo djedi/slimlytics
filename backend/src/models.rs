@@ -33,6 +33,10 @@ pub struct Site {
     pub icon_foreground: Option<String>,
     /// When the stored favicon last changed; `None` if none has been fetched.
     pub icon_updated_at: Option<DateTime<Utc>>,
+    /// Extra hosts whose referrals are internal navigation; see `internal_referrer_hosts`.
+    pub internal_domains: Vec<String>,
+    /// Path patterns whose events are never collected; see `path_rules`.
+    pub excluded_paths: Vec<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -56,6 +60,16 @@ pub struct SiteInput {
     #[serde(default = "retention")]
     #[serde(alias = "retention_days")]
     pub retention_days: i32,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct InternalDomainsInput {
+    pub domains: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ExcludedPathsInput {
+    pub paths: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -216,6 +216,8 @@ mod tests {
             icon_background_end: None,
             icon_foreground: None,
             icon_updated_at: None,
+            internal_domains: Vec::new(),
+            excluded_paths: Vec::new(),
             created_at: Utc::now(),
         }
     }
