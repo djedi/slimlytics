@@ -3164,6 +3164,256 @@
         "description": "Initials on a colored tile, or the site's favicon (fetched from https://{domain}/ and stored)."
       }
     },
+    "/api/sites/{siteId}/internal-domains": {
+      "put": {
+        "tags": [
+          "Sites"
+        ],
+        "summary": "Set the site's internal referrer domains",
+        "operationId": "updateInternalDomains",
+        "responses": {
+          "200": {
+            "description": "Updated site",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Site"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "Failed to deserialize path parameters"
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required or invalid/expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Credential lacks permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal service error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Request Content-Type is not application/json",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "JSON body could not be deserialized",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/InternalDomainsInput"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "siteId",
+            "in": "path",
+            "required": true,
+            "description": "Site UUID",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "description": "Extra hosts whose referrals count as navigation within the site, such as an app domain or a payment provider's return page. The site's own domain and its subdomains always do. Referrer and source reports group these referrals as (internal). Owners and admins only; at most 50 domains."
+      }
+    },
+    "/api/sites/{siteId}/excluded-paths": {
+      "put": {
+        "tags": [
+          "Sites"
+        ],
+        "summary": "Set the site's excluded page patterns",
+        "operationId": "updateExcludedPaths",
+        "responses": {
+          "200": {
+            "description": "Updated site",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Site"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              },
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "Failed to deserialize path parameters"
+              }
+            }
+          },
+          "401": {
+            "description": "Authentication required or invalid/expired credential",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "Credential lacks permission",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Resource not found",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Internal service error",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Error"
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "Request Content-Type is not application/json",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "JSON body could not be deserialized",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ExcludedPathsInput"
+              }
+            }
+          }
+        },
+        "parameters": [
+          {
+            "name": "siteId",
+            "in": "path",
+            "required": true,
+            "description": "Site UUID",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ],
+        "description": "Path patterns whose events the site never collects, such as an admin area or a signed-in app on the same domain. `*` matches any characters (`/admin-*`, `/app/*`). Matching browser and server events are acknowledged but not stored; events already collected are kept. Owners and admins only; at most 50 patterns."
+      }
+    },
     "/api/sites/{siteId}/anti-adblock": {
       "put": {
         "tags": [
@@ -6561,7 +6811,7 @@
         "security": [{"serverWriteKey": []}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["events"], "properties": {"events": {"type": "array", "minItems": 1, "maxItems": 100, "items": {"type": "object", "required": ["url", "userAgent", "clientIp"], "properties": {"idempotencyKey": {"type": "string", "minLength": 8, "maxLength": 128}, "url": {"type": "string", "format": "uri"}, "userAgent": {"type": "string", "maxLength": 1024}, "clientIp": {"type": "string"}, "occurredAt": {"type": "string", "format": "date-time"}, "referrer": {"type": "string", "format": "uri"}, "method": {"type": "string", "enum": ["GET", "HEAD"]}, "status": {"type": "integer", "minimum": 100, "maximum": 599}, "eventName": {"type": "string", "pattern": "^[A-Za-z0-9_.-]{1,64}$", "default": "pageview"}, "confirmed": {"type": "boolean", "default": false, "description": "The caller's server confirmed this custom event, so it is counted even when its userAgent is classified as automated. Rejected with 400 on pageview events, which keep bot filtering."}, "properties": {"type": ["object", "null"], "additionalProperties": true, "description": "Flat event properties with the same limits as /api/collect: at most 16 KB serialized; a non-object is rejected with 400. A numeric revenue (0-1e12) and a three-letter currency are recorded as revenue. Never send personal data. Sent method and status override same-named properties."}}}}}}}}},
         "responses": {
-          "202": {"description": "Batch processed", "content": {"application/json": {"schema": {"type": "object", "properties": {"accepted": {"type": "integer"}, "duplicates": {"type": "integer"}}}}}},
+          "202": {"description": "Batch processed", "content": {"application/json": {"schema": {"type": "object", "properties": {"accepted": {"type": "integer"}, "duplicates": {"type": "integer"}, "excluded": {"type": "integer", "description": "Events on the site's excluded paths, acknowledged but not stored."}}}}}},
           "400": {"$ref": "#/components/responses/BadRequest"},
           "404": {"$ref": "#/components/responses/NotFound"},
           "429": {"description": "Rate limited"},
@@ -7370,6 +7620,38 @@
         },
         "additionalProperties": false
       },
+      "InternalDomainsInput": {
+        "type": "object",
+        "required": [
+          "domains"
+        ],
+        "properties": {
+          "domains": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "string",
+              "example": "checkout.stripe.com"
+            }
+          }
+        }
+      },
+      "ExcludedPathsInput": {
+        "type": "object",
+        "required": [
+          "paths"
+        ],
+        "properties": {
+          "paths": {
+            "type": "array",
+            "maxItems": 50,
+            "items": {
+              "type": "string",
+              "example": "/admin-*"
+            }
+          }
+        }
+      },
       "Site": {
         "type": "object",
         "required": [
@@ -7388,9 +7670,25 @@
           "iconBackgroundEnd",
           "iconForeground",
           "iconUpdatedAt",
+          "internalDomains",
+          "excludedPaths",
           "createdAt"
         ],
         "properties": {
+          "excludedPaths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Path patterns whose events are never collected."
+          },
+          "internalDomains": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Extra hosts whose referrals count as internal navigation."
+          },
           "id": {
             "type": "string",
             "format": "uuid"
