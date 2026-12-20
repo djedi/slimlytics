@@ -3,11 +3,15 @@ import { afterEach, expect, it, vi } from 'vitest';
 import Dashboard from '../src/routes/app/[[site]]/[[view]]/+page.svelte';
 
 vi.mock('$app/navigation', () => ({ goto: vi.fn(), replaceState: vi.fn() }));
-vi.mock('$app/state', () => ({ page: { params: {}, url: new URL('https://fixture.test/app') } }));
+vi.mock('$app/state', async () => {
+  const { SvelteURL } = await import('svelte/reactivity');
+  return { page: { params: {}, url: new SvelteURL('https://fixture.test/app') } };
+});
 vi.mock('$app/env/public', () => ({ PUBLIC_API_BASE_URL: '/api', PUBLIC_DEMO_MODE: 'false' }));
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
 });
@@ -40,4 +44,25 @@ it('recovers from #131 in the mounted dashboard and reports subsequent focus fai
   await screen.findByText('Sign in again');
   expect(document.querySelector('time[datetime]')).toBeNull();
   expect(localStorage.getItem('slimlytics_token')).toBe(other);
+});
+
+it('ignores a late failure after navigating 28 → 7 → 28 days', async () => {
+  const { page } = await import('$app/state');
+  localStorage.setItem('slimlytics_token', 'fixture');
+  let reject!: (reason: Error) => void;
+  const pending = new Promise<Response>((_, fail) => { reject = fail; });
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/sites') && page.url.search === '?days=7') return pending;
+    return Response.json(url.endsWith('/me') ? { email: 'fixture@example.test' } : []);
+  });
+  render(Dashboard);
+  await screen.findByText('No sites yet');
+  const fixtureUrl = page.url as URL;
+  fixtureUrl.search = '?days=7';
+  await screen.findByLabelText('Loading your sites');
+  fixtureUrl.search = '';
+  await screen.findByText('No sites yet');
+  reject(new Error('obsolete range'));
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  expect(screen.queryByText(/obsolete range/)).toBeNull();
 });

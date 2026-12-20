@@ -330,6 +330,7 @@
       return;
     }
     if (demo) api.setToken('demo');
+    range = rangeParam;
     ready = true;
     void loadSites();
     if (!demo)
@@ -566,6 +567,8 @@
   }
 
   async function loadSites() {
+    // Back navigation must supersede a pending load even when returning to the last completed range.
+    sitesRange = null;
     loading = true;
     error = '';
     const recovering = sitesFailed;
