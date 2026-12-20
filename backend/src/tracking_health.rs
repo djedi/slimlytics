@@ -701,7 +701,21 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
         );
     }
     let page = origin_url(probe.final_url);
-    let nonce = tracker.tag.attr("nonce");
+    let nonce = tracker.tag.attr("nonce").map(|n| format!("'nonce-{n}'"));
+    // A hash-based policy must cover every supported integrity entry.
+    let integrity: std::collections::HashSet<_> = tracker
+        .tag
+        .attr("integrity")
+        .unwrap_or_default()
+        .split_ascii_whitespace()
+        .filter_map(|token| {
+            let hash = token.split('?').next()?;
+            let (algorithm, digest) = hash.split_once('-')?;
+            (matches!(algorithm, "sha256" | "sha384" | "sha512") && !digest.is_empty())
+                .then(|| format!("'{hash}'"))
+        })
+        .collect();
+    let mut relies_on_integrity = false;
     // Compute once per inline script, not once per untrusted policy expression.
     let hashes = (tracker.kind == TrackerKind::Inline).then(|| {
         use base64::{engine::general_purpose::STANDARD, Engine as _};
@@ -735,11 +749,7 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
                 let strict_dynamic = sources
                     .iter()
                     .any(|s| s.eq_ignore_ascii_case("'strict-dynamic'"));
-                let nonce_ok = nonce.is_some_and(|nonce| {
-                    sources
-                        .iter()
-                        .any(|source| source == &format!("'nonce-{nonce}'"))
-                });
+                let nonce_ok = nonce.as_ref().is_some_and(|n| sources.contains(n));
                 let allowed = if let Some(hashes) = &hashes {
                     nonce_ok
                         || sources.iter().any(|s| hashes.contains(s))
@@ -750,13 +760,23 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
                             && !sources
                                 .iter()
                                 .any(|s| s.starts_with("'nonce-") || s.starts_with("'sha")))
-                } else if strict_dynamic {
-                    nonce_ok
-                } else {
-                    nonce_ok
-                        || sources
+                } else if nonce_ok
+                    || (!strict_dynamic
+                        && sources
                             .iter()
-                            .any(|source| source_allows(source, &tracker.script_origin, &page))
+                            .any(|source| source_allows(source, &tracker.script_origin, &page)))
+                {
+                    true
+                } else {
+                    let matched = !integrity.is_empty()
+                        && sources
+                            .iter()
+                            .filter(|source| integrity.contains(*source))
+                            .collect::<std::collections::HashSet<_>>()
+                            .len()
+                            == integrity.len();
+                    relies_on_integrity |= matched;
+                    matched
                 };
                 if !allowed {
                     script_blocks.insert((name, strict_dynamic));
@@ -777,6 +797,9 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
         return check("csp", CheckStatus::Warn, "Cannot verify the inline tracker's collection endpoint without running JavaScript.", Some("Inspect the actual request in the browser Network panel and compare its URL with connect-src or default-src.".into()));
     }
     if script_blocks.is_empty() && !connect_blocked {
+        if relies_on_integrity {
+            return check("csp", CheckStatus::Warn, "CSP matches the script's integrity metadata, but the script bytes were not verified.", Some("Confirm in the browser console that the script loads without an integrity error.".into()));
+        }
         return check(
             "csp",
             CheckStatus::Pass,
@@ -1466,6 +1489,24 @@ mod tests {
         );
         assert_eq!(result.state, CadenceState::Outage);
         assert_eq!(result.expected_events, Some(98.3));
+    }
+
+    #[test]
+    fn external_integrity_requires_all_supported_hashes_in_each_policy() {
+        let a = "sha256-UKrncl34LNziTzcNi1++dMvQo82zXoldLUYSsQa4yts=";
+        let b = "sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+        let mut page = Page::first_party(&format!(" integrity='{a} {b}'"));
+        for policy in [
+            format!("script-src '{a}' '{b}'"),
+            format!("script-src-elem 'strict-dynamic' '{b}' '{a}'"),
+        ] {
+            page.csp = Some(policy.clone());
+            assert_eq!(check(&page.run(), "csp").status, CheckStatus::Warn);
+            page.csp = Some(format!("{policy}, script-src '{a}'"));
+            assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
+            page.csp = Some(format!("{policy}; connect-src 'none'"));
+            assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
+        }
     }
 
     #[test]

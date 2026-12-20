@@ -67,9 +67,13 @@ first-party script path and beacon path. It returns `checks`, each `pass`, `warn
 | `beacon` | The collection GET must return `status: ok` and the current `keyFingerprint` (SHA-256 of the UUID bytes). A generic or stale response cannot confirm routing. Check the proxy target and clear stale caches. |
 | `writeKey` | Keys embedded in the page match the site's current write key; keys are reported only as their last four characters |
 | `origin` | The final page origin is one of the site's allowed origins |
-| `csp` | `Content-Security-Policy` headers and `<meta http-equiv>` policies allow the script (`script-src-elem`/`script-src`/`default-src`, including the nonce needed under `'strict-dynamic'`) and its requests (`connect-src`/`default-src`) |
+| `csp` | `Content-Security-Policy` headers and `<meta http-equiv>` policies allow the script (`script-src-elem`/`script-src`/`default-src`, including nonces and hashes under `'strict-dynamic'`) and its requests (`connect-src`/`default-src`) |
 | `spa` | A client-side router (Next.js, Nuxt, SvelteKit, Angular, React, Gatsby, Vue) is detected; warns when `data-auto-track="false"` would leave route changes untracked |
 | `ingestion` | An event arrived in the last 30 minutes. Open the page in a normal browser (automated browsers are recorded as bot traffic) and check again to confirm |
+
+When an external script relies on hash authorization, each applicable policy must allow all
+supported integrity hashes or authorize the script another way. A hash match gives a warning,
+not proof that the served bytes match. Check the browser console for integrity errors.
 
 For inline initialization, the check cannot determine `autoTrack` without running JavaScript.
 On a detected SPA, navigate between routes and confirm one page view per change in the Network panel.
