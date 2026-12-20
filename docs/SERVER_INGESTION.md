@@ -31,7 +31,7 @@ The request body contains 1-100 events:
 }
 ```
 
-URLs must use the site's configured domain. Only GET/HEAD requests and timestamps from the previous seven days are accepted. The source idempotency key prevents log-shipping retries from creating duplicates. One invalid event rejects the whole batch with `400`; unknown fields are ignored.
+URLs must use the site's configured domain. Only GET/HEAD requests and timestamps from the previous seven days are accepted. The source idempotency key prevents log-shipping retries from creating duplicates. One invalid event rejects the whole batch with `400`; unknown fields are ignored. The `202` response counts `accepted`, `duplicates` and `excluded` events; excluded events match one of the site's excluded path patterns (`PUT /api/sites/{siteId}/excluded-paths`) and are not stored.
 
 The backend uses the IP transiently for GeoIP enrichment and rotating HMAC identifiers, then discards it. It stores sanitized URLs, bounded request metadata, caller properties, UA classification, coarse location, and `ingestionSource=server`.
 
