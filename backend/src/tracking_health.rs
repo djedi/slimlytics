@@ -1135,6 +1135,14 @@ async fn fetch_hops(mut url: Url, guard: &FetchGuard, max_bytes: usize) -> Resul
         .map_err(|error| format!("DNS lookup for {host} failed: {error}"))?
         .collect();
         addresses.sort_by_key(|address| !address.is_ipv4());
+        #[cfg(test)]
+        if guard.loopback() && host == "localhost" {
+            // Exercise DNS fallback: the fixture listens only on 127.0.0.1.
+            addresses.insert(
+                0,
+                std::net::SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), port),
+            );
+        }
         if addresses.is_empty() {
             return Err(format!("{host} did not resolve"));
         }
@@ -1150,7 +1158,7 @@ async fn fetch_hops(mut url: Url, guard: &FetchGuard, max_bytes: usize) -> Resul
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(10))
-            .resolve(&lookup, addresses[0])
+            .resolve_to_addrs(&lookup, &addresses)
             .build()
             .map_err(|error| error.to_string())?;
         let mut response = client

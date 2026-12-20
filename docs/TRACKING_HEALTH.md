@@ -78,7 +78,7 @@ The check never becomes a general-purpose fetcher:
   credentials in the URL. Callers supply a path only; the host comes from the site record.
 * Every address the host resolves to must be public (loopback, private, link-local including
   `169.254.169.254`, CGNAT, unique-local, documentation and multicast ranges are refused). The
-  connection is pinned to the checked address so DNS cannot rebind between check and connect.
+  connection is pinned to the validated address set so fallback works without a second DNS lookup.
 * Redirects are followed manually, at most 3, and every hop is re-validated with the same rules;
   a redirect to another host or a private address ends the check.
 * Bodies are capped (1 MiB page, 64 KiB probes) with 5 s connect and 10 s total timeouts. No
