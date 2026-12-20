@@ -8,7 +8,7 @@ use slimlytics_backend::search_console::SearchConsoleConfig;
 use slimlytics_backend::{
     app::{app, refresh_connected_bing, refresh_connected_search_console, AppState},
     briefs::process_due_reports,
-    enrichment::GeoIp,
+    enrichment::{AsnDb, GeoIp},
     maintenance::{
         classify_rapid_visitors, prune_auth_state, prune_expired_events, prune_oauth_state,
         prune_stream_events, refresh_daily_rollups,
@@ -163,6 +163,21 @@ async fn main() -> Result<()> {
             tracing::info!(%path, "GeoIP enrichment enabled");
         } else {
             tracing::warn!(%path, "GeoIP database not found; run `make geoip` to enable locations");
+        }
+    }
+    if let Some(path) = env::var("GEOIP_ASN_DATABASE_PATH")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+    {
+        // Optional like the city database: without it, hosting networks are not recognised.
+        if std::path::Path::new(&path).exists() {
+            state = state.with_asn(
+                AsnDb::open(&path)
+                    .with_context(|| format!("failed to open ASN database {path}"))?,
+            );
+            tracing::info!(%path, "hosting-network detection enabled");
+        } else {
+            tracing::warn!(%path, "ASN database not found; run `make geoip` to recognise hosting networks");
         }
     }
     let optional_env = |name| env::var(name).ok().filter(|value| !value.trim().is_empty());
