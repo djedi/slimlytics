@@ -315,3 +315,67 @@ pub fn collection_origin_allowed(
         })
         .is_some_and(|ref_origin| allowed.iter().any(|item| item == &ref_origin))
 }
+
+/// Cloud and hosting providers' autonomous systems: visits from them are almost always
+/// scripted (scrapers, form bots, uptime checks). Content delivery and privacy-relay networks
+/// (Cloudflare, Akamai, Fastly, Apple) are deliberately absent: iCloud Private Relay and similar
+/// services send real people's traffic through them.
+const HOSTING_ASNS: &[(u32, &str)] = &[
+    (16509, "Amazon AWS"),
+    (14618, "Amazon AWS"),
+    (8987, "Amazon AWS"),
+    (396982, "Google Cloud"),
+    (19527, "Google Cloud"),
+    (8075, "Microsoft Azure"),
+    (14061, "DigitalOcean"),
+    (24940, "Hetzner"),
+    (213230, "Hetzner"),
+    (16276, "OVH"),
+    (63949, "Akamai Linode"),
+    (20473, "Vultr"),
+    (31898, "Oracle Cloud"),
+    (45102, "Alibaba Cloud"),
+    (37963, "Alibaba Cloud"),
+    (132203, "Tencent Cloud"),
+    (45090, "Tencent Cloud"),
+    (51167, "Contabo"),
+    (12876, "Scaleway"),
+    (60781, "Leaseweb"),
+    (16265, "Leaseweb"),
+    (9009, "M247"),
+    (62567, "DigitalOcean"),
+    (36352, "ColoCrossing"),
+    (46606, "Unified Layer"),
+    (26496, "GoDaddy"),
+    (29802, "HiVelocity"),
+    (40021, "Contabo"),
+    (197540, "netcup"),
+    (8100, "QuadraNet"),
+];
+
+/// The hosting provider an autonomous system belongs to, if it is a cloud or hosting network:
+/// a known hosting ASN, or an organisation name that says so. `None` for consumer, mobile,
+/// corporate and content-delivery networks.
+pub fn hosting_network(asn: Option<u32>, organization: Option<&str>) -> Option<String> {
+    if let Some((_, name)) = asn.and_then(|asn| HOSTING_ASNS.iter().find(|(n, _)| *n == asn)) {
+        return Some((*name).to_owned());
+    }
+    let organization = organization?;
+    let lower = organization.to_ascii_lowercase();
+    let relay = ["cloudflare", "akamai technologies", "fastly", "apple"];
+    if relay.iter().any(|name| lower.contains(name)) {
+        return None;
+    }
+    [
+        "hosting",
+        "data center",
+        "datacenter",
+        "server",
+        "colocation",
+        "cloud computing",
+        "vps",
+    ]
+    .iter()
+    .any(|word| lower.contains(word))
+    .then(|| organization.to_owned())
+}
