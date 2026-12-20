@@ -25,12 +25,13 @@ use crate::{
         Metric as BingMetric,
     },
     briefs::{build_marketing_brief, deliver_report},
-    enrichment::{location_from_headers, GeoIp},
+    enrichment::{location_from_headers, AsnDb, GeoIp},
     error::ApiError,
     goals::{validate_goal, GoalDefinition},
     identity::derive_ids,
     marketing::marketing_context,
     models::*,
+    path_rules::{normalize_pattern as normalize_path_pattern, path_excluded, MAX_EXCLUDED_PATHS},
     porkbun::{is_dns_label, key_hint, relative_name, zone_candidates, PorkbunConfig},
     privacy::sanitize_url,
     report_query::{
@@ -58,7 +59,7 @@ use crate::{
     site_icon::{fetch_favicon, normalize_color},
     traffic::{
         browser_bot_reason, classify_traffic, client_metadata, collection_origin_allowed,
-        origin_allowed, RateLimiter,
+        hosting_network, origin_allowed, RateLimiter,
     },
     webhooks::{signing_secret, validate_webhook_url},
 };
@@ -115,6 +116,7 @@ struct SiteCollectMeta {
     id: Uuid,
     allowed_origins: Vec<String>,
     proxy_key: Uuid,
+    excluded_paths: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -137,6 +139,8 @@ pub struct AppState {
     access_token_ttl_seconds: i64,
     trust_proxy: bool,
     geoip: Option<Arc<GeoIp>>,
+    /// Recognises hosting networks, whose browser traffic is classed as likely automated.
+    asn: Option<Arc<AsnDb>>,
     search_console: Option<Arc<SearchConsoleConfig>>,
     bing: Option<Arc<BingConfig>>,
     porkbun: Option<Arc<PorkbunConfig>>,
@@ -164,6 +168,7 @@ impl AppState {
             access_token_ttl_seconds: 3600,
             trust_proxy: false,
             geoip: None,
+            asn: None,
             search_console: None,
             bing: None,
             porkbun: None,
@@ -202,12 +207,13 @@ impl AppState {
                 return Ok(Some(entry.1.clone()));
             }
         }
-        let row: Option<(Uuid, Vec<String>, Uuid)> =
-            sqlx::query_as("SELECT id,allowed_origins,proxy_key FROM sites WHERE write_key=$1")
-                .bind(key)
-                .fetch_optional(&self.pool)
-                .await?;
-        let Some((id, allowed_origins, proxy_key)) = row else {
+        let row: Option<(Uuid, Vec<String>, Uuid, Vec<String>)> = sqlx::query_as(
+            "SELECT id,allowed_origins,proxy_key,excluded_paths FROM sites WHERE write_key=$1",
+        )
+        .bind(key)
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((id, allowed_origins, proxy_key, excluded_paths)) = row else {
             self.site_collect_cache.remove(&key);
             return Ok(None);
         };
@@ -215,6 +221,7 @@ impl AppState {
             id,
             allowed_origins,
             proxy_key,
+            excluded_paths,
         };
         if self.site_collect_cache.len() > SITE_COLLECT_CACHE_MAX {
             self.site_collect_cache.retain(|_, (cached_at, _)| {
@@ -257,6 +264,10 @@ impl AppState {
     }
     pub fn with_trust_proxy(mut self, trust_proxy: bool) -> Self {
         self.trust_proxy = trust_proxy;
+        self
+    }
+    pub fn with_asn(mut self, asn: AsnDb) -> Self {
+        self.asn = Some(Arc::new(asn));
         self
     }
     pub fn with_geoip(mut self, geoip: GeoIp) -> Self {
@@ -539,6 +550,10 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/sites/{site_id}/internal-domains",
             put(update_internal_domains),
+        )
+        .route(
+            "/api/sites/{site_id}/excluded-paths",
+            put(update_excluded_paths),
         )
         .route("/api/sites/{site_id}/keys", post(site_keys))
         .route("/api/sites/{site_id}/rotate-key", post(rotate_key))
@@ -1188,7 +1203,7 @@ async fn list_sites(
     caller: Caller,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let user = caller.user_id;
-    let sites: Vec<Site> = sqlx::query_as("SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 ORDER BY s.created_at").bind(user).fetch_all(&state.pool).await?;
+    let sites: Vec<Site> = sqlx::query_as("SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.excluded_paths,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 ORDER BY s.created_at").bind(user).fetch_all(&state.pool).await?;
     let roles: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT site_id,role::text FROM site_memberships WHERE user_id=$1",
     )
@@ -1249,7 +1264,7 @@ async fn create_site(
     input.domain = canonical_domain(&input.domain)?;
     let mut tx = state.pool.begin().await?;
     billing_routes::ensure_site_allowance(&state, &mut tx, user).await?;
-    let site: Site = sqlx::query_as("INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,created_at")
+    let site: Site = sqlx::query_as("INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,created_at")
         .bind(input.name)
         .bind(input.domain)
         .bind(input.timezone)
@@ -1304,7 +1319,7 @@ async fn ensure_site(
         billing_routes::lock_account_sites(&mut tx, user).await?;
     }
     let inserted: Option<Site> = sqlx::query_as(
-        "INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) ON CONFLICT (lower(domain)) DO NOTHING RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,created_at",
+        "INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) ON CONFLICT (lower(domain)) DO NOTHING RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,created_at",
     )
     .bind(&input.name)
     .bind(&input.domain)
@@ -1325,7 +1340,7 @@ async fn ensure_site(
         (true, site)
     } else {
         let site = sqlx::query_as(
-            "SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 AND lower(s.domain)=lower($2)",
+            "SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.excluded_paths,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 AND lower(s.domain)=lower($2)",
         )
         .bind(user)
         .bind(&input.domain)
@@ -1462,6 +1477,36 @@ async fn update_internal_domains(
     Ok(Json(fetch_site(&state.pool, site).await?))
 }
 
+/// Sets the path patterns whose events the site never collects. Owners and admins only.
+async fn update_excluded_paths(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Path(site): Path<Uuid>,
+    Json(input): Json<ExcludedPathsInput>,
+) -> Result<Json<Site>, ApiError> {
+    require_site(&state.pool, user, site, true).await?;
+    if input.paths.len() > MAX_EXCLUDED_PATHS {
+        return Err(ApiError::BadRequest(format!(
+            "at most {MAX_EXCLUDED_PATHS} excluded paths are allowed"
+        )));
+    }
+    let mut paths = Vec::new();
+    for path in &input.paths {
+        let path = normalize_path_pattern(path)
+            .map_err(|message| ApiError::BadRequest(format!("{path}: {message}")))?;
+        if !paths.contains(&path) {
+            paths.push(path);
+        }
+    }
+    sqlx::query("UPDATE sites SET excluded_paths=$2,updated_at=now() WHERE id=$1")
+        .bind(site)
+        .bind(&paths)
+        .execute(&state.pool)
+        .await?;
+    state.invalidate_site_collect_cache(site);
+    Ok(Json(fetch_site(&state.pool, site).await?))
+}
+
 /// Hosts whose referrals are internal navigation for a site: its domain (without a leading
 /// www.) and its configured internal domains. Subdomains of each also match.
 async fn internal_referrer_hosts(pool: &PgPool, site: Uuid) -> Result<Vec<String>, ApiError> {
@@ -1517,7 +1562,7 @@ async fn site_keys(
     })))
 }
 async fn fetch_site(pool: &PgPool, id: Uuid) -> Result<Site, ApiError> {
-    sqlx::query_as("SELECT id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,created_at FROM sites WHERE id=$1").bind(id).fetch_optional(pool).await?.ok_or(ApiError::NotFound)
+    sqlx::query_as("SELECT id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,created_at FROM sites WHERE id=$1").bind(id).fetch_optional(pool).await?.ok_or(ApiError::NotFound)
 }
 async fn update_site(
     State(state): State<AppState>,
@@ -1840,11 +1885,11 @@ async fn collect(
         .await?
         .ok_or(ApiError::NotFound)?;
     let site = meta.id;
-    let allowed = meta.allowed_origins;
+    let allowed = &meta.allowed_origins;
     let proxy_key = meta.proxy_key;
     let origin = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok());
     let referer = headers.get(header::REFERER).and_then(|v| v.to_str().ok());
-    if !collection_origin_allowed(origin, referer, &allowed) {
+    if !collection_origin_allowed(origin, referer, allowed) {
         record_collection_rejection(&state.pool, site, "origin").await;
         return Err(ApiError::Forbidden);
     }
@@ -1878,6 +1923,16 @@ async fn collect(
     }
     let clean = sanitize_url(&input.url).map_err(|_| ApiError::BadRequest("invalid url".into()))?;
     let parsed = Url::parse(&input.url).map_err(|_| ApiError::BadRequest("invalid url".into()))?;
+    let mut response_headers = HeaderMap::new();
+    if let Some(origin) = origin {
+        response_headers.insert(
+            header::ACCESS_CONTROL_ALLOW_ORIGIN,
+            origin
+                .parse()
+                .map_err(|_| ApiError::BadRequest("invalid origin".into()))?,
+        );
+        response_headers.insert(header::VARY, "Origin".parse().unwrap());
+    }
     let ids = derive_ids(
         &state.identity_secret,
         &site.to_string(),
@@ -1901,17 +1956,35 @@ async fn collect(
     let client = client_metadata(ua);
     // Heuristics only refine human traffic; known crawlers keep bot_reason NULL, and internal
     // addresses stay internal.
-    let bot_reason = if class == "human" {
+    let mut bot_reason = if class == "human" {
         browser_bot_reason(&client, input.webdriver)
     } else {
         None
     };
+    // A browser on a cloud or hosting network is likely automated (scrapers, form bots):
+    // kept apart from people and from declared crawlers, with the provider as its name.
+    let mut hosting = None;
+    if class == "human" && bot_reason.is_none() {
+        hosting = state
+            .asn
+            .as_ref()
+            .and_then(|db| db.lookup(ip))
+            .and_then(|(asn, organization)| hosting_network(asn, organization.as_deref()));
+        if hosting.is_some() {
+            bot_reason = Some("datacenter");
+        }
+    }
     if bot_reason.is_some() {
         class = "bot";
     }
     if !input.properties.is_object() {
         record_collection_rejection(&state.pool, site, "invalid_properties").await;
         return Err(ApiError::BadRequest("properties must be an object".into()));
+    }
+    // The site excludes this page: once the event is known to be valid, accept it (so the
+    // tracker does not retry) but never store it.
+    if path_excluded(&meta.excluded_paths, parsed.path()) {
+        return Ok((response_headers, StatusCode::ACCEPTED));
     }
     let privacy_mode = match input.privacy_control.as_deref() {
         None => "standard",
@@ -2040,7 +2113,7 @@ async fn collect(
     .bind(marketing.content_id.as_deref())
     .bind(marketing.content_type.as_deref())
     .bind(marketing.content_author.as_deref())
-    .bind(automation.map(|value| value.name))
+    .bind(automation.map(|value| value.name.to_owned()).or(hosting))
     .bind(automation.map(|value| value.category))
     .bind(properties)
     .bind(class)
@@ -2058,16 +2131,6 @@ async fn collect(
         site_id: site,
         payload,
     });
-    let mut response_headers = HeaderMap::new();
-    if let Some(origin) = origin {
-        response_headers.insert(
-            header::ACCESS_CONTROL_ALLOW_ORIGIN,
-            origin
-                .parse()
-                .map_err(|_| ApiError::BadRequest("invalid origin".into()))?,
-        );
-        response_headers.insert(header::VARY, "Origin".parse().unwrap());
-    }
     Ok((response_headers, StatusCode::ACCEPTED))
 }
 
@@ -2088,12 +2151,13 @@ async fn server_collect(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| Uuid::parse_str(value).ok())
         .ok_or(ApiError::Unauthorized)?;
-    let site: Option<(Uuid, String)> =
-        sqlx::query_as("SELECT id,domain FROM sites WHERE server_write_key=$1")
+    let site: Option<(Uuid, String, Vec<String>)> =
+        sqlx::query_as("SELECT id,domain,excluded_paths FROM sites WHERE server_write_key=$1")
             .bind(key)
             .fetch_optional(&state.pool)
             .await?;
-    let (site, domain) = site.ok_or(ApiError::Unauthorized)?;
+    let (site, domain, excluded_paths) = site.ok_or(ApiError::Unauthorized)?;
+    let mut excluded = 0_i64;
     if !state.limiter.check(&format!("server:{site}:{}", peer.ip())) {
         record_collection_rejection(&state.pool, site, "server_rate_limited").await;
         return Err(ApiError::RateLimited);
@@ -2151,6 +2215,11 @@ async fn server_collect(
             .as_deref()
             .and_then(|value| Url::parse(value).ok())
             .and_then(|value| value.host_str().map(str::to_owned));
+        // Valid events from excluded pages are acknowledged but never stored.
+        if path_excluded(&excluded_paths, event.url.path()) {
+            excluded += 1;
+            continue;
+        }
         let ids = derive_ids(
             &state.identity_secret,
             &site_str,
@@ -2300,13 +2369,13 @@ async fn server_collect(
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
-    let duplicates = total_events - accepted;
+    let duplicates = total_events - excluded - accepted;
     if accepted > 0 {
         record_collection_acceptance_by(&state.pool, site, accepted, Some("server")).await;
     }
     Ok((
         StatusCode::ACCEPTED,
-        Json(json!({"accepted":accepted,"duplicates":duplicates})),
+        Json(json!({"accepted":accepted,"duplicates":duplicates,"excluded":excluded})),
     ))
 }
 
@@ -5821,7 +5890,8 @@ fn mcp_tools() -> Value {
             "from":{"type":"string","format":"date"},
             "to":{"type":"string","format":"date"},
             "filters":filters_schema(EVENT_DIMENSIONS),
-            "propertyKey":{"type":"string","minLength":1,"maxLength":100,"description":"The custom event property event_property reads, such as plan or cluster."}
+            "propertyKey":{"type":"string","minLength":1,"maxLength":100,"description":"The custom event property event_property reads, such as plan or cluster."},
+            "traffic":{"type":"string","enum":["human","suspected","all"],"default":"human","description":"human (default): people only. suspected: people plus likely automated traffic (hosting networks, webdriver, rapid browsing). all: also declared crawlers."}
           }
         },
         "outputSchema":{"type":"object"},
@@ -5829,7 +5899,7 @@ fn mcp_tools() -> Value {
       },
       {
         "name":"dimension_report",
-        "description":"Rank page views, visitors and sessions by a dimension, or custom events by event_name or by an event_property value (with propertyKey), including channel, source_name, and entry_page, exit_page, entry_source and entry_channel: each session's first and last page and its landing source and channel, with bounceRate) for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
+        "description":"Rank page views, visitors and sessions by a dimension (such as page, hostname, source or country), or custom events by event_name or by an event_property value (with propertyKey), including channel, source_name, and entry_page, exit_page, entry_source and entry_channel: each session's first and last page and its landing source and channel, with bounceRate) for one site and explicit inclusive dates. Time dimensions (date, week, month, hour, in the site's timezone) as the primary dimension return a time series in time order; date without secondaryDimension includes every day of the range. Optionally break rows down by secondaryDimension (for example page by source) and narrow them with filters (for example page starts_with /blog/).",
         "inputSchema":{
           "type":"object","required":["siteId","from","to","dimension"],"additionalProperties":false,
           "properties":{
@@ -5840,6 +5910,7 @@ fn mcp_tools() -> Value {
             "secondaryDimension":{"type":"string","enum":dimension_names(EVENT_DIMENSIONS),"description":"Break each row down by a second dimension, such as page by source."},
             "filters":filters_schema(EVENT_DIMENSIONS),
             "propertyKey":{"type":"string","minLength":1,"maxLength":100,"description":"The custom event property event_property reads, such as plan or cluster."},
+            "traffic":{"type":"string","enum":["human","suspected","all"],"default":"human","description":"human (default): people only. suspected: people plus likely automated traffic (hosting networks, webdriver, rapid browsing). all: also declared crawlers."},
             "limit":{"type":"integer","minimum":1,"maximum":MAX_TIME_ROWS,"description":"Rows to return: default 100 and at most 500, except with a time dimension (as dimension or secondaryDimension), which defaults to and allows up to 9175 so a whole series usually fits; truncated says when rows were cut."}
           }
         },
@@ -6088,6 +6159,7 @@ fn mcp_secondary_dimension(
 fn mcp_event_scope(
     filters: &[ReportFilter],
     dimensions: &[&ReportDimension],
+    traffic: TrafficView,
 ) -> (String, Vec<FilterBind>, usize) {
     let mut next = 7;
     let (conditions, binds) = filter_conditions(filters, &mut next);
@@ -6110,18 +6182,20 @@ fn mcp_event_scope(
                   AND traffic_class='human' AND event_name='pageview'
                 GROUP BY session_id
               ) s ON s.session_id=ev.session_id
-              WHERE ev.site_id=$1 AND ev.occurred_at >= $2 AND ev.occurred_at < $3
-                AND ev.traffic_class='human') events"
+              WHERE ev.site_id=$1 AND ev.occurred_at >= $2 AND ev.occurred_at < $3) events"
         )
     } else {
         "events".to_owned()
     };
+    // The traffic view swaps the human-only predicate (filter SQL never contains it).
     (
-        format!(
-            "FROM {source} WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
+        traffic
+            .apply(&format!(
+                "FROM {source} WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
                AND traffic_class='human' AND $4::text IS NOT NULL
                AND $5::text[] IS NOT NULL AND $6::text IS NOT NULL{conditions}"
-        ),
+            ))
+            .into_owned(),
         binds,
         next,
     )
@@ -6158,6 +6232,25 @@ fn mcp_property_key(
         ));
     }
     Ok(key)
+}
+
+/// The `traffic` argument: human (default), suspected (people plus likely automated traffic)
+/// or all (also declared crawlers).
+fn mcp_traffic(arguments: &Value) -> Result<TrafficView, ApiError> {
+    match arguments.get("traffic") {
+        None => Ok(TrafficView::Human),
+        Some(value) => serde_json::from_value(value.clone())
+            .map_err(|_| ApiError::BadRequest("traffic must be human, suspected or all".into())),
+    }
+}
+
+/// How a traffic view is described in reports.
+fn traffic_name(traffic: TrafficView) -> &'static str {
+    match traffic {
+        TrafficView::Human => "human",
+        TrafficView::Suspected => "suspected",
+        TrafficView::All => "all",
+    }
 }
 
 fn mcp_needs_sessions(filters: &[ReportFilter], dimensions: &[&ReportDimension]) -> bool {
@@ -6207,7 +6300,8 @@ async fn mcp_analytics_summary(
     let ((start, end, prior), timezone) = bounds(&state.pool, site, from, to).await?;
     let internal = internal_referrer_hosts(&state.pool, site).await?;
     let property_key = mcp_property_key(arguments, &filters, &[])?;
-    let (scope, binds, _) = mcp_event_scope(&filters, &[]);
+    let traffic = mcp_traffic(arguments)?;
+    let (scope, binds, _) = mcp_event_scope(&filters, &[], traffic);
     // With a session filter, a session's bounce counts all its page views in the range, not
     // only those the filters keep, as dimension_report's bounceRate does.
     let session_page_views = if mcp_needs_sessions(&filters, &[]) {
@@ -6217,6 +6311,41 @@ async fn mcp_analytics_summary(
     };
     // Read before the counts, so every event up to dataThrough is counted.
     let data_through = data_through(&state.pool, site).await?;
+    // Human, likely automated and declared-bot traffic side by side, under the same filters.
+    let (all_scope, all_binds, _) = mcp_event_scope(&filters, &[], TrafficView::All);
+    let breakdown_sql = format!(
+        "SELECT CASE WHEN traffic_class::text='human' THEN 'human'
+           WHEN bot_reason IS NOT NULL THEN 'likelyAutomated' ELSE 'declaredBots' END,
+         bot_reason,count(*) FILTER(WHERE event_name='pageview')::bigint,
+         count(DISTINCT visitor_id)::bigint
+         {all_scope} GROUP BY GROUPING SETS ((1),(1,2))"
+    );
+    let breakdown_rows: Vec<(String, Option<String>, i64, i64)> = bind_all(
+        sqlx::query_as(&breakdown_sql)
+            .bind(site)
+            .bind(start)
+            .bind(end)
+            .bind(sql_timezone(&timezone))
+            .bind(&internal)
+            .bind(&property_key),
+        &all_binds,
+    )
+    .fetch_all(&state.pool)
+    .await?;
+    let mut breakdown = json!({
+        "human":{"pageViews":0,"visitors":0},
+        "likelyAutomated":{"pageViews":0,"visitors":0,"byReason":{}},
+        "declaredBots":{"pageViews":0,"visitors":0}
+    });
+    for (class, reason, views, visitors) in breakdown_rows {
+        match reason {
+            Some(reason) => breakdown[&class]["byReason"][reason] = json!(views),
+            None => {
+                breakdown[&class]["pageViews"] = json!(views);
+                breakdown[&class]["visitors"] = json!(visitors);
+            }
+        }
+    }
     let counts_sql = format!(
         "SELECT count(*) FILTER(WHERE event_name='pageview'),count(DISTINCT visitor_id),
            count(DISTINCT session_id),count(*) FILTER(WHERE event_name<>'pageview')
@@ -6295,22 +6424,25 @@ async fn mcp_analytics_summary(
             "averageSessionDurationSeconds":engagement.1
           },
           "topPages":top_pages,
+          "traffic":traffic_name(traffic),
+          "trafficBreakdown":breakdown,
           "filters":describe_filters(&filters),
           "propertyKey":(!property_key.is_empty()).then_some(&property_key),
           "definitions":{
             "filters":"Only events matching every filter are counted, in both periods; sessions, bounce rate and duration are computed from those events. With an entry_page, exit_page, entry_source or entry_channel filter, a session that has a matching page view bounces only if it had one page view in the whole range.",
-            "pageViews":"Human page view events; dimension_report rows for the same dates, filters and stored events sum to it when not truncated.",
-            "customEvents":"Human events other than page views.",
-            "visitor":"Distinct site-scoped rotating visitor identifier among human-classified events.",
-            "session":"Distinct 30-minute-window session identifier among human-classified events.",
-            "bounceRate":"Percent of human sessions with exactly one page view.",
+            "traffic":"Which traffic the metrics count: human (default), suspected (people plus likely automated traffic) or all (also declared crawlers). trafficBreakdown always shows all three for the same filters (a session filter such as entry_page there considers each session's page views of every class): likelyAutomated is traffic a heuristic flagged (datacenter: a cloud or hosting network; webdriver; unparseable-ua; rapid browsing), declaredBots are crawlers that name themselves.",
+            "pageViews":"Page view events in the traffic view (human by default); dimension_report rows for the same dates, filters and stored events sum to it when not truncated.",
+            "customEvents":"Events other than page views in the traffic view.",
+            "visitor":"Distinct site-scoped rotating visitor identifier among events in the traffic view (human by default).",
+            "session":"Distinct 30-minute-window session identifier among events in the traffic view.",
+            "bounceRate":"Percent of sessions in the traffic view with exactly one page view.",
             "comparison":"Immediately preceding date range with the same number of site-local calendar days; see the comparison field for whether it has data.",
             "change_percent":"Null when that metric's previous value is zero (for example no custom events before), even when comparison.available is true.",
             "trackingStartedAt":"Earliest retained event for the site; older events may have been removed by retention."
           },
           "evidence":{
             "source":"Slimlytics event store",
-            "trafficClass":"human",
+            "trafficClass":traffic_name(traffic),
             "dateBoundary":"site-local inclusive dates",
             "freshnessField":"dataThrough"
           }
@@ -6457,7 +6589,8 @@ async fn mcp_dimension_report(
     let sessions = mcp_needs_sessions(&filters, &dimensions);
     let internal = internal_referrer_hosts(&state.pool, site).await?;
     let property_key = mcp_property_key(arguments, &filters, &dimensions)?;
-    let (scope, binds, next) = mcp_event_scope(&filters, &dimensions);
+    let traffic = mcp_traffic(arguments)?;
+    let (scope, binds, next) = mcp_event_scope(&filters, &dimensions, traffic);
     // Event dimensions count custom events; every other dimension counts page views.
     let events = column.name.starts_with("event_");
     // Rows count page views, like analytics_summary's pageViews and topPages, so they
@@ -6573,13 +6706,15 @@ async fn mcp_dimension_report(
           "propertyKey":(!property_key.is_empty()).then_some(&property_key),
           "rows":rows,"truncated":truncated,
           "definitions":{
-            "views":if events { "Not returned: event rows count custom events in events, ranked by that count." } else { "Human page views in the row. Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates, filters and stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls)." },
+            "views":if events { "Not returned: event rows count custom events in events, ranked by that count." } else { "Page views in the row (human unless traffic says otherwise). Unless truncated is true (more rows than limit), rows sum to analytics_summary pageViews for the same dates, filters and stored events (compare dataThrough; events can arrive, or be reclassified as bots, between calls)." },
             "truncated":"True when more rows exist than limit returned. Raise limit (at most 500, or 9175 with a time dimension) or add filters to see more.",
             "secondary":"With secondaryDimension, each row is one pair of values; views and visitors count that pair.",
             "filters":if events { "Only custom events matching every filter are counted." } else { "Only events matching every filter are counted (page views only, except visitors and sessions of a plain time series)." },
-            "visitors":if events { "Distinct visitors with a counted custom event in the row." } else { "Distinct visitors with a human page view in the row (in a plain time series, with any human event); a visitor can appear in several rows." },
-            "sessions":if events { "Distinct sessions with a counted custom event in the row." } else { "Distinct sessions with a human page view in the row. In a time series without secondaryDimension, visitors and sessions count every human event of the bucket, as analytics_summary does for a day, so a daily bucket matches a one-day summary (except with an entry_page, exit_page, entry_source or entry_channel filter, whose sessions are taken over the whole requested range), and a bucket can have visitors but no views." },
+            "visitors":if events { "Distinct visitors with a counted custom event in the row." } else { "Distinct visitors with a page view in the row (in a plain time series, with any event), within the traffic view (human by default); a visitor can appear in several rows." },
+            "sessions":if events { "Distinct sessions with a counted custom event in the row." } else { "Distinct sessions with a page view in the row, within the traffic view. In a time series without secondaryDimension, visitors and sessions count every event of the bucket in the traffic view, as analytics_summary does for a day, so a daily bucket matches a one-day summary (except with an entry_page, exit_page, entry_source or entry_channel filter, whose sessions are taken over the whole requested range), and a bucket can have visitors but no views." },
             "events":"With event_name or event_property as the dimension, rows count custom events (events) instead of page views, with their visitors and sessions. event_property groups them by the propertyKey property's value ((not set) when absent).",
+            "trafficClass":"traffic_class splits rows into human, likely automated and declared bot (use it with traffic all); automation names the heuristic and the network or crawler, such as datacenter: Amazon AWS.",
+            "hostname":"hostname is the page URL's host, for a site served on several hosts; to scope a report to part of the site, filter page with starts_with (for example /blog/) or hostname.",
             "channel":"channel classifies each page view by its UTM source and medium and its referrer: Internal (navigation within the site), AI Assistants (chatgpt.com, perplexity.ai, claude.ai, gemini.google.com, copilot.microsoft.com and others), Paid Search, Paid Social and Paid Other (a paid utm_medium such as cpc), Email, Organic Search, Organic Social, Direct, Other Campaign (UTM tags without a recognisable source) and Referral. entry_channel is the channel of the session's first page view within the requested dates: use it for acquisition (a session that began before the range is judged by its first page view in the range). source_name names known platforms (Google for www.google.com and utm_source=google) and otherwise shows the source.",
             "internal":"referrer and source group referrals from the site's own domain, its subdomains, and its configured internal domains as (internal): navigation within the site, not an outside source.",
             "entryPage":"entry_page and exit_page are the first and last page viewed in the event's session within the requested dates, and entry_source the source of that first page view (the session's acquisition source: combine entry_page with entry_source, not source, to see where landings came from). With entry_page, views are all page views of sessions that started on that page, sessions count those sessions, and bounceRate is the percent of them with one page view. Sessions without page views have no entry page and are not counted.",
@@ -6588,8 +6723,8 @@ async fn mcp_dimension_report(
           },
           "evidence":{
             "source":"Slimlytics event store",
-            "trafficClass":"human",
-            "eventName":if events { "custom events (not pageview)" } else if series { "pageview for views; all human events for visitors and sessions" } else { "pageview" },
+            "trafficClass":traffic_name(traffic),
+            "eventName":if events { "custom events (not pageview)" } else if series { "pageview for views; all events in the traffic view for visitors and sessions" } else { "pageview" },
             "dateBoundary":"site-local inclusive dates",
             "freshnessField":"dataThrough"
           }
@@ -7080,11 +7215,12 @@ async fn mcp(
                     i32,
                     Option<DateTime<Utc>>,
                     Vec<String>,
+                    Vec<String>,
                 );
                 let sites: Vec<SiteRow> = sqlx::query_as(
                     "SELECT s.id,s.name,s.domain,s.timezone,s.retention_days,
                    CASE WHEN $2 THEN (SELECT min(occurred_at) FROM events e WHERE e.site_id=s.id) END,
-                   s.internal_domains
+                   s.internal_domains,s.excluded_paths
                  FROM sites s
                  JOIN site_memberships m ON m.site_id=s.id
                  WHERE m.user_id=$1 ORDER BY s.created_at",
@@ -7097,9 +7233,11 @@ async fn mcp(
                     None,
                     json!({"sites":sites.into_iter().map(|row|json!({
                   "id":row.0,"name":row.1,"domain":row.2,"timezone":row.3,
-                  "retentionDays":row.4,"trackingStartedAt":row.5,"internalDomains":row.6
+                  "retentionDays":row.4,"trackingStartedAt":row.5,"internalDomains":row.6,
+                  "excludedPaths":row.7
                 })).collect::<Vec<_>>(),"generatedAt":Utc::now(),
                 "definitions":{
+                  "excludedPaths":"Path patterns (* matches any characters) whose events the site never collects, such as /admin-* or /app/*.",
                   "internalDomains":"Extra hosts whose referrals count as navigation within the site, besides its domain and subdomains; reports group them as (internal).",
                   "trackingStartedAt":"Earliest retained event for the site; ranges before it have no data. Null when no events are retained, or when the token lacks analytics:read."
                 }}),

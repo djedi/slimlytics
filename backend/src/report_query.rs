@@ -194,6 +194,12 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
         sql: "path",
         time: false,
     },
+    // The page's host, for a site served on several hosts (www, app, docs subdomains).
+    Dimension {
+        name: "hostname",
+        sql: r"COALESCE(lower(substring(url from '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#@]*@)?(\[[^]/?#]+\]|[^/:?#]+)')),'unknown')",
+        time: false,
+    },
     Dimension {
         name: "referrer",
         sql: REFERRER_SQL,
@@ -263,6 +269,24 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
     Dimension {
         name: "event_property",
         sql: "COALESCE(properties->>$6,'(not set)')",
+        time: false,
+    },
+    // Who sent the event: human, likely automated (a heuristic such as a hosting network,
+    // webdriver or rapid browsing), declared bot (a crawler that names itself), or internal.
+    // Written with ::text so a traffic view's rewrite of traffic_class='human' never touches it.
+    Dimension {
+        name: "traffic_class",
+        sql: "CASE WHEN traffic_class::text='human' THEN 'human'
+          WHEN bot_reason IS NOT NULL THEN 'likely automated'
+          WHEN traffic_class::text='internal' THEN 'internal' ELSE 'declared bot' END",
+        time: false,
+    },
+    // Why automated traffic was classified so: the heuristic and the network or crawler name.
+    Dimension {
+        name: "automation",
+        sql: "CASE WHEN bot_reason IS NOT NULL
+            THEN bot_reason||COALESCE(': '||automation_name,'')
+          ELSE COALESCE(automation_name,'(none)') END",
         time: false,
     },
     Dimension {
