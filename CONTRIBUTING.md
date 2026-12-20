@@ -23,6 +23,8 @@ Every collection-path change must answer:
 
 Never use production analytics payloads or credentials as test fixtures.
 
+The separate Browser E2E workflow runs Playwright against disposable production images in Chromium, Firefox and WebKit; see [docs/E2E.md](docs/E2E.md) to run it locally.
+
 ## Database changes
 
 Migrations are append-only after release. Use explicit indexes and constraints, test against PostgreSQL, and document whether rollback requires restoring a backup.
