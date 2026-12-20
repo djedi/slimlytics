@@ -304,7 +304,11 @@ export class ApiClient {
   private refreshing?: Promise<boolean>;
   // Bumped on sign-out so a sign-in response that arrives afterwards is discarded.
   private generation = 0;
-  constructor(base = '/api', private fetcher: Fetcher = fetch, private demo = false) { this.base = base.replace(/\/$/, ''); }
+  constructor(base = '/api', private fetcher: Fetcher = fetch, private demo = false) {
+    this.base = base.replace(/\/$/, '');
+    // Native browser fetch rejects an ApiClient as its receiver.
+    this.fetcher = fetcher.bind(globalThis);
+  }
   onUnauthorized?: () => void;
   setToken(token: string) { this.token = token; }
   /** Keeps the session in `store` and refreshes expired access tokens transparently. */

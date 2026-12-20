@@ -2,6 +2,14 @@ import { describe, expect, it, vi } from 'vitest';
 import { ApiClient, ApiError, dates, type Site } from '../src/lib/api';
 
 describe('ApiClient', () => {
+  it('preserves the browser receiver for native fetch', async () => {
+    const browserFetch = async function (this: unknown) {
+      if (this !== globalThis) throw new TypeError('Illegal invocation');
+      return Response.json({ id: 's1' });
+    };
+    await expect(new ApiClient('/api', browserFetch).site('s1')).resolves.toMatchObject({ id: 's1' });
+  });
+
   it('uses the configured base URL, bearer auth, and camelCase contract', async () => {
     const fetcher = vi.fn().mockResolvedValue(new Response(JSON.stringify({ id: 's1', writeKey: 'wk' }), { status: 200, headers: { 'content-type': 'application/json' } }));
     const api = new ApiClient('https://example.test/api/', fetcher, false);
