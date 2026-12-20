@@ -582,7 +582,7 @@ fn source_allows(source: &str, target: &Url, page: &Url) -> bool {
     };
     let host_ok = match host.strip_prefix("*.") {
         Some(parent) => target_host.ends_with(&format!(".{parent}")),
-        None => target_host == host,
+        None => (host == "*" && web) || target_host == host,
     };
     let port_ok = match port {
         None => target.port().is_none(),
@@ -616,9 +616,23 @@ fn csp_source_for(target: &Url, page: &Url) -> String {
 }
 
 fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> InstallCheck {
-    let mut raw = Vec::new();
-    if let Some(header) = probe.csp_header {
-        raw.push(header.to_string());
+    let mut policies = parse_policies(probe.csp_header.unwrap_or_default());
+    // Browsers enforce sandbox only in response headers, not meta policies.
+    for policy in &policies {
+        if let Some(flags) = directive(policy, &["sandbox"]) {
+            if !flags
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("allow-scripts"))
+            {
+                return check("csp", CheckStatus::Fail, "The CSP sandbox disables script execution.", Some("Use tracking only on a trusted page where scripts are permitted; keep untrusted content sandboxed.".into()));
+            }
+            if !flags
+                .iter()
+                .any(|v| v.eq_ignore_ascii_case("allow-same-origin"))
+            {
+                return check("csp", CheckStatus::Warn, "The CSP sandbox gives the page an opaque origin.", Some("Verify collection from a trusted non-sandboxed page. Do not allowlist the null origin.".into()));
+            }
+        }
     }
     for meta in find_tags(probe.html, "meta") {
         if meta
@@ -626,11 +640,11 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
             .is_some_and(|value| value.eq_ignore_ascii_case("content-security-policy"))
         {
             if let Some(content) = meta.attr("content") {
-                raw.push(content.to_string());
+                policies.extend(parse_policies(content));
             }
         }
     }
-    let policies: Vec<Policy> = raw.iter().flat_map(|raw| parse_policies(raw)).collect();
+
     let Some(tracker) = tracker else {
         return check(
             "csp",
@@ -1503,6 +1517,19 @@ mod tests {
     }
 
     // ---- page diagnosis ----
+
+    #[test]
+    fn sandbox_headers_override_wildcards_but_meta_sandbox_is_ignored() {
+        let mut page = Page::first_party("");
+        page.html
+            .push_str(r#"<meta http-equiv="Content-Security-Policy" content="sandbox">"#);
+        page.csp = Some("script-src https://*; connect-src https://*".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+        page.csp = Some("sandbox allow-same-origin; default-src 'self'".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Fail);
+        page.csp = Some("sandbox allow-scripts allow-same-origin; default-src 'self'".into());
+        assert_eq!(check(&page.run(), "csp").status, CheckStatus::Pass);
+    }
 
     #[test]
     fn base_and_meta_in_script_text_are_inert_but_real_base_changes_destination() {
