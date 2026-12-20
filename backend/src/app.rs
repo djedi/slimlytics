@@ -1782,7 +1782,8 @@ async fn collection_health(pool: &PgPool, site: Uuid) -> Result<CollectionHealth
     let (window_events, window_minutes): (i64, i64) = sqlx::query_as(
         "WITH baseline AS (SELECT GREATEST(created_at, $3::timestamptz - \
             make_interval(mins => LEAST($2::int, retention_days * 720))) AS starts, \
-            now() - make_interval(days => retention_days) AS cutoff FROM sites WHERE id=$1) \
+            GREATEST(tracking_history_start, now() - make_interval(days => retention_days)) \
+            AS cutoff FROM sites WHERE id=$1) \
          SELECT CASE WHEN starts < cutoff THEN 0 ELSE (SELECT count(*) FROM events \
             WHERE site_id=$1 AND occurred_at <= $3 AND occurred_at > starts) END, \
             GREATEST(1, (EXTRACT(EPOCH FROM $3::timestamptz - starts) / 60)::bigint) FROM baseline",

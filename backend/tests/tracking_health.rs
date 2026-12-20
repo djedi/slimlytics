@@ -221,6 +221,18 @@ async fn collection_health_tells_a_quiet_site_from_an_outage() {
     let partial = health(sites[0]).await;
     assert_eq!(partial["cadence"]["state"], "delayed");
     assert!(partial["cadence"]["expectedEvents"].is_null());
+    // Increasing retention cannot restore deleted events, even across multiple edits.
+    for days in [30, 365] {
+        sqlx::query("UPDATE sites SET retention_days=$2 WHERE id=$1")
+            .bind(sites[0])
+            .bind(days)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let expanded = health(sites[0]).await;
+        assert_eq!(expanded["cadence"]["state"], "delayed");
+        assert!(expanded["cadence"]["expectedEvents"].is_null());
+    }
     assert!(partial["cadence"]["summary"]
         .as_str()
         .unwrap()

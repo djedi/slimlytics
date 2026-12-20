@@ -31,7 +31,11 @@ than site creation. It uses at most half the retention period so short-retention
 still have time to detect silence. Silence does not move the window forward. Once any
 part of the baseline crosses the retention cutoff, the estimate is inconclusive:
 `delayed` with insufficient retained history, zero usable events and null gap and
-expected count. This is not evidence of recovery. Otherwise the rate predicts:
+expected count. This is not evidence of recovery. Increasing retention preserves the
+previous cutoff until the baseline no longer overlaps possibly deleted history.
+For sites edited before migration 0034, the previous retention is unknown, so history
+before one day prior to the last edit is conservatively treated as unavailable.
+Otherwise the rate predicts:
 
 | Expected events during the silence | State |
 | --- | --- |
