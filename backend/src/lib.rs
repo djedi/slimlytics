@@ -11,6 +11,7 @@ pub mod identity;
 pub mod maintenance;
 pub mod marketing;
 pub mod models;
+pub mod path_rules;
 pub mod porkbun;
 pub mod privacy;
 pub mod report_query;
