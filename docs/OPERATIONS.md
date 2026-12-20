@@ -98,7 +98,7 @@ Data, backups and migration history are never reverted automatically; database b
 
 The remote host needs Python 3. Keep the current `slimlytics-rollback-*` image tags; monitor disk usage and remove obsolete tags only after their snapshots expire. Missing images or failed post-checks alert and require manual intervention.
 
-`make rollback-drill` (also in CI smoke) exercises the real script against disposable local infrastructure — a temporary git origin, a local directory reached through an `ssh` shim, a Compose shim that emulates SQLx forward-only migrations, and a self-signed HTTPS stand-in for the public origin — covering a recorded first release, a failed smoke with safe rollback and post-rollback checks, a refused rollback after a migration, and a tampered known-good record. All fixture secrets are random per run.
+`make rollback-drill` exercises the real script against disposable local infrastructure — a temporary git origin, a local directory reached through an `ssh` shim, a Compose shim that emulates SQLx forward-only migrations, and a self-signed HTTPS stand-in for the public origin — covering a recorded first release, a failed smoke with safe rollback and post-rollback checks, a refused rollback after a migration, and a tampered known-good record. All fixture secrets are random per run.
 
 For an unmanaged installation, application rollback is `git checkout <previous-tag>` followed by a rebuild. Database rollback requires restoring the pre-upgrade backup whenever a migration is not backward compatible. Never attempt to reverse a destructive migration by improvising SQL against production.
 
