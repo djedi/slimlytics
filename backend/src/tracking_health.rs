@@ -476,7 +476,25 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
         .iter()
         .find_map(|tag| tag.attr("href").map(|href| (tag.offset, href)))
         .and_then(|(offset, href)| probe.final_url.join(href).ok().map(|url| (offset, url)))
-        .filter(|(_, url)| !matches!(url.scheme(), "data" | "javascript"));
+        .filter(|(_, url)| !matches!(url.scheme(), "data" | "javascript"))
+        .filter(|(offset, url)| {
+            // base-uri has no default-src fallback. Later meta policies cannot
+            // retroactively change the frozen base URL.
+            parse_policies(probe.csp_header.unwrap_or_default())
+                .into_iter()
+                .chain(
+                    meta_policies(probe)
+                        .take_while(|(pos, _)| pos < offset)
+                        .map(|(_, policy)| policy),
+                )
+                .all(|policy| {
+                    directive(&policy, &["base-uri"]).is_none_or(|sources| {
+                        sources
+                            .iter()
+                            .any(|source| source_allows(source, url, probe.final_url))
+                    })
+                })
+        });
 
     let mut found = Vec::new();
     for tag in tags {
@@ -686,6 +704,19 @@ fn csp_source_for(target: &Url, page: &Url) -> String {
     }
 }
 
+fn meta_policies(probe: &PageProbe<'_>) -> impl Iterator<Item = (usize, Policy)> {
+    find_tags(probe.html, "meta")
+        .into_iter()
+        .filter_map(|meta| {
+            let name = meta.attr("http-equiv")?;
+            if !name.eq_ignore_ascii_case("content-security-policy") {
+                return None;
+            }
+            Some((meta.offset, parse_policies(meta.attr("content")?)))
+        })
+        .flat_map(|(offset, policies)| policies.into_iter().map(move |policy| (offset, policy)))
+}
+
 fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> InstallCheck {
     let mut policies = parse_policies(probe.csp_header.unwrap_or_default());
     // Browsers enforce sandbox only in response headers, not meta policies.
@@ -708,17 +739,10 @@ fn csp_check(probe: &PageProbe<'_>, tracker: Option<&TrackerTag<'_>>) -> Install
     // Policies are in document order. Later meta elements cannot block the
     // script request retroactively, but still govern future event requests.
     let mut script_policy_count = policies.len();
-    for meta in find_tags(probe.html, "meta") {
-        if meta
-            .attr("http-equiv")
-            .is_some_and(|value| value.eq_ignore_ascii_case("content-security-policy"))
-        {
-            if let Some(content) = meta.attr("content") {
-                policies.extend(parse_policies(content));
-                if tracker.is_some_and(|script| meta.offset < script.tag.offset) {
-                    script_policy_count = policies.len();
-                }
-            }
+    for (offset, policy) in meta_policies(probe) {
+        policies.push(policy);
+        if tracker.is_some_and(|script| offset < script.tag.offset) {
+            script_policy_count = policies.len();
         }
     }
 
@@ -1510,6 +1534,21 @@ mod tests {
             .iter()
             .find(|check| check.id == id)
             .unwrap_or_else(|| panic!("missing check {id}: {checks:?}"))
+    }
+
+    #[test]
+    fn base_uri_applies_only_at_base_insertion() {
+        let base = "<base href='https://cdn.example.com/'>";
+        let meta = r#"<meta http-equiv="Content-Security-Policy" content="base-uri 'self'">"#;
+        let script = "<script src='/ef691dcaa3fd.js'></script>";
+        let mut page = Page::new(format!("{base}{script}"));
+        page.csp = Some("base-uri 'none'; script-src 'self'; connect-src 'self'".into());
+        assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Pass);
+        page.csp = Some("default-src 'self'; base-uri https://cdn.example.com".into());
+        page.html = format!("{meta}{base}{script}");
+        assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Pass);
+        page.html = format!("{base}{meta}{script}");
+        assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Fail);
     }
 
     #[test]
