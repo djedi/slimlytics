@@ -21,9 +21,16 @@ pub const MAX_TIME_ROWS: i64 = 367 * 25;
 /// bound as $5 (see `internal_referrer_hosts`), or a subdomain of one.
 macro_rules! internal_referrer {
     () => {
-        "EXISTS(SELECT 1 FROM unnest($5::text[]) internal(host)
+        internal_referrer!("$5")
+    };
+    ($hosts:literal) => {
+        concat!(
+            "EXISTS(SELECT 1 FROM unnest(",
+            $hosts,
+            "::text[]) internal(host)
            WHERE rtrim(lower(referrer_host),'.')=internal.host
               OR right(rtrim(lower(referrer_host),'.'),length(internal.host)+1)='.'||internal.host)"
+        )
     };
 }
 
@@ -82,10 +89,12 @@ macro_rules! email_hosts {
 /// (a referral from the site itself, see `internal_referrer!`), AI Assistants, Paid Search, Paid
 /// Social, Paid Other, Email, Organic Search, Organic Social, Direct, Other Campaign (UTM tags
 /// without a recognisable source) or Referral.
-pub const CHANNEL_SQL: &str = concat!(
+macro_rules! channel_sql {
+    ($hosts:literal) => {
+        concat!(
     "CASE",
     " WHEN utm_source IS NULL AND utm_medium IS NULL AND utm_campaign IS NULL AND utm_content IS NULL AND utm_term IS NULL AND referrer_host IS NOT NULL AND ",
-    internal_referrer!(),
+    internal_referrer!($hosts),
     " THEN 'Internal'",
     " WHEN lower(COALESCE(utm_source,'')) ~ ",
     ai_sources!(),
@@ -133,10 +142,19 @@ pub const CHANNEL_SQL: &str = concat!(
     " THEN 'Organic Social'",
     " WHEN utm_source IS NULL AND utm_medium IS NULL AND utm_campaign IS NULL AND utm_content IS NULL AND utm_term IS NULL AND referrer_host IS NULL THEN 'Direct'",
     " WHEN referrer_host IS NULL OR ",
-    internal_referrer!(),
+    internal_referrer!($hosts),
     " THEN 'Other Campaign'",
     " ELSE 'Referral' END"
-);
+        )
+    };
+}
+
+pub const CHANNEL_SQL: &str = channel_sql!("$5");
+
+/// [`CHANNEL_SQL`] with the internal hosts bound at another placeholder, for queries whose
+/// other parameters already use $5.
+pub const CHANNEL_SQL_AT_4: &str = channel_sql!("$4");
+pub const CHANNEL_SQL_AT_6: &str = channel_sql!("$6");
 
 /// A source by platform name, so www.google.com and utm_source=google are both Google;
 /// unrecognised sources fall back to the source dimension.
@@ -174,6 +192,12 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
     Dimension {
         name: "page",
         sql: "path",
+        time: false,
+    },
+    // The page's host, for a site served on several hosts (www, app, docs subdomains).
+    Dimension {
+        name: "hostname",
+        sql: r"COALESCE(lower(substring(url from '^[a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#@]*@)?(\[[^]/?#]+\]|[^/:?#]+)')),'unknown')",
         time: false,
     },
     Dimension {
@@ -234,6 +258,35 @@ pub const EVENT_DIMENSIONS: &[Dimension] = &[
     Dimension {
         name: "medium",
         sql: "COALESCE(utm_medium,'(none)')",
+        time: false,
+    },
+    Dimension {
+        name: "event_name",
+        sql: "event_name",
+        time: false,
+    },
+    // The value of the custom event property named by $6 (the propertyKey argument).
+    Dimension {
+        name: "event_property",
+        sql: "COALESCE(properties->>$6,'(not set)')",
+        time: false,
+    },
+    // Who sent the event: human, likely automated (a heuristic such as a hosting network,
+    // webdriver or rapid browsing), declared bot (a crawler that names itself), or internal.
+    // Written with ::text so a traffic view's rewrite of traffic_class='human' never touches it.
+    Dimension {
+        name: "traffic_class",
+        sql: "CASE WHEN traffic_class::text='human' THEN 'human'
+          WHEN bot_reason IS NOT NULL THEN 'likely automated'
+          WHEN traffic_class::text='internal' THEN 'internal' ELSE 'declared bot' END",
+        time: false,
+    },
+    // Why automated traffic was classified so: the heuristic and the network or crawler name.
+    Dimension {
+        name: "automation",
+        sql: "CASE WHEN bot_reason IS NOT NULL
+            THEN bot_reason||COALESCE(': '||automation_name,'')
+          ELSE COALESCE(automation_name,'(none)') END",
         time: false,
     },
     Dimension {

@@ -204,3 +204,33 @@ fn flags_browser_events_from_webdriver_or_unrecognisable_user_agents() {
     assert_eq!(unknown_browser.browser, "Other");
     assert_eq!(browser_bot_reason(&unknown_browser, false), None);
 }
+
+#[test]
+fn hosting_networks_are_recognised_but_relays_are_not() {
+    use slimlytics_backend::traffic::hosting_network;
+    assert_eq!(
+        hosting_network(Some(16509), None).as_deref(),
+        Some("Amazon AWS")
+    );
+    assert_eq!(
+        hosting_network(Some(24940), Some("Hetzner Online GmbH")).as_deref(),
+        Some("Hetzner")
+    );
+    assert_eq!(
+        hosting_network(Some(1), Some("Example Hosting Ltd")).as_deref(),
+        Some("Example Hosting Ltd")
+    );
+    // Consumer ISPs, mobile carriers and privacy relays stay human.
+    assert_eq!(
+        hosting_network(Some(7922), Some("Comcast Cable Communications")),
+        None
+    );
+    assert_eq!(hosting_network(Some(21928), Some("T-Mobile USA")), None);
+    assert_eq!(hosting_network(Some(13335), Some("Cloudflare, Inc.")), None);
+    assert_eq!(
+        hosting_network(Some(36183), Some("Akamai Technologies, Inc.")),
+        None
+    );
+    assert_eq!(hosting_network(Some(714), Some("Apple Inc.")), None);
+    assert_eq!(hosting_network(None, None), None);
+}

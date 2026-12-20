@@ -2,11 +2,13 @@
 //! Requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database.
 use axum::{
     body::{to_bytes, Body},
+    extract::ConnectInfo,
     http::{header, Request, StatusCode},
     Router,
 };
 use serde_json::{json, Value};
 use slimlytics_backend::bing_webmaster::BingConfig;
+use slimlytics_backend::enrichment::AsnDb;
 use slimlytics_backend::search_console::SearchConsoleConfig;
 use slimlytics_backend::{app, AppState};
 use sqlx::{postgres::PgPoolOptions, PgPool};
@@ -71,7 +73,7 @@ async fn harness_with(state: impl FnOnce(PgPool) -> AppState, timezone: &str) ->
             "/api/account/tokens",
             Some(&session),
             json!({"name":"reports agent","expiresInDays":1,
-                   "scopes":["sites:read","sites:write","analytics:read","integrations:read","integrations:write"]}),
+                   "scopes":["sites:read","sites:write","analytics:read","analytics:write","integrations:read","integrations:write"]}),
         ))
         .await
         .unwrap();
@@ -2071,4 +2073,697 @@ async fn channels_group_sources() {
     arguments["filters"] = json!([{"dimension":"page","op":"eq","value":"/pricing/"}]);
     let report = h.call("dimension_report", arguments).await;
     assert_eq!(report["rows"][0]["value"], "AI Assistants", "{report}");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn events_break_down_by_name_and_property_and_conversions_by_channel() {
+    let h = harness_with(plain_state, "UTC").await;
+    let ev = |at, visitor, path, name: Option<&'static str>, properties: Option<Value>| Ev {
+        at,
+        visitor,
+        path,
+        name,
+        properties,
+        ..Default::default()
+    };
+    h.insert(&[
+        // a lands from Google on /compare/ynab/ and clicks the signup CTA there.
+        Ev {
+            referrer_host: Some("www.google.com"),
+            ..ev("2026-10-07T10:00:00Z", "a", "/compare/ynab/", None, None)
+        },
+        ev(
+            "2026-10-07T10:01:00Z",
+            "a",
+            "/compare/ynab/",
+            Some("signup_cta_click"),
+            Some(json!({"cluster":"compare","target":"signup"})),
+        ),
+        ev(
+            "2026-10-07T10:02:00Z",
+            "a",
+            "/signup/",
+            Some("signup"),
+            None,
+        ),
+        // b arrives from ChatGPT and clicks a template.
+        Ev {
+            referrer_host: Some("chatgpt.com"),
+            ..ev("2026-10-07T11:00:00Z", "b", "/templates/", None, None)
+        },
+        ev(
+            "2026-10-07T11:01:00Z",
+            "b",
+            "/templates/",
+            Some("signup_cta_click"),
+            Some(json!({"cluster":"templates"})),
+        ),
+        ev(
+            "2026-10-07T11:02:00Z",
+            "b",
+            "/templates/",
+            Some("template_open"),
+            None,
+        ),
+    ])
+    .await;
+    let range = |extra: Value| {
+        let mut arguments = json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"});
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        arguments
+    };
+    let by_name = h
+        .call("dimension_report", range(json!({"dimension":"event_name"})))
+        .await;
+    let names: Vec<(String, i64, i64)> = by_name["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["events"].as_i64().unwrap(),
+                row["visitors"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            ("signup_cta_click".into(), 2, 2),
+            ("signup".into(), 1, 1),
+            ("template_open".into(), 1, 1)
+        ],
+        "{by_name}"
+    );
+    assert!(by_name["rows"][0].get("views").is_none());
+
+    let by_cluster = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"event_property","propertyKey":"cluster",
+                         "secondaryDimension":"page",
+                         "filters":[{"dimension":"event_name","op":"eq","value":"signup_cta_click"}]})),
+        )
+        .await;
+    let clusters: Vec<(String, String)> = by_cluster["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["secondary"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        clusters,
+        vec![
+            ("compare".into(), "/compare/ynab/".into()),
+            ("templates".into(), "/templates/".into())
+        ],
+        "{by_cluster}"
+    );
+    let missing_key = h
+        .call_raw(
+            "dimension_report",
+            range(json!({"dimension":"event_property"})),
+        )
+        .await;
+    assert!(
+        missing_key.to_string().contains("propertyKey"),
+        "{missing_key}"
+    );
+
+    // Custom events by the channel visitors arrived through.
+    let by_channel = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"event_name","secondaryDimension":"entry_channel",
+                         "filters":[{"dimension":"event_name","op":"eq","value":"signup_cta_click"}]})),
+        )
+        .await;
+    let channels: Vec<&str> = by_channel["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["secondary"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        channels,
+        vec!["AI Assistants", "Organic Search"],
+        "{by_channel}"
+    );
+
+    // Event rows under a session dimension carry the sessions' bounce rate (a and b each
+    // viewed one page).
+    let bounce = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"event_name","secondaryDimension":"entry_channel",
+                         "filters":[{"dimension":"event_name","op":"eq","value":"signup_cta_click"}]})),
+        )
+        .await;
+    let rates: Vec<(String, f64)> = bounce["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["secondary"].as_str().unwrap().to_owned(),
+                row["bounceRate"].as_f64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        rates,
+        vec![
+            ("AI Assistants".into(), 100.0),
+            ("Organic Search".into(), 100.0)
+        ],
+        "{bounce}"
+    );
+
+    // More converters: c also lands from Google on /compare/ynab/ and signs up twice; d comes
+    // from a newsletter.
+    h.insert(&[
+        Ev {
+            referrer_host: Some("www.google.com"),
+            ..ev("2026-10-07T12:00:00Z", "c", "/compare/ynab/", None, None)
+        },
+        ev(
+            "2026-10-07T12:05:00Z",
+            "c",
+            "/signup/",
+            Some("signup"),
+            None,
+        ),
+        ev(
+            "2026-10-07T12:06:00Z",
+            "c",
+            "/signup/",
+            Some("signup"),
+            None,
+        ),
+        Ev {
+            utm_source: Some("newsletter"),
+            utm_medium: Some("email"),
+            ..ev("2026-10-07T13:00:00Z", "d", "/pricing/", None, None)
+        },
+        ev(
+            "2026-10-07T13:05:00Z",
+            "d",
+            "/signup/",
+            Some("signup"),
+            None,
+        ),
+        // e also comes from Google, but lands on /blog/ from a tagged campaign link.
+        Ev {
+            referrer_host: Some("www.google.com"),
+            utm_campaign: Some("fall"),
+            ..ev("2026-10-07T14:00:00Z", "e", "/blog/", None, None)
+        },
+        ev(
+            "2026-10-07T14:05:00Z",
+            "e",
+            "/signup/",
+            Some("signup"),
+            None,
+        ),
+    ])
+    .await;
+
+    // Property values filter both tools.
+    let compare_clicks = h
+        .call(
+            "analytics_summary",
+            range(json!({"propertyKey":"cluster",
+                         "filters":[{"dimension":"event_property","op":"eq","value":"compare"}]})),
+        )
+        .await;
+    assert_eq!(
+        compare_clicks["metrics"]["customEvents"]["current"], 1,
+        "{compare_clicks}"
+    );
+    assert_eq!(compare_clicks["propertyKey"], "cluster");
+    let by_page = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"event_name","propertyKey":"cluster",
+                         "filters":[{"dimension":"event_property","op":"in","value":["templates"]}]})),
+        )
+        .await;
+    assert_eq!(by_page["rows"][0]["value"], "signup_cta_click", "{by_page}");
+    assert_eq!(by_page["rows"].as_array().unwrap().len(), 1);
+    let unkeyed = h
+        .call_raw(
+            "analytics_summary",
+            range(json!({"filters":[{"dimension":"event_property","op":"eq","value":"compare"}]})),
+        )
+        .await;
+    assert!(unkeyed.to_string().contains("propertyKey"), "{unkeyed}");
+
+    // A goal's conversions by first-touch channel and landing page.
+    let created = h
+        .call(
+            "create_goal",
+            json!({"siteId":h.site,"name":"Signup","eventName":"signup"}),
+        )
+        .await;
+    assert!(
+        created.get("goal").is_some() || created.get("id").is_some(),
+        "{created}"
+    );
+    let report = h
+        .call(
+            "conversions_report",
+            json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"}),
+        )
+        .await;
+    let goal = &report["goals"][0];
+    let pick = |list: &str, field: &str| -> Vec<(String, i64, i64)> {
+        goal[list]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                (
+                    row[field].as_str().unwrap().to_owned(),
+                    row["conversions"].as_i64().unwrap(),
+                    row["uniqueConverters"].as_i64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        pick("topChannels", "channel"),
+        vec![("Organic Search".into(), 4, 3), ("Email".into(), 1, 1)],
+        "{report}"
+    );
+    assert_eq!(
+        pick("topLandingPages", "landingPage"),
+        vec![
+            ("/compare/ynab/".into(), 3, 2),
+            ("/blog/".into(), 1, 1),
+            ("/pricing/".into(), 1, 1)
+        ]
+    );
+    assert_eq!(
+        pick("topSources", "source"),
+        vec![
+            ("www.google.com".into(), 3, 2),
+            ("newsletter".into(), 1, 1),
+            ("www.google.com".into(), 1, 1)
+        ]
+    );
+    let recent = report["recentConversions"].as_array().unwrap();
+    assert_eq!(recent[0]["channel"], "Organic Search", "{report}");
+    assert_eq!(recent[0]["landingPage"], "/blog/");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn excluded_paths_are_never_collected_and_hostnames_report() {
+    const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+    let h = harness_with(plain_state, "UTC").await;
+    let (domain, write_key, server_key): (String, uuid::Uuid, uuid::Uuid) =
+        sqlx::query_as("SELECT domain,write_key,server_write_key FROM sites WHERE id=$1")
+            .bind(h.site)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    let set = |paths: Value| {
+        let h = &h;
+        async move {
+            h.router
+                .clone()
+                .oneshot(json_request(
+                    "PUT",
+                    &format!("/api/sites/{}/excluded-paths", h.site),
+                    Some(&h.token),
+                    json!({"paths":paths}),
+                ))
+                .await
+                .unwrap()
+        }
+    };
+    let browser = |url: String| {
+        let h = &h;
+        let domain = domain.clone();
+        async move {
+            let mut request = json_request(
+                "POST",
+                &format!("/api/collect/{write_key}"),
+                None,
+                json!({"name":"pageview","url":url}),
+            );
+            request
+                .headers_mut()
+                .insert(header::ORIGIN, format!("https://{domain}").parse().unwrap());
+            request
+                .headers_mut()
+                .insert(header::USER_AGENT, CHROME.parse().unwrap());
+            request.extensions_mut().insert(ConnectInfo(
+                "203.0.113.40:443".parse::<std::net::SocketAddr>().unwrap(),
+            ));
+            let response = h.router.clone().oneshot(request).await.unwrap();
+            let status = response.status();
+            let allow = response
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .cloned();
+            let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            assert_eq!(status, StatusCode::ACCEPTED, "{url}: {body:?}");
+            assert_eq!(
+                allow.unwrap(),
+                format!("https://{domain}").as_str(),
+                "{url}: CORS"
+            );
+        }
+    };
+    // Collect once before any rule, so the site's collection settings are cached.
+    browser(format!("https://{domain}/pricing/")).await;
+    for bad in ["admin", "*", "/x?y=1", "/a b"] {
+        assert_eq!(
+            set(json!([bad])).await.status(),
+            StatusCode::BAD_REQUEST,
+            "{bad}"
+        );
+    }
+    let saved = set(json!(["/admin-*", "/app/*", "/admin-*"])).await;
+    assert_eq!(saved.status(), StatusCode::OK);
+    let site = body_json(saved.into_body()).await;
+    assert_eq!(site["excludedPaths"], json!(["/admin-*", "/app/*"]));
+
+    browser(format!("https://{domain}/admin-google/")).await;
+    browser(format!("https://app.{domain}/app/budgets/1")).await;
+    browser(format!("https://www.{domain}/blog/")).await;
+    // The host is parsed past credentials; an IPv6 literal stays whole.
+    sqlx::query(
+        "INSERT INTO events(site_id,occurred_at,visitor_id,session_id,url,path)
+         VALUES($1,now(),'v6','v6','https://[2001:db8::1]:8443/x','/x'),
+               ($1,now(),'ui','ui','https://user:secret@Docs.Example.com/y','/y')",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+
+    let mut server = json_request(
+        "POST",
+        "/api/ingest",
+        None,
+        json!({"events":[
+            {"eventName":"signup","url":format!("https://{domain}/app/welcome"),
+             "clientIp":"203.0.113.41","userAgent":"Mozilla/5.0","idempotencyKey":"exclusion-test-1"},
+            {"eventName":"signup","url":format!("https://{domain}/thanks/"),
+             "clientIp":"203.0.113.41","userAgent":"Mozilla/5.0","idempotencyKey":"exclusion-test-2"}
+        ]}),
+    );
+    server.headers_mut().insert(
+        "x-slimlytics-server-key",
+        server_key.to_string().parse().unwrap(),
+    );
+    server.extensions_mut().insert(ConnectInfo(
+        "198.51.100.10:443".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let response = h.router.clone().oneshot(server).await.unwrap();
+    let status = response.status();
+    let counts = body_json(response.into_body()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{counts}");
+    assert_eq!(counts["accepted"], 1, "{counts}");
+    assert_eq!(counts["excluded"], 1);
+    assert_eq!(counts["duplicates"], 0);
+    // A batch of only excluded events stores nothing and still succeeds.
+    let mut only_excluded = json_request(
+        "POST",
+        "/api/ingest",
+        None,
+        json!({"events":[
+            {"eventName":"signup","url":format!("https://{domain}/admin-panel"),
+             "clientIp":"203.0.113.41","userAgent":"Mozilla/5.0","idempotencyKey":"exclusion-test-3"}
+        ]}),
+    );
+    only_excluded.headers_mut().insert(
+        "x-slimlytics-server-key",
+        server_key.to_string().parse().unwrap(),
+    );
+    only_excluded.extensions_mut().insert(ConnectInfo(
+        "198.51.100.10:443".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let response = h.router.clone().oneshot(only_excluded).await.unwrap();
+    let status = response.status();
+    let counts = body_json(response.into_body()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{counts}");
+    assert_eq!(counts["accepted"], 0, "{counts}");
+    assert_eq!(counts["excluded"], 1);
+
+    let paths: Vec<String> =
+        sqlx::query_scalar("SELECT path FROM events WHERE site_id=$1 ORDER BY path")
+            .bind(h.site)
+            .fetch_all(&h.pool)
+            .await
+            .unwrap();
+    assert_eq!(paths, vec!["/blog/", "/pricing/", "/thanks/", "/x", "/y"]);
+
+    let today = chrono::Utc::now().date_naive().to_string();
+    let hosts = h
+        .call(
+            "dimension_report",
+            json!({"siteId":h.site,"from":today,"to":today,"dimension":"hostname"}),
+        )
+        .await;
+    let mut values: Vec<String> = hosts["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["value"].as_str().unwrap().to_owned())
+        .collect();
+    values.sort();
+    let mut expected = vec![
+        domain.clone(),
+        format!("www.{domain}"),
+        "[2001:db8::1]".to_owned(),
+        "docs.example.com".to_owned(),
+    ];
+    expected.sort();
+    assert_eq!(values, expected, "{hosts}");
+
+    let listed = h.call("list_sites", json!({})).await;
+    let listed = listed["sites"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|site| site["id"] == json!(h.site))
+        .unwrap()
+        .clone();
+    assert_eq!(listed["excludedPaths"], json!(["/admin-*", "/app/*"]));
+
+    // Clearing the rules applies at once: the page is collected again.
+    assert_eq!(set(json!([])).await.status(), StatusCode::OK);
+    browser(format!("https://{domain}/admin-google/")).await;
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM events WHERE site_id=$1 AND path='/admin-google/'",
+    )
+    .bind(h.site)
+    .fetch_one(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(stored, 1);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn likely_automated_traffic_is_split_from_people_and_declared_bots() {
+    let h = harness_with(plain_state, "UTC").await;
+    h.insert(&[
+        Ev {
+            at: "2026-10-07T12:00:00Z",
+            visitor: "person",
+            path: "/",
+            ..Default::default()
+        },
+        Ev {
+            at: "2026-10-07T12:01:00Z",
+            visitor: "person",
+            path: "/pricing/",
+            ..Default::default()
+        },
+    ])
+    .await;
+    // A browser on a hosting network, and a crawler that names itself.
+    sqlx::query(
+        "INSERT INTO events(site_id,occurred_at,visitor_id,session_id,url,path,traffic_class,
+           bot_reason,automation_name,automation_category)
+         VALUES
+           ($1,'2026-10-07T13:00:00Z','dc1','dc1','https://example.com/newsletter/','/newsletter/',
+            'bot','datacenter','Amazon AWS',NULL),
+           ($1,'2026-10-07T13:00:00Z','dc2','dc2','https://example.com/contact/','/contact/',
+            'bot','datacenter','Hetzner',NULL),
+           ($1,'2026-10-07T13:00:00Z','wd','wd','https://example.com/','/',
+            'bot','webdriver',NULL,NULL),
+           ($1,'2026-10-07T13:00:00Z','gb','gb','https://example.com/','/',
+            'bot',NULL,'Googlebot','crawler')",
+    )
+    .bind(h.site)
+    .execute(&h.pool)
+    .await
+    .unwrap();
+    let range = |extra: Value| {
+        let mut arguments = json!({"siteId":h.site,"from":"2026-10-07","to":"2026-10-07"});
+        for (key, value) in extra.as_object().unwrap() {
+            arguments[key] = value.clone();
+        }
+        arguments
+    };
+    let people = h.call("analytics_summary", range(json!({}))).await;
+    assert_eq!(people["metrics"]["pageViews"]["current"], 2, "{people}");
+    assert_eq!(people["traffic"], "human");
+    let breakdown = &people["trafficBreakdown"];
+    assert_eq!(breakdown["human"]["pageViews"], 2, "{breakdown}");
+    assert_eq!(breakdown["likelyAutomated"]["pageViews"], 3);
+    assert_eq!(breakdown["likelyAutomated"]["visitors"], 3);
+    assert_eq!(breakdown["likelyAutomated"]["byReason"]["datacenter"], 2);
+    assert_eq!(breakdown["likelyAutomated"]["byReason"]["webdriver"], 1);
+    assert_eq!(breakdown["declaredBots"]["pageViews"], 1);
+
+    let suspected = h
+        .call("analytics_summary", range(json!({"traffic":"suspected"})))
+        .await;
+    assert_eq!(
+        suspected["metrics"]["pageViews"]["current"], 5,
+        "{suspected}"
+    );
+    assert_eq!(suspected["evidence"]["trafficClass"], "suspected");
+
+    let classes = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"traffic_class","traffic":"all"})),
+        )
+        .await;
+    let rows: std::collections::BTreeMap<String, i64> = classes["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["value"].as_str().unwrap().to_owned(),
+                row["views"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    assert_eq!(rows["human"], 2, "{classes}");
+    assert_eq!(rows["likely automated"], 3);
+    assert_eq!(rows["declared bot"], 1);
+
+    let automation = h
+        .call(
+            "dimension_report",
+            range(json!({"dimension":"automation","traffic":"suspected",
+                         "filters":[{"dimension":"traffic_class","op":"eq","value":"likely automated"}]})),
+        )
+        .await;
+    let names: Vec<&str> = automation["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["value"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        vec!["datacenter: Amazon AWS", "datacenter: Hetzner", "webdriver"],
+        "{automation}"
+    );
+
+    let refused = h
+        .call_raw("analytics_summary", range(json!({"traffic":"bots"})))
+        .await;
+    assert!(refused.to_string().contains("traffic must be"), "{refused}");
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn browsers_on_hosting_networks_are_collected_as_likely_automated() {
+    const CHROME: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36";
+    let h = harness_with(
+        |pool| {
+            plain_state(pool).with_asn(AsnDb::fixed(vec![
+                (
+                    "203.0.113.50".parse().unwrap(),
+                    16509,
+                    "Amazon.com, Inc.".into(),
+                ),
+                (
+                    "203.0.113.51".parse().unwrap(),
+                    13335,
+                    "Cloudflare, Inc.".into(),
+                ),
+                (
+                    "203.0.113.52".parse().unwrap(),
+                    7922,
+                    "Comcast Cable".into(),
+                ),
+            ]))
+        },
+        "UTC",
+    )
+    .await;
+    let (domain, write_key): (String, uuid::Uuid) =
+        sqlx::query_as("SELECT domain,write_key FROM sites WHERE id=$1")
+            .bind(h.site)
+            .fetch_one(&h.pool)
+            .await
+            .unwrap();
+    for ip in [
+        "203.0.113.50",
+        "203.0.113.51",
+        "203.0.113.52",
+        "203.0.113.53",
+    ] {
+        let mut request = json_request(
+            "POST",
+            &format!("/api/collect/{write_key}"),
+            None,
+            json!({"name":"pageview","url":format!("https://{domain}/{ip}")}),
+        );
+        request
+            .headers_mut()
+            .insert(header::ORIGIN, format!("https://{domain}").parse().unwrap());
+        request
+            .headers_mut()
+            .insert(header::USER_AGENT, CHROME.parse().unwrap());
+        request.extensions_mut().insert(ConnectInfo(
+            format!("{ip}:443").parse::<std::net::SocketAddr>().unwrap(),
+        ));
+        let response = h.router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+    }
+    let stored: Vec<(String, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT path,traffic_class::text,bot_reason,automation_name FROM events
+         WHERE site_id=$1 ORDER BY path",
+    )
+    .bind(h.site)
+    .fetch_all(&h.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        stored,
+        vec![
+            (
+                "/203.0.113.50".into(),
+                "bot".into(),
+                Some("datacenter".into()),
+                Some("Amazon AWS".into())
+            ),
+            // A content-delivery relay (iCloud Private Relay and similar) stays human.
+            ("/203.0.113.51".into(), "human".into(), None, None),
+            ("/203.0.113.52".into(), "human".into(), None, None),
+            ("/203.0.113.53".into(), "human".into(), None, None),
+        ]
+    );
 }
