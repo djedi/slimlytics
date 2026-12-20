@@ -442,6 +442,14 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
 
     let mut found = Vec::new();
     for tag in tags {
+        // Module-capable browsers ignore classic fallback scripts.
+        if tag.attr("nomodule").is_some()
+            && !tag
+                .attr("type")
+                .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"))
+        {
+            continue;
+        }
         if tag.attr("type").is_some_and(|value| {
             !matches!(
                 value.trim().to_ascii_lowercase().as_str(),
@@ -906,8 +914,10 @@ pub fn diagnose_page(probe: &PageProbe<'_>) -> Vec<InstallCheck> {
         ),
     });
 
+    let direct = primary.is_some_and(|tracker| tracker.kind != TrackerKind::FirstParty);
     let script_path = format!("{page_origin}{}", site.anti_adblock_js_path);
     checks.push(match &probe.script {
+        _ if direct => check("scriptLoad", CheckStatus::Skip, "No first-party script tag detected. Verify direct loading in browser DevTools.", None),
         Some(ProbeResponse { truncated: true, .. }) => incomplete_check("scriptLoad"),
         None => check("scriptLoad", CheckStatus::Skip, "The first-party script route was not tested.", None),
         Some(ProbeResponse { error: Some(error), .. }) => check(
@@ -940,6 +950,7 @@ pub fn diagnose_page(probe: &PageProbe<'_>) -> Vec<InstallCheck> {
 
     let beacon_path = format!("{page_origin}{}", site.anti_adblock_beacon_path);
     checks.push(match &probe.beacon {
+        _ if direct => check("beacon", CheckStatus::Skip, "No first-party bootstrap detected. Verify the configured collection request in browser DevTools.", None),
         Some(ProbeResponse { truncated: true, .. }) => incomplete_check("beacon"),
         None => check("beacon", CheckStatus::Skip, "The first-party collection route was not tested.", None),
         Some(ProbeResponse { error: Some(error), .. }) => check(
@@ -1668,6 +1679,35 @@ mod tests {
         });
         assert_eq!(check(&page.run(), "beacon").status, CheckStatus::Fail);
         assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Fail);
+    }
+
+    #[test]
+    fn review_direct_delivery_skips_unused_proxy_routes() {
+        let mut page = Page::new("");
+        page.html = format!(
+            r#"<script src="https://slimlytics.com/tracker.js" data-write-key="{}" data-endpoint="https://slimlytics.com/api/collect"></script>"#,
+            page.site.write_key
+        );
+        page.script.as_mut().unwrap().status = Some(404);
+        page.beacon.as_mut().unwrap().status = Some(404);
+        let results = page.run();
+        for id in ["scriptLoad", "beacon"] {
+            assert_eq!(check(&results, id).status, CheckStatus::Skip);
+        }
+        assert_eq!(check(&results, "writeKey").status, CheckStatus::Pass);
+    }
+
+    #[test]
+    fn review_nomodule_fallback_is_inert_in_modern_browsers() {
+        let mut page = Page::first_party(" nomodule");
+        assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Fail);
+        page.html
+            .push_str("<script type=module nomodule src='/ef691dcaa3fd.js'></script>");
+        assert_eq!(
+            check(&page.run(), "duplicateScripts").status,
+            CheckStatus::Pass
+        );
+        assert_eq!(check(&page.run(), "scriptTag").status, CheckStatus::Pass);
     }
 
     #[test]

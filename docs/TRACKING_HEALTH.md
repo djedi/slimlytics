@@ -71,6 +71,9 @@ first-party script path and beacon path. It returns `checks`, each `pass`, `warn
 | `spa` | A client-side router (Next.js, Nuxt, SvelteKit, Angular, React, Gatsby, Vue) is detected; warns when `data-auto-track="false"` would leave route changes untracked |
 | `ingestion` | An event arrived in the last 30 minutes. Open the page in a normal browser (automated browsers are recorded as bot traffic) and check again to confirm |
 
+Classic `nomodule` fallbacks are ignored for modern browsers. For direct or inline installations
+without a first-party bootstrap, `scriptLoad` and `beacon` skip the proxy results. Use the browser
+Network panel to verify the actual script and collection requests.
 The page is inspected as served; scripts injected later by a tag manager are not visible to the
 check, so the `scriptTag` remedy says to confirm the tag manager fires.
 
