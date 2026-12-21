@@ -475,7 +475,12 @@ mod database {
         for n in 0..42 {
             let session = Uuid::new_v4().simple().to_string();
             let organic = n != 40;
-            let at = start + Duration::minutes(n);
+            // First goal is in the UTC attribution period but on the prior Pacific day.
+            let at = if n == 0 {
+                start - Duration::hours(10)
+            } else {
+                start + Duration::minutes(n)
+            };
             let landing: Uuid = sqlx::query_scalar(
                 "INSERT INTO events(site_id,occurred_at,visitor_id,session_id,url,path,referrer,referrer_host)
                  VALUES ($1,$2,$3,$3,'https://x.test/buy','/buy',$4,$5) RETURNING id",
@@ -536,7 +541,7 @@ mod database {
         assert_eq!(buy["organicSessions"], 40.0);
         assert_eq!(buy["convertingSessions"], 8.0);
         assert_eq!(buy["searchClicks"], 70.0);
-        assert_eq!(body["correlations"][0]["siteConversions"], 9.0);
+        assert_eq!(body["correlations"][0]["siteConversions"], 8.0);
         // Reclassifying five completions leaves fewer than five human goals.
         sqlx::query(
             "UPDATE events SET traffic_class=CASE WHEN occurred_at < $2 THEN 'bot'::traffic_class ELSE 'internal'::traffic_class END

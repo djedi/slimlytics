@@ -75,7 +75,7 @@ pub struct LandingInputs<'a> {
     pub landings: &'a [OrganicLanding],
     /// Search Console clicks per sanitised page URL and day.
     pub page_daily_clicks: &'a [(String, NaiveDate, f64)],
-    /// Goal completions per day in the site's timezone.
+    /// Goal completions per Pacific day, aligned with Search Console.
     pub daily_conversions: &'a BTreeMap<NaiveDate, f64>,
     /// Days Search Console has synced data for.
     pub covered: &'a BTreeSet<NaiveDate>,
@@ -478,7 +478,7 @@ pub fn search_landings(
             "ctrCurve": CTR_CURVE,
             "ctrCurveNote": "Benchmark organic CTR for positions 1–20, linearly interpolated; deeper positions use position 20. It is an industry-style average, not a forecast for this site.",
             "attribution": "A conversion is attributed to an organic landing page only when the session's first page view in the period came from Organic Search, landed on that page, and the same session completed a goal afterwards. Sessions are cookieless.",
-            "correlation": "Correlations compare daily Search Console clicks with site goal completions only on days Google reported that page. They describe co-movement, not cause, and are never added to attributed conversions.",
+            "correlation": "Correlations compare Search Console clicks with site goal completions only on Pacific days Google reported that page. They describe co-movement, not cause, and are never added to attributed conversions.",
         },
         "baselineConversionRate": baseline,
         "checks": {

@@ -4823,7 +4823,7 @@ async fn search_landings_report(
     if q.to < q.from || (q.to - q.from).num_days() > SEO_MAX_DAYS {
         return Err(ApiError::BadRequest("invalid date range".into()));
     }
-    let (range, timezone) = bounds(&s.pool, site, q.from, q.to).await?;
+    let (range, _) = bounds(&s.pool, site, q.from, q.to).await?;
     let hosts = internal_referrer_hosts(&s.pool, site).await?;
 
     let connected: bool = sqlx::query_scalar(
@@ -4891,12 +4891,16 @@ async fn search_landings_report(
             converting_sessions,
         })
         .collect();
+    // Google reports Pacific calendar dates, independent of the site's attribution range.
+    const SEARCH_ZONE: &str = "America/Los_Angeles";
+    let search_range = date_bounds(q.from, q.to, SEARCH_ZONE)
+        .map_err(|message| ApiError::BadRequest(message.into()))?;
     let daily_conversions: std::collections::BTreeMap<NaiveDate, f64> =
         sqlx::query_as::<_, (NaiveDate, f64)>(DAILY_CONVERSIONS_SQL)
             .bind(site)
-            .bind(range.0)
-            .bind(range.1)
-            .bind(sql_timezone(&timezone))
+            .bind(search_range.0)
+            .bind(search_range.1)
+            .bind(SEARCH_ZONE)
             .fetch_all(&s.pool)
             .await?
             .into_iter()

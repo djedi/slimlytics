@@ -91,6 +91,6 @@ query strings or fragments, and credential-bearing or non-HTTP(S) URLs are dropp
 counts leave the database; no visitor or session identifiers are returned.
 
 Limitations: Google only (Bing has no query–page pairs); search clicks per landing path come from
-query–page rows and exclude anonymised queries; Search Console dates are Pacific-time days while
-conversions use the site timezone, so day-level correlations can be offset by hours; landings
+query–page rows and exclude anonymised queries. Correlations use Pacific days (America/Los_Angeles)
+for both clicks and goals. Session attribution uses the site's timezone. Landings
 match by path, ignoring host, so multi-host properties merge identical paths.
