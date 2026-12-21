@@ -99,6 +99,24 @@ fn sparse_baselines_and_queries_are_private() {
 }
 
 #[test]
+fn canonical_pages_merge_before_ranking() {
+    let fixture = Fixture {
+        pairs: vec![
+            pair("widgets", "https://X.test:443/a", 1.0, 120.0, 6.0),
+            pair("widgets", "https://x.test/a?v=2", 0.0, 40.0, 2.0),
+        ],
+        ..Fixture::default()
+    };
+    let report = run(&fixture);
+    assert!(list(&report, "competingPages").is_empty());
+    let weak = list(&report, "weakLandings");
+    assert_eq!(weak.len(), 1);
+    assert_eq!(weak[0]["position"], 5.0);
+    assert_eq!(weak[0]["impressions"], 160.0);
+    assert_eq!(weak[0]["clicks"], 1.0);
+}
+
+#[test]
 fn competing_pages_need_meaningful_shares_and_estimate_consolidated_clicks() {
     let fixture = Fixture {
         pairs: vec![

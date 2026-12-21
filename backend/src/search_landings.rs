@@ -108,6 +108,38 @@ fn display_page(page: &str) -> Option<String> {
     Some(url.to_string())
 }
 
+// SQL groups raw URL text. Host case and default ports can still collapse during URL parsing.
+fn canonical_pairs(rows: &[QueryPage]) -> Vec<QueryPage> {
+    let mut totals = BTreeMap::new();
+    for row in rows {
+        let Some(page) = display_page(&row.page) else {
+            continue;
+        };
+        let (clicks, impressions, weighted, ranked) = totals
+            .entry((row.query.as_str(), page))
+            .or_insert((0.0, 0.0, 0.0, 0.0));
+        *clicks += row.clicks;
+        *impressions += row.impressions;
+        if let Some(position) = row.position {
+            *weighted += position * row.ranked_impressions;
+            *ranked += row.ranked_impressions;
+        }
+    }
+    totals
+        .into_iter()
+        .map(
+            |((query, page), (clicks, impressions, weighted, ranked))| QueryPage {
+                query: query.into(),
+                page,
+                clicks,
+                impressions,
+                position: (ranked > 0.0).then(|| weighted / ranked),
+                ranked_impressions: ranked,
+            },
+        )
+        .collect()
+}
+
 fn query_terms_in_path(query: &str, path: &str) -> bool {
     let path = path.to_lowercase();
     query
@@ -160,7 +192,7 @@ fn competing_pages(by_query: &HashMap<&str, Vec<&QueryPage>>, t: &LandingThresho
         let mut rivals: Vec<_> = pages
             .iter()
             .filter(|page| page.impressions / impressions >= t.min_competitor_share)
-            .filter_map(|page| Some((display_page(&page.page)?, *page)))
+            .map(|page| (page.page.as_str(), *page))
             .collect();
         if rivals.len() < 2 {
             continue;
@@ -168,7 +200,7 @@ fn competing_pages(by_query: &HashMap<&str, Vec<&QueryPage>>, t: &LandingThresho
         rivals.sort_by(|a, b| {
             b.1.impressions
                 .total_cmp(&a.1.impressions)
-                .then_with(|| a.0.cmp(&b.0))
+                .then_with(|| a.0.cmp(b.0))
         });
         let Some((primary, position)) = rivals
             .iter()
@@ -177,7 +209,7 @@ fn competing_pages(by_query: &HashMap<&str, Vec<&QueryPage>>, t: &LandingThresho
                 Some((url, position, page.clicks))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1).then_with(|| b.2.total_cmp(&a.2)))
-            .map(|(url, position, _)| (url.clone(), position))
+            .map(|(url, position, _)| (*url, position))
         else {
             continue;
         };
@@ -223,7 +255,7 @@ fn weak_landings(pairs: &[QueryPage], t: &LandingThresholds) -> Vec<Value> {
         if ctr >= expected * t.weak_ctr_ratio {
             continue;
         }
-        let (Some(path), Some(page)) = (landing_path(&pair.page), display_page(&pair.page)) else {
+        let Some(path) = landing_path(&pair.page) else {
             continue;
         };
         let terms = query_terms_in_path(&pair.query, &path);
@@ -233,7 +265,7 @@ fn weak_landings(pairs: &[QueryPage], t: &LandingThresholds) -> Vec<Value> {
         }
         weak.push(json!({
             "query": pair.query,
-            "page": page,
+            "page": pair.page,
             "clicks": pair.clicks,
             "impressions": pair.impressions,
             "ctr": ctr,
@@ -266,22 +298,27 @@ pub fn search_landings(
     to: NaiveDate,
     thresholds: &LandingThresholds,
 ) -> Value {
+    let pairs = if inputs.connected {
+        canonical_pairs(inputs.pairs)
+    } else {
+        Vec::new()
+    };
     let search_reason = if !inputs.connected {
         Some("notConnected")
-    } else if inputs.pairs.is_empty() {
+    } else if pairs.is_empty() {
         Some("noData")
     } else {
         None
     };
 
     let mut by_query: HashMap<&str, Vec<&QueryPage>> = HashMap::new();
-    for pair in inputs.pairs.iter().filter(|pair| !pair.query.is_empty()) {
+    for pair in pairs.iter().filter(|pair| !pair.query.is_empty()) {
         by_query.entry(&pair.query).or_default().push(pair);
     }
     let (mut competing, mut weak) = if search_reason.is_none() {
         (
             competing_pages(&by_query, thresholds),
-            weak_landings(inputs.pairs, thresholds),
+            weak_landings(&pairs, thresholds),
         )
     } else {
         (Vec::new(), Vec::new())
@@ -291,7 +328,7 @@ pub fn search_landings(
     type PathTotals<'a> = (f64, f64, HashMap<&'a str, (f64, f64)>);
     let mut search_by_path: HashMap<String, PathTotals<'_>> = HashMap::new();
     if inputs.connected {
-        for pair in inputs.pairs {
+        for pair in &pairs {
             if let Some(path) = landing_path(&pair.page) {
                 let entry = search_by_path.entry(path).or_default();
                 entry.0 += pair.clicks;
