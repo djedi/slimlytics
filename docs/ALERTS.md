@@ -72,8 +72,9 @@ fires an alert.
 
 All routes need a signed-in session or an API token (`analytics:read` for `GET`, `analytics:write`
 otherwise). Only owner/admin sessions can configure webhooks or see destinations. Disabling a rule
-cancels outstanding work. Changing destinations moves outstanding first-visitor, first-conversion
-and revenue notifications to the new destination and cancels other outstanding work. Delivered
+cancels outstanding work. Re-enabling restores undelivered one-shot milestones and checks
+recurring conditions afresh. Changing destinations moves pending, in-flight and failed
+notifications to the new destination with a fresh retry budget. Delivered
 notifications are not replayed. An HTTP request already sent cannot be recalled.
 Webhook delivery is at least once: deduplicate repeated bodies after a worker crash.
 

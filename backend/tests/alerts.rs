@@ -608,6 +608,51 @@ async fn alert_rules_fire_recover_and_deliver_durably() {
         json!([n["channel"], n["status"], n["payload"]["value"], recovered]),
         json!(["webhook", "pending", 120.0, true])
     );
+    // Toggle a pending milestone and a delivered one without changing destinations.
+    for enabled in [false, true] {
+        for route in [&milestone, &visitor] {
+            let (status, _) = call(
+                &router,
+                "PUT",
+                route,
+                &bob,
+                Some(json!({"enabled":enabled})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        let (_, current) = call(&router, "GET", "/api/account/notifications", &bob, None).await;
+        assert_eq!(current["notifications"][0]["id"], n["id"]);
+        assert_eq!(current["notifications"][1]["status"], "delivered");
+        if !enabled {
+            assert_eq!(current["notifications"][0]["status"], "cancelled");
+        }
+    }
+    let stale = format!("/api/sites/{foreign}/alerts/staleTracking");
+    set_last_accepted(&pool, &foreign, now).await;
+    call(&router, "PUT", &stale, &bob, Some(json!({"enabled":true}))).await;
+    evaluate_alerts(&pool, now + Duration::days(10))
+        .await
+        .unwrap();
+    call(
+        &router,
+        "PUT",
+        &stale,
+        &bob,
+        Some(json!({"channel":"webhook","webhookUrl":"https://alerts.example.test/fixed"})),
+    )
+    .await;
+    evaluate_alerts(&pool, now + Duration::days(11))
+        .await
+        .unwrap();
+    let (_, current) = call(&router, "GET", "/api/account/notifications", &bob, None).await;
+    let rows = current["notifications"].as_array().unwrap();
+    assert_eq!(rows.len(), 3);
+    assert_eq!(
+        json!([rows[0]["channel"], rows[0]["status"], rows[1]["status"]]),
+        json!(["webhook", "pending", "pending"])
+    );
+
     // Do not leave expired events or pending work for other worker tests.
     for fixture in [&foreign, &site] {
         sqlx::query("DELETE FROM sites WHERE id=$1::uuid")

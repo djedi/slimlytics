@@ -202,22 +202,29 @@ async fn put_rule(
     if !enabled
         || existing
             .as_ref()
-            .is_some_and(|r| r.5 != channel || r.6 != webhook_url)
+            .is_some_and(|r| !r.2 || r.5 != channel || r.6 != webhook_url)
     {
-        if enabled && kind.one_shot() {
+        if enabled {
             // Preserve the dedupe key and invalidate any old worker's lease.
             sqlx::query(
                 "UPDATE alert_notifications SET status='pending',channel=$2,attempts=0,
                 locked_until=NULL,last_error=NULL,next_attempt_at=now()
-                WHERE rule_id=$1 AND status IN ('pending','delivering','failed')",
+                WHERE rule_id=$1 AND delivered_at IS NULL AND
+                (status IN ('pending','delivering','failed') OR ($3 AND status='cancelled'))",
             )
             .bind(id)
             .bind(&channel)
+            .bind(kind.one_shot())
             .execute(&mut *tx)
             .await?;
         } else {
-            sqlx::query("UPDATE alert_notifications SET status='cancelled',locked_until=NULL,last_error='Rule disabled or destination changed' WHERE rule_id=$1 AND status IN ('pending','delivering','failed')")
+            sqlx::query("UPDATE alert_notifications SET status='cancelled',locked_until=NULL,last_error='Rule disabled' WHERE rule_id=$1 AND status IN ('pending','delivering','failed')")
             .bind(id).execute(&mut *tx).await?;
+            if !kind.one_shot() {
+                // Re-evaluate live conditions on opt-in, keeping the episode counter unique.
+                sqlx::query("UPDATE alert_states SET status='ok',subject=NULL,last_triggered_at=NULL WHERE rule_id=$1")
+                    .bind(id).execute(&mut *tx).await?;
+            }
         }
     }
     let row: RuleRow = sqlx::query_as(&format!("{RULE_SELECT} WHERE r.id=$1"))
