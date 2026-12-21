@@ -5,6 +5,7 @@ pub mod attention;
 pub mod auth;
 pub mod billing;
 pub mod bing_webmaster;
+pub mod briefings;
 pub mod briefs;
 pub mod enrichment;
 pub mod error;

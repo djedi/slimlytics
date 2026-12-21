@@ -2987,6 +2987,7 @@ dependencies = [
  "subtle",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "tower",
  "tower-http 0.7.1",
@@ -2996,6 +2997,7 @@ dependencies = [
  "uuid",
  "webauthn-authenticator-rs",
  "webauthn-rs",
+ "webpki-roots 1.0.9",
  "woothee",
 ]
 

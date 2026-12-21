@@ -18,6 +18,7 @@
   import ConsoleBar from '#lib/components/account/ConsoleBar.svelte';
   import PlanCard from '#lib/components/billing/PlanCard.svelte';
   import AlertSettings from '#lib/components/account/AlertSettings.svelte';
+  import BriefingSettings from '#lib/components/account/BriefingSettings.svelte';
 
   const api = new ApiClient(PUBLIC_API_BASE_URL || '/api', fetch, false);
   api.onUnauthorized = () => {
@@ -320,6 +321,7 @@
 
     {#if account}
       <AlertSettings {api} sites={alertSites} />
+      <BriefingSettings {api} />
     {/if}
 
     <section class="console-card" aria-labelledby="devices-title">

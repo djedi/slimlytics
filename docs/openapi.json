@@ -141,6 +141,73 @@
         }
       }
     },
+    "/api/account/briefings": {
+      "get": {
+        "tags": ["Account"],
+        "summary": "Daily briefing and weekly report settings with recent deliveries",
+        "description": "Session only. Lists both cadences (disabled until opted in), whether this server can send email and AI summaries, and the 20 most recent emails.",
+        "operationId": "listBriefings",
+        "responses": {
+          "200": {"description": "Settings and deliveries", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "403": {"description": "API tokens cannot manage email reports"}
+        }
+      }
+    },
+    "/api/account/briefings/{cadence}": {
+      "put": {
+        "tags": ["Account"],
+        "summary": "Opt in to or change a daily briefing or weekly report",
+        "description": "Body: { enabled, timezone (IANA), sendHour (0-23), weekday (1=Monday..7), aiSummary }. Omitted fields keep their current values.",
+        "operationId": "saveBriefing",
+        "parameters": [{"name": "cadence", "in": "path", "required": true, "schema": {"type": "string", "enum": ["daily", "weekly"]}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}, "timezone": {"type": "string"}, "sendHour": {"type": "integer", "minimum": 0, "maximum": 23}, "weekday": {"type": "integer", "minimum": 1, "maximum": 7}, "aiSummary": {"type": "boolean"}}}}}},
+        "responses": {
+          "200": {"description": "The saved subscription with its next run time", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"description": "Invalid settings, or email/AI not configured on this server"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/account/briefings/{cadence}/preview": {
+      "get": {
+        "tags": ["Account"],
+        "summary": "Preview the email that would be sent now",
+        "description": "Returns subject, deterministic text and aiInput (exactly the aggregate data an AI summarizer would receive).",
+        "operationId": "previewBriefing",
+        "parameters": [{"name": "cadence", "in": "path", "required": true, "schema": {"type": "string", "enum": ["daily", "weekly"]}}],
+        "responses": {
+          "200": {"description": "The preview", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/account/briefings/deliveries/{deliveryId}/retry": {
+      "post": {
+        "tags": ["Account"],
+        "summary": "Requeue a failed briefing email",
+        "operationId": "retryBriefing",
+        "parameters": [{"name": "deliveryId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "200": {"description": "The delivery, pending again", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"description": "Only failed deliveries can be retried"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/briefings/unsubscribe": {
+      "post": {
+        "tags": ["Account"],
+        "summary": "One-click unsubscribe from a briefing email (RFC 8058)",
+        "description": "No authentication; the signed token from the email names one subscription. Any request body is ignored.",
+        "operationId": "unsubscribeBriefing",
+        "security": [],
+        "parameters": [{"name": "token", "in": "query", "required": true, "schema": {"type": "string"}}],
+        "responses": {
+          "200": {"description": "Unsubscribed", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
     "/api/account/notifications/{notificationId}/read": {
       "post": {
         "tags": ["Sites"],

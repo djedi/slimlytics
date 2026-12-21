@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use base64::Engine;
 use slimlytics_backend::alerts::{deliver_due, evaluate_alerts, WebhookSender};
+use slimlytics_backend::app::{deliver_briefings, enqueue_briefings};
 use slimlytics_backend::bing_webmaster::{
     BingConfig, BingOAuthConfig, BING_API_BASE, BING_OAUTH_BASE,
 };
+use slimlytics_backend::briefings::{HttpSummarizer, SmtpConfig, SmtpMailer};
 use slimlytics_backend::porkbun::{PorkbunConfig, PORKBUN_API_BASE};
 use slimlytics_backend::search_console::SearchConsoleConfig;
 use slimlytics_backend::{
@@ -329,6 +331,52 @@ async fn main() -> Result<()> {
             }
         }
     });
+    // Email briefings (#145): opt-in, only when SMTP is configured; AI summaries need their own
+    // opt-in endpoint and receive aggregate figures only.
+    let smtp = match env::var("SMTP_URL").ok().filter(|v| !v.trim().is_empty()) {
+        Some(url) => Some(
+            SmtpConfig::parse(
+                &url,
+                &env::var("EMAIL_FROM").context("EMAIL_FROM is required with SMTP_URL")?,
+            )
+            .map_err(anyhow::Error::msg)?,
+        ),
+        None => None,
+    };
+    let summarizer = match env::var("BRIEFING_AI_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        Some(url) => Some(
+            HttpSummarizer::new(&url, env::var("BRIEFING_AI_TOKEN").ok())
+                .map_err(anyhow::Error::msg)?,
+        ),
+        None => None,
+    };
+    state = state.with_briefing_features(smtp.is_some(), summarizer.is_some());
+    if let Some(config) = smtp {
+        let briefing_state = state.clone();
+        tokio::spawn(async move {
+            let mailer = SmtpMailer { config };
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                match enqueue_briefings(&briefing_state, &summarizer, chrono::Utc::now()).await {
+                    Ok(count) if count > 0 => tracing::info!(count, "briefings queued"),
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(%error, "briefing scheduling failed"),
+                }
+                match deliver_briefings(&briefing_state, &mailer, chrono::Utc::now()).await {
+                    Ok(summary) if summary != Default::default() => {
+                        tracing::info!(?summary, "briefing emails processed")
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(%error, "briefing delivery failed"),
+                }
+            }
+        });
+    }
     // Alerts: evaluate every five minutes, drain the notification queue every minute.
     let alert_pool = pool.clone();
     tokio::spawn(async move {

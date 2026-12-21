@@ -4,6 +4,9 @@ mod account_security;
 mod admin_routes;
 #[path = "app/alerts.rs"]
 mod alert_routes;
+#[path = "app/briefings.rs"]
+mod briefing_routes;
+pub use briefing_routes::{deliver_briefings, enqueue_briefings};
 #[path = "billing_routes.rs"]
 mod billing_routes;
 #[path = "mcp_oauth.rs"]
@@ -163,6 +166,9 @@ pub struct AppState {
     previous_visitors: Arc<DashMap<PreviousPeriodKey, (Instant, i64)>>,
     /// Full git commit id of the running release, reported by `/health` for deployment smoke checks.
     revision: Option<Arc<String>>,
+    /// Email briefings (#145): whether an SMTP mailer and an optional AI summarizer are configured.
+    briefing_email: bool,
+    briefing_ai: bool,
 }
 impl AppState {
     pub fn new(pool: PgPool, jwt_secret: String, identity_secret: Vec<u8>) -> Self {
@@ -190,7 +196,16 @@ impl AppState {
             http: reqwest::Client::new(),
             previous_visitors: Arc::new(DashMap::new()),
             revision: None,
+            briefing_email: false,
+            briefing_ai: false,
         }
+    }
+    /// Records which briefing features this server can deliver; the API reports them so the UI
+    /// never offers an option that cannot work.
+    pub fn with_briefing_features(mut self, email: bool, ai: bool) -> Self {
+        self.briefing_email = email;
+        self.briefing_ai = ai;
+        self
     }
     fn subscribe_site(&self, site: Uuid) -> broadcast::Receiver<StreamMessage> {
         self.stream_channels
@@ -553,6 +568,7 @@ pub fn app(state: AppState) -> Router {
         .merge(portfolio_routes::routes())
         .merge(seo_task_routes::routes())
         .merge(alert_routes::routes())
+        .merge(briefing_routes::routes())
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/api/openapi.json", get(openapi_document))
