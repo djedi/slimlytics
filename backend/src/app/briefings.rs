@@ -328,7 +328,30 @@ async fn unsubscribe(
     Ok(Json(json!({"unsubscribed": true, "cadence": cadence})))
 }
 
-/// Gathers the recipient's briefing from sites they can currently access.
+fn complete_period(
+    now: DateTime<Utc>,
+    tz: Tz,
+    cadence: Cadence,
+    zones: impl IntoIterator<Item = Tz>,
+) -> (NaiveDate, NaiveDate) {
+    zones
+        .into_iter()
+        .fold(b::period(now, tz, cadence), |range, zone| {
+            range.min(b::period(now, zone, cadence))
+        })
+}
+
+#[test]
+fn excludes_unfinished_site_days() {
+    let now = "2026-01-05T19:00:00Z".parse::<DateTime<Utc>>().unwrap();
+    let zones = [chrono_tz::America::Los_Angeles, Tz::UTC];
+    for cadence in [Cadence::Daily, Cadence::Weekly] {
+        let (from, to) = complete_period(now, chrono_tz::Pacific::Auckland, cadence, zones);
+        assert_eq!(to.to_string(), "2026-01-04");
+        assert_eq!((to - from).num_days() + 1, cadence.days() as i64);
+    }
+}
+
 async fn build_briefing(
     pool: &PgPool,
     user: Uuid,
@@ -337,10 +360,6 @@ async fn build_briefing(
     now: DateTime<Utc>,
 ) -> Result<Briefing, ApiError> {
     let tz = parse_tz(timezone).unwrap_or(Tz::UTC);
-    let (from, to) = b::period(now, tz, cadence);
-    let days = cadence.days() as i64;
-    let previous_to = from - ChronoDuration::days(1);
-    let previous_from = previous_to - ChronoDuration::days(days - 1);
     let sites: Vec<(Uuid, String, String)> = sqlx::query_as(
         "SELECT s.id,s.name,s.timezone FROM sites s
          JOIN site_memberships m ON m.site_id=s.id AND m.user_id=$1
@@ -350,6 +369,18 @@ async fn build_briefing(
     .fetch_all(pool)
     .await?;
     let omitted_sites = sites.len().saturating_sub(MAX_SITES);
+    let (from, to) = complete_period(
+        now,
+        tz,
+        cadence,
+        sites
+            .iter()
+            .take(MAX_SITES)
+            .map(|s| parse_tz(&s.2).unwrap_or(Tz::UTC)),
+    );
+    let days = cadence.days() as i64;
+    let previous_to = from - ChronoDuration::days(1);
+    let previous_from = previous_to - ChronoDuration::days(days - 1);
     let mut digests = Vec::new();
     for (site, name, site_tz) in sites.into_iter().take(MAX_SITES) {
         let mut d = SiteDigest {
@@ -489,7 +520,7 @@ pub async fn enqueue_briefings(
             break;
         }
         let claimed: Option<ClaimedSubscription> = sqlx::query_as(
-            "UPDATE briefing_subscriptions SET next_run_at=$2+interval '15 minutes'
+            "UPDATE briefing_subscriptions SET next_run_at=$2::timestamptz+interval '15 minutes'
              WHERE id=$1 AND enabled AND next_run_at<=$2
              RETURNING id,user_id,cadence,timezone,send_hour,weekday,ai_summary,updated_at",
         )
@@ -505,8 +536,14 @@ pub async fn enqueue_briefings(
             continue;
         };
         let tz = parse_tz(&timezone).unwrap_or(Tz::UTC);
-        let (_, to) = b::period(now, tz, cadence);
-        let key = b::period_key(cadence, to);
+        let briefing = match build_briefing(pool, user, cadence, &timezone, now).await {
+            Ok(briefing) => briefing,
+            Err(error) => {
+                tracing::error!(%error, "briefing could not be built");
+                continue;
+            }
+        };
+        let key = b::period_key(cadence, briefing.to);
         let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM briefing_deliveries WHERE subscription_id=$1 AND period_key=$2)",
         )
@@ -514,36 +551,32 @@ pub async fn enqueue_briefings(
         .bind(&key)
         .fetch_one(pool)
         .await?;
-        if !exists {
-            match build_briefing(pool, user, cadence, &timezone, now).await {
-                // No sites (any more): nothing worth emailing.
-                Ok(briefing) if briefing.sites.is_empty() => {}
-                Ok(briefing) => {
-                    let sites: Vec<_> = briefing.sites.iter().map(|s| s.site_id).collect();
-                    let authorized: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM briefing_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.enabled AND s.updated_at=$2 AND u.disabled_at IS NULL AND $3::uuid[] <@ ARRAY(SELECT site_id FROM site_memberships WHERE user_id=s.user_id))").bind(id).bind(version).bind(&sites).fetch_one(pool).await?;
-                    if !authorized {
-                        continue;
-                    }
-                    let summary = if ai_summary && state.briefing_ai {
-                        // Aggregates only; on any failure the email stays deterministic.
-                        match summarizer.summarize(&b::ai_input(&briefing)).await {
-                            Ok(text) => Some(text),
-                            Err(error) => {
-                                tracing::warn!(%error, "briefing AI summary unavailable");
-                                None
-                            }
-                        }
-                    } else {
+        if !exists && !briefing.sites.is_empty() {
+            let sites: Vec<_> = briefing.sites.iter().map(|s| s.site_id).collect();
+            let authorized: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM briefing_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.enabled AND s.updated_at=$2 AND u.disabled_at IS NULL AND $3::uuid[] <@ ARRAY(SELECT site_id FROM site_memberships WHERE user_id=s.user_id))").bind(id).bind(version).bind(&sites).fetch_one(pool).await?;
+            if !authorized {
+                continue;
+            }
+            let summary = if ai_summary && state.briefing_ai {
+                // Aggregates only; on any failure the email stays deterministic.
+                match summarizer.summarize(&b::ai_input(&briefing)).await {
+                    Ok(text) => Some(text),
+                    Err(error) => {
+                        tracing::warn!(%error, "briefing AI summary unavailable");
                         None
-                    };
-                    let token = b::unsubscribe_token(&state.identity_secret, id);
-                    let content = b::compose(
-                        &briefing,
-                        summary.as_deref(),
-                        &state.public_url,
-                        &format!("{}/unsubscribe?token={token}", state.public_url),
-                    );
-                    let inserted = sqlx::query(
+                    }
+                }
+            } else {
+                None
+            };
+            let token = b::unsubscribe_token(&state.identity_secret, id);
+            let content = b::compose(
+                &briefing,
+                summary.as_deref(),
+                &state.public_url,
+                &format!("{}/unsubscribe?token={token}", state.public_url),
+            );
+            let inserted = sqlx::query(
                         "INSERT INTO briefing_deliveries(subscription_id,user_id,period_key,subject,
                            body,ai_summary,site_ids)
                          SELECT $1,$2,$3,$4,$5,$6,$7 FROM briefing_subscriptions
@@ -557,14 +590,7 @@ pub async fn enqueue_briefings(
                     .bind(summary.is_some()).bind(&sites).bind(version)
                     .execute(pool)
                     .await?;
-                    queued += inserted.rows_affected();
-                }
-                // Leave the lease in place: the subscription is retried in 15 minutes.
-                Err(error) => {
-                    tracing::error!(%error, "briefing could not be built");
-                    continue;
-                }
-            }
+            queued += inserted.rows_affected();
         }
         let day = b::weekday_from_iso(weekday).unwrap_or(Weekday::Mon);
         sqlx::query(

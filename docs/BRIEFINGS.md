@@ -41,8 +41,10 @@ recomputed after every run, so the wall-clock time is kept across DST changes:
 * Each email is keyed by subscription and period (`daily:2026-12-20`), so the repeated hour,
   overlapping workers or restarts cannot queue the same period twice.
 
-A briefing covers complete local days in your time zone (yesterday, or the seven days to
-yesterday). Site figures come from each site's daily rollups for those calendar dates.
+The window ends on the latest date complete in your time zone and every included site's
+zone. At 08:00 Monday in Auckland, Sunday can still be underway in Los Angeles, so a
+portfolio including that site reports through Saturday. Weekly reports cover seven days
+ending on that same date. Preview and delivery use the same rule.
 
 ## Unsubscribe
 
