@@ -2977,6 +2977,7 @@ dependencies = [
  "jsonwebtoken",
  "maxminddb",
  "once_cell",
+ "percent-encoding",
  "rand 0.10.2",
  "regex",
  "reqwest",

@@ -107,6 +107,7 @@ async fn main() -> Result<()> {
         }
     });
     let rollup_pool = pool.clone();
+    let (ready_tx, rollups_ready) = tokio::sync::watch::channel(false);
     tokio::spawn(async move {
         // Run full-history backfill as the first step of the rollup worker so deploys bind
         // immediately without overlapping the periodic rollup refreshes.
@@ -121,6 +122,8 @@ async fn main() -> Result<()> {
         }
         if let Err(error) = refresh_daily_rollups(&rollup_pool, 3660).await {
             tracing::error!(%error, "startup daily analytics rollup refresh failed");
+        } else {
+            ready_tx.send_replace(true);
         }
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -134,8 +137,16 @@ async fn main() -> Result<()> {
             if let Err(error) = classify_rapid_visitors(&rollup_pool, 2).await {
                 tracing::error!(%error, "rapid-browsing classification failed");
             }
-            if let Err(error) = refresh_daily_rollups(&rollup_pool, 8).await {
+            // Retry the full backfill before allowing snapshots, including record history.
+            let days = if ready_tx.receiver_count() == 0 || *ready_tx.borrow() {
+                8
+            } else {
+                3660
+            };
+            if let Err(error) = refresh_daily_rollups(&rollup_pool, days).await {
                 tracing::error!(%error, "daily analytics rollup refresh failed");
+            } else {
+                ready_tx.send_replace(true);
             }
         }
     });
@@ -362,10 +373,13 @@ async fn main() -> Result<()> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                match enqueue_briefings(&briefing_state, &summarizer, chrono::Utc::now()).await {
-                    Ok(count) if count > 0 => tracing::info!(count, "briefings queued"),
-                    Ok(_) => {}
-                    Err(error) => tracing::error!(%error, "briefing scheduling failed"),
+                if *rollups_ready.borrow() {
+                    match enqueue_briefings(&briefing_state, &summarizer, chrono::Utc::now()).await
+                    {
+                        Ok(count) if count > 0 => tracing::info!(count, "briefings queued"),
+                        Ok(_) => {}
+                        Err(error) => tracing::error!(%error, "briefing scheduling failed"),
+                    }
                 }
                 match deliver_briefings(&briefing_state, &mailer, chrono::Utc::now()).await {
                     Ok(summary) if summary != Default::default() => {

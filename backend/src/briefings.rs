@@ -580,13 +580,6 @@ pub fn render_message(from: &str, email: &OutgoingEmail, date: DateTime<Utc>) ->
     for (name, value) in [
         ("From", format!("Slimlytics <{from}>")),
         ("To", format!("<{}>", email.to)),
-        (
-            "Subject",
-            format!(
-                "=?utf-8?B?{}?=",
-                STANDARD.encode(clean(&email.subject, 200))
-            ),
-        ),
         ("Date", date.to_rfc2822()),
         ("Message-ID", format!("<{}>", email.message_id)),
         ("MIME-Version", "1.0".into()),
@@ -597,6 +590,21 @@ pub fn render_message(from: &str, email: &OutgoingEmail, date: DateTime<Utc>) ->
         ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click".into()),
     ] {
         out.push_str(&format!("{name}: {}\r\n", clean(&value, 2000)));
+    }
+    // Leave room for the field name and RFC 2047 delimiters on the first line.
+    let subject = clean(&email.subject, 200);
+    let mut remaining = subject.as_str();
+    out.push_str("Subject:");
+    while !remaining.is_empty() {
+        let end = remaining.floor_char_boundary(39);
+        out.push_str(&format!(
+            " =?utf-8?B?{}?=\r\n",
+            STANDARD.encode(&remaining[..end])
+        ));
+        remaining = &remaining[end..];
+    }
+    if subject.is_empty() {
+        out.push_str("\r\n");
     }
     out.push_str("\r\n");
     for chunk in body.as_bytes().chunks(76) {
@@ -652,10 +660,9 @@ impl SmtpConfig {
             .to_owned();
         let port = parsed.port().unwrap_or(if tls { 465 } else { 25 });
         let decode = |v: &str| {
-            url::form_urlencoded::parse(format!("v={v}").as_bytes())
-                .next()
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default()
+            percent_encoding::percent_decode_str(v)
+                .decode_utf8_lossy()
+                .into_owned()
         };
         let username = (!parsed.username().is_empty()).then(|| decode(parsed.username()));
         let password = parsed.password().map(decode);
@@ -1114,6 +1121,40 @@ mod tests {
             (commands, data)
         });
         (port, handle)
+    }
+
+    #[test]
+    fn smtp_userinfo_preserves_literals() {
+        let config = SmtpConfig::parse(
+            "smtps://reports+prod:a+b&c%40d@example.test",
+            "a@example.test",
+        )
+        .unwrap();
+        assert_eq!(config.username.as_deref(), Some("reports+prod"));
+        assert_eq!(config.password.as_deref(), Some("a+b&c@d"));
+    }
+
+    #[test]
+    fn smtp_subject_folds_on_character_boundaries() {
+        let mut mail = outgoing();
+        mail.subject = "Weekly report · 平均📈".repeat(6);
+        let message = render_message("a@example.test", &mail, Utc::now());
+        let mut decoded = String::new();
+        for line in message
+            .lines()
+            .skip_while(|l| !l.starts_with("Subject: "))
+            .take_while(|l| l.starts_with("Subject: ") || l.starts_with(' '))
+        {
+            assert!(line.len() <= 76);
+            let word = line.split_whitespace().last().unwrap();
+            let payload = word
+                .strip_prefix("=?utf-8?B?")
+                .unwrap()
+                .strip_suffix("?=")
+                .unwrap();
+            decoded.push_str(&String::from_utf8(STANDARD.decode(payload).unwrap()).unwrap());
+        }
+        assert_eq!(decoded, mail.subject);
     }
 
     fn outgoing() -> OutgoingEmail {
