@@ -44,7 +44,9 @@ recomputed after every run, so the wall-clock time is kept across DST changes:
 The window ends on the latest date complete in your time zone and every included site's
 zone. At 08:00 Monday in Auckland, Sunday can still be underway in Los Angeles, so a
 portfolio including that site reports through Saturday. Weekly reports cover seven days
-ending on that same date. Weekly visitors are distinct human visitor IDs per site over
+ending on that same date by default. If a cross-zone DST change leaves six or eight
+complete dates since the previous weekly report, the email covers those dates exactly
+once and compares them with an equally long preceding period. Weekly visitors are distinct human visitor IDs per site over
 that window, not summed daily counts. Preview shows the latest complete period. If a
 cross-zone DST change completes two dates between daily sends, both dates are queued
 separately during continuous opt-in. Editing preferences keeps this coverage;

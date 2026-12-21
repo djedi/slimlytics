@@ -418,7 +418,7 @@ pub fn compose(
 pub fn ai_input(b: &Briefing) -> Value {
     json!({
         "cadence": b.cadence.as_str(),
-        "days": b.cadence.days(),
+        "days": (b.to - b.from).num_days() + 1,
         "sites": b.sites.iter().enumerate().map(|(i, s)| json!({
             "label": format!("Site {}", i + 1),
             "pageViews": s.page_views,

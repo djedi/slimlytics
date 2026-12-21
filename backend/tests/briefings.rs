@@ -496,7 +496,12 @@ async fn cross_zone_coverage() {
     sqlx::query("INSERT INTO events(site_id,occurred_at,visitor_id,session_id,event_name,url,path,traffic_class) SELECT $1, '2026-03-07 08:00Z'::timestamptz + n * interval '1 minute','same','session','pageview','https://example.test/','/','human' FROM unnest(ARRAY[-1,1]) n").bind(site).execute(&pool).await.unwrap();
     seed_history(&pool, &site.to_string(), "2026-03-09".parse().unwrap()).await;
     sqlx::query("INSERT INTO briefing_subscriptions(user_id,cadence,enabled,send_hour,next_run_at) VALUES ($1,'daily',true,7,'2026-03-08 07:00Z'),($1,'weekly',true,7,'2026-03-09 07:00Z')").bind(user).execute(&pool).await.unwrap();
-    for date in ["2026-03-08T07:00:00Z", "2026-03-09T07:00:00Z"] {
+    sqlx::query("UPDATE briefing_subscriptions SET next_run_at='2026-03-02 07:00Z' WHERE user_id=$1 AND cadence='weekly'").bind(user).execute(&pool).await.unwrap();
+    for date in [
+        "2026-03-02T07:00:00Z",
+        "2026-03-08T07:00:00Z",
+        "2026-03-09T07:00:00Z",
+    ] {
         // A preference save between the two runs does not start a new opt-in.
         if date == "2026-03-09T07:00:00Z" {
             let (status, _) = call(
@@ -527,10 +532,29 @@ async fn cross_zone_coverage() {
             "daily:2026-03-06",
             "daily:2026-03-07",
             "daily:2026-03-08",
+            "weekly:2026-02-28",
             "weekly:2026-03-08"
         ]
     );
     assert!(rows.last().unwrap().1.contains("Visitors: 1 ("));
+    assert!(rows
+        .last()
+        .unwrap()
+        .1
+        .contains("Sun 1 Mar 2026 – Sun 8 Mar 2026"));
+    for date in ["2026-10-26T07:00:00Z", "2026-11-02T07:00:00Z"] {
+        enqueue_briefings(&state, &FakeSummarizer::default(), date.parse().unwrap())
+            .await
+            .unwrap();
+    }
+    let body: String = sqlx::query_scalar(
+        "SELECT body FROM briefing_deliveries WHERE user_id=$1 AND period_key='weekly:2026-10-31'",
+    )
+    .bind(user)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(body.contains("Mon 26 Oct 2026 – Sat 31 Oct 2026"));
     sqlx::query("DELETE FROM users WHERE id=$1")
         .bind(user)
         .execute(&pool)

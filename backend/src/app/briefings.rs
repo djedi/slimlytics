@@ -381,7 +381,7 @@ async fn build_briefing(
     cadence: Cadence,
     timezone: &str,
     now: DateTime<Utc>,
-    daily_cap: Option<NaiveDate>,
+    coverage_start: Option<NaiveDate>,
 ) -> Result<Briefing, ApiError> {
     let tz = parse_tz(timezone).unwrap_or(Tz::UTC);
     let sites: Vec<(Uuid, String, String)> = sqlx::query_as(
@@ -402,11 +402,16 @@ async fn build_briefing(
             .take(MAX_SITES)
             .map(|s| parse_tz(&s.2).unwrap_or(Tz::UTC)),
     );
-    let (from, to) = match daily_cap {
+    let (from, to) = match coverage_start {
         Some(date) if cadence == Cadence::Daily && date < to => (date, date),
+        // Across a cross-zone clock change, six or eight dates may have completed.
+        // Don't expand the report to backfill a prolonged outage.
+        Some(date) if cadence == Cadence::Weekly && (date - from).num_days().abs() <= 1 => {
+            (date, to)
+        }
         _ => (from, to),
     };
-    let days = cadence.days() as i64;
+    let days = (to - from).num_days() + 1;
     let previous_to = from - ChronoDuration::days(1);
     let previous_from = previous_to - ChronoDuration::days(days - 1);
     let mut digests = Vec::new();
@@ -580,13 +585,32 @@ pub async fn enqueue_briefings(
             continue;
         };
         let tz = parse_tz(&timezone).unwrap_or(Tz::UTC);
-        let briefing = match build_briefing(pool, user, cadence, &timezone, now, None).await {
-            Ok(briefing) => briefing,
-            Err(error) => {
-                tracing::error!(%error, "briefing could not be built");
-                continue;
-            }
+        let coverage_start = if cadence == Cadence::Weekly {
+            let last: Option<String> = sqlx::query_scalar(
+                "SELECT d.period_key FROM briefing_deliveries d
+                 JOIN briefing_subscriptions s ON s.id=d.subscription_id
+                 WHERE s.id=$1 AND s.updated_at=$2 AND d.created_at >= s.coverage_started_at
+                 ORDER BY d.period_key DESC LIMIT 1",
+            )
+            .bind(id)
+            .bind(version)
+            .fetch_optional(pool)
+            .await?;
+            last.as_deref()
+                .and_then(|key| key.strip_prefix("weekly:"))
+                .and_then(|date| date.parse::<NaiveDate>().ok())
+                .and_then(|date| date.succ_opt())
+        } else {
+            None
         };
+        let briefing =
+            match build_briefing(pool, user, cadence, &timezone, now, coverage_start).await {
+                Ok(briefing) => briefing,
+                Err(error) => {
+                    tracing::error!(%error, "briefing could not be built");
+                    continue;
+                }
+            };
         // A cross-zone DST jump can complete two dates between consecutive runs.
         // Only bridge a one-day gap in this opt-in; never backfill a new subscription.
         let mut reports = Vec::with_capacity(2);
