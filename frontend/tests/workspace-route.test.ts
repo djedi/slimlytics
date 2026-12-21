@@ -5,7 +5,8 @@ import Dashboard from '../src/routes/app/[[site]]/[[view]]/+page.svelte';
 vi.mock('$app/navigation', () => ({ goto: vi.fn(), replaceState: vi.fn() }));
 vi.mock('$app/state', async () => {
   const { SvelteURL } = await import('svelte/reactivity');
-  return { page: { params: {}, url: new SvelteURL('https://fixture.test/app') } };
+  const url = new SvelteURL('https://fixture.test/app');
+  return { page: { get params() { return { site: url.pathname.split('/')[2] }; }, url } };
 });
 vi.mock('$app/env/public', () => ({ PUBLIC_API_BASE_URL: '/api', PUBLIC_DEMO_MODE: 'false' }));
 
@@ -75,6 +76,7 @@ it('ignores a late failure after navigating 28 → 7 → 28 days', async () => {
 });
 
 it('compares sites in a table with revenue per currency, remembering the layout', async () => {
+  vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   localStorage.setItem('slimlytics_token', `fixture.${btoa(JSON.stringify({ sub: crypto.randomUUID() }))}.test`);
   const ids = [crypto.randomUUID(), crypto.randomUUID()];
   const siteRow = (id: string, name: string) => ({ id, name, domain: `${name.toLowerCase()}.example.test`, writeKey: crypto.randomUUID(), timezone: 'UTC', antiAdblockServer: 'caddy', antiAdblockJsPath: '/a.js', antiAdblockBeaconPath: '/b' });
@@ -83,6 +85,10 @@ it('compares sites in a table with revenue per currency, remembering the layout'
     if (url.endsWith('/portfolio')) return Response.json({ favorites: [], groups: [] });
     if (url.includes('/sites/summary?'))
       return Response.json([summary(ids[0], 40, 50, [{ currency: 'EUR', current: 12, previous: 4 }]), summary(ids[1], 20, 10, [])]);
+    if (url.includes('/overview?')) {
+      const metric = { current: 41, previous: 50 };
+      return Response.json({ visitors: metric, sessions: metric, views: metric, events: metric, currentOnline: 0, trend: [] });
+    }
     if (url.endsWith('/sites')) return Response.json([siteRow(ids[0], 'Shop'), siteRow(ids[1], 'Blog')]);
     return Response.json(url.endsWith('/me') ? { email: 'fixture@example.test' } : []);
   });
@@ -92,6 +98,15 @@ it('compares sites in a table with revenue per currency, remembering the layout'
   expect(table).toHaveTextContent('€12.00');
   expect(screen.getByRole('img', { name: /Visitors by day for Shop, Blog/ })).toBeInTheDocument();
   expect(localStorage.getItem('slimlytics_portfolio_layout')).toBe('table');
+  const { page } = await import('$app/state');
+  const url = page.url as URL;
+  url.pathname = `/app/${ids[0]}`;
+  await screen.findAllByText('41');
+  expect(screen.queryByRole('table', { name: /Site comparison/ })).toBeNull();
+  url.pathname = '/app';
+  const returned = await screen.findByRole('table', { name: /Site comparison/ });
+  expect(returned).toHaveTextContent('41');
+  expect(returned.querySelector('tfoot')).toHaveTextContent('€12.00');
   await fireEvent.click(screen.getByRole('button', { name: 'Hide revenue' }));
   expect(screen.getByRole('table', { name: /Site comparison/ })).not.toHaveTextContent('€12.00');
   expect(localStorage.getItem('slimlytics_portfolio_revenue')).toBe('hidden');
