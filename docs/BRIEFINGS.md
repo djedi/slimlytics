@@ -47,7 +47,8 @@ portfolio including that site reports through Saturday. Weekly reports cover sev
 ending on that same date. Weekly visitors are distinct human visitor IDs per site over
 that window, not summed daily counts. Preview shows the latest complete period. If a
 cross-zone DST change completes two dates between daily sends, both dates are queued
-separately for an unchanged subscription.
+separately during continuous opt-in. Editing preferences keeps this coverage;
+turning reports off and back on starts a new coverage period.
 New emails wait for a successful rollup transaction started at or after the scheduled time.
 This normally adds up to one five-minute refresh cycle plus processing time. A failed refresh
 does not advance the scheduling clock or block delivery retries.

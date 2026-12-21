@@ -16,6 +16,8 @@ CREATE TABLE briefing_subscriptions (
   ai_summary boolean NOT NULL DEFAULT false,
   next_run_at timestamptz,
   last_sent_at timestamptz,
+  -- Preference edits change updated_at, but only re-enabling starts new coverage.
+  coverage_started_at timestamptz NOT NULL DEFAULT now(),
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
   UNIQUE (user_id, cadence)

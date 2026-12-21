@@ -211,7 +211,9 @@ async fn save(
          VALUES($1,$2,$3,$4,$5,$6,$7,$8)
          ON CONFLICT (user_id,cadence) DO UPDATE SET enabled=EXCLUDED.enabled,
            timezone=EXCLUDED.timezone,send_hour=EXCLUDED.send_hour,weekday=EXCLUDED.weekday,
-           ai_summary=EXCLUDED.ai_summary,next_run_at=EXCLUDED.next_run_at,updated_at=now()
+           ai_summary=EXCLUDED.ai_summary,next_run_at=EXCLUDED.next_run_at,updated_at=now(),
+           coverage_started_at=CASE WHEN EXCLUDED.enabled AND NOT briefing_subscriptions.enabled
+             THEN now() ELSE briefing_subscriptions.coverage_started_at END
          RETURNING id,cadence,enabled,timezone,send_hour,weekday,ai_summary,next_run_at,last_sent_at",
     )
     .bind(user)
@@ -592,7 +594,9 @@ pub async fn enqueue_briefings(
             let missing = briefing.to - ChronoDuration::days(1);
             let bridge: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT FROM briefing_deliveries WHERE subscription_id=$1
-                 AND period_key=$2 AND created_at >= $3) AND NOT EXISTS(
+                 AND period_key=$2 AND created_at >= (
+                   SELECT coverage_started_at FROM briefing_subscriptions WHERE id=$1 AND updated_at=$3
+                 )) AND NOT EXISTS(
                  SELECT FROM briefing_deliveries WHERE subscription_id=$1 AND period_key=$4)",
             )
             .bind(id)

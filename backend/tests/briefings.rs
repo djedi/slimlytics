@@ -497,6 +497,18 @@ async fn cross_zone_coverage() {
     seed_history(&pool, &site.to_string(), "2026-03-09".parse().unwrap()).await;
     sqlx::query("INSERT INTO briefing_subscriptions(user_id,cadence,enabled,send_hour,next_run_at) VALUES ($1,'daily',true,7,'2026-03-08 07:00Z'),($1,'weekly',true,7,'2026-03-09 07:00Z')").bind(user).execute(&pool).await.unwrap();
     for date in ["2026-03-08T07:00:00Z", "2026-03-09T07:00:00Z"] {
+        // A preference save between the two runs does not start a new opt-in.
+        if date == "2026-03-09T07:00:00Z" {
+            let (status, _) = call(
+                &router,
+                "PUT",
+                "/api/account/briefings/daily",
+                &token,
+                Some(json!({"aiSummary": false})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+        }
         enqueue_briefings(&state, &FakeSummarizer::default(), date.parse().unwrap())
             .await
             .unwrap();
