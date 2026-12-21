@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render } from '@testing-library/svelte';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render } from '@testing-library/svelte';
 import PortfolioControls from '../src/lib/components/rollup/PortfolioControls.svelte';
 import { ApiClient } from '../src/lib/api';
 import { filterPortfolio, pinFirst, portfolioFilters, resolvePortfolioFilter, type Portfolio } from '../src/lib/portfolio';
@@ -21,6 +21,7 @@ const portfolio: Portfolio = {
 };
 
 describe('portfolio organization', () => {
+  afterEach(() => cleanup());
   it('rejects stale reads and resumes polling after overlapping edits including failure', async () => {
     const requests = new PortfolioRequests();
     const first = requests.read()!;
@@ -47,6 +48,18 @@ describe('portfolio organization', () => {
     expect(await ui.findByRole('alert')).toHaveTextContent('Duplicate name');
     expect(onsave).toHaveBeenCalledWith({ id: 'g1', name: 'Clients', siteIds: ['a', 'b'] });
     expect(ui.getByRole('button', { name: 'Delete group Clients' })).toBeDisabled();
+  });
+  it('keeps pending edits but drops sites revoked while the editor is open', async () => {
+    const onsave = vi.fn().mockResolvedValue({ id: 'g1', name: 'Renamed', siteIds: ['a'] });
+    const visible = sites.map(s => ({ ...s, domain: `${s.id}.example.test` }));
+    const ui = render(PortfolioControls, { sites: visible, portfolio, filter: 'group:g1',
+      onfilter: vi.fn(), onsave, ondelete: vi.fn() });
+    await fireEvent.click(ui.getByRole('button', { name: 'Edit group Clients' }));
+    await fireEvent.input(ui.getByRole('textbox'), { target: { value: 'Renamed' } });
+    await ui.rerender({ sites: visible.filter(s => s.id !== 'b') });
+    expect(ui.queryByRole('checkbox', { name: /Beta/ })).toBeNull();
+    await fireEvent.click(ui.getByRole('button', { name: 'Save group' }));
+    expect(onsave).toHaveBeenCalledWith({ id: 'g1', name: 'Renamed', siteIds: ['a'] });
   });
   it('filters the site list and totals together', () => {
     const clients = filterPortfolio(sites, portfolio, 'group:g1');

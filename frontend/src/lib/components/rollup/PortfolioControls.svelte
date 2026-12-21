@@ -32,11 +32,13 @@
     message = '';
     editing = { name: '', siteIds: [] };
   }
+  function visibleIds(ids: string[]) {
+    const visible = new Set(sites.map((site) => site.id));
+    return ids.filter((id) => visible.has(id));
+  }
   function startEdit(group: PortfolioGroup) {
     message = '';
-    // Only offer sites the user can still see; stale ids are dropped on save.
-    const visible = new Set(sites.map((site) => site.id));
-    editing = { id: group.id, name: group.name, siteIds: group.siteIds.filter((id) => visible.has(id)) };
+    editing = { ...group, siteIds: visibleIds(group.siteIds) };
   }
   function toggle(id: string, checked: boolean) {
     if (!editing) return;
@@ -48,7 +50,8 @@
     busy = true;
     message = '';
     try {
-      await onsave({ ...editing, name: editing.name.trim() });
+      // Polling can remove a membership while the form is open.
+      await onsave({ ...editing, name: editing.name.trim(), siteIds: visibleIds(editing.siteIds) });
       editing = null;
     } catch (reason) {
       message = reason instanceof Error ? reason.message : 'Could not save the group.';
