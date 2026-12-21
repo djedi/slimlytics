@@ -573,6 +573,14 @@ mod database {
             let (_, result) = send(&router, request("GET", &uri, Some(&owner), Value::Null)).await;
             assert_eq!(result["followUp"]["status"], expected);
             if expected == "insufficientData" {
+                // A new baseline requires an explicit reopen, not a completion retry.
+                let (status, reopened) = send(
+                    &router,
+                    request("PATCH", &uri, Some(&owner), json!({"action":"reopen"})),
+                )
+                .await;
+                assert_eq!(status, StatusCode::OK);
+                assert_eq!(reopened["status"], "open");
                 sqlx::query("INSERT INTO bing_webmaster_metrics(site_id,metric_date,kind,value,clicks,impressions)
                     SELECT $1,$2::date-n,'query','example',7,70 FROM generate_series(7,21,7) n")
                     .bind(site_id).bind(Utc::now().date_naive()).execute(&pool).await.unwrap();
@@ -767,6 +775,17 @@ mod database {
             .unwrap();
         let (_, retained) = send(&router, request("GET", &uri, Some(&owner), Value::Null)).await;
         assert_eq!(retained["followUp"], first["followUp"]);
+
+        let (status, retry) = send(
+            &router,
+            request("PATCH", &uri, Some(&owner), json!({"action":"complete"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(retry["completedAt"], first["completedAt"]);
+        let (_, detail) = send(&router, request("GET", &uri, Some(&owner), Value::Null)).await;
+        assert_eq!(detail["followUp"], first["followUp"]);
+        assert_eq!(detail["history"], first["history"]);
 
         let (_, reopened) = send(
             &router,

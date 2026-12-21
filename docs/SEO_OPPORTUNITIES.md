@@ -157,7 +157,8 @@ Disconnecting an engine or switching properties clears its tasks and history. Re
 also clears its tasks because it creates a new connection identity.
 
 Open Follow-up once the 28-day window has synced. The first measured comparison is saved for
-that completion, so later cache pruning cannot change it. Reopening resets the comparison.
+that completion, so later cache pruning cannot change it. Repeating `complete` on a completed
+task leaves the date, comparison and history unchanged. Reopen to start a new completion.
 Until that first measurement, the after window depends on cached rows (scheduled sync covers
 a rolling 28 days). Snooze dates and "today" use UTC;
 query subjects match exactly, so a query with different casing on the engine side is a separate

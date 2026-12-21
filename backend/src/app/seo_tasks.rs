@@ -359,6 +359,11 @@ async fn update_task(
     .await?
     .ok_or(ApiError::NotFound)?;
     let action = match input.action {
+        TaskAction::Complete if task.status == "completed" => {
+            // A retry or stale editor must not reset this completion's measurement.
+            tx.commit().await?;
+            return Ok(Json(task_json(&task, today)));
+        }
         TaskAction::Snooze => {
             let days = input
                 .days
