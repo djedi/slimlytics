@@ -218,6 +218,44 @@ export type BingSiteSetup =
 export type BingDimension = 'query' | 'page' | 'date';
 /** A Bing row; `rankedImpressions` are the impressions its position averages over. */
 export interface BingRow extends SearchConsoleRow { rankedImpressions: number }
+/** Why an SEO check was not run; an unevaluated check found nothing only because it never looked. */
+export type SeoCheckReason = 'notConnected' | 'noData' | 'insufficientCoverage' | 'missingDimension';
+export interface SeoCheck { evaluated: boolean; reason?: SeoCheckReason }
+export interface SeoPeriodCoverage { from: string; to: string; days: number; coveredDays: number; ratio: number }
+export interface SeoThresholds {
+  minImpressions: number; minPreviousClicks: number; minPreviousImpressions: number; minCoverage: number;
+  minPosition: number; maxPosition: number; risingGrowth: number; decayDrop: number; limit: number;
+}
+export interface SeoQuickWin {
+  query: string; clicks: number; impressions: number; ctr: number; position: number; expectedCtr: number;
+  ctrGap: number; potentialClicks: number; evidence: { coveredDays: number; rankedImpressions: number };
+}
+/** `null` previous values mean the engine reported no row for the query then, not zero. */
+export interface SeoRisingQuery {
+  query: string; impressions: number; previousImpressions: number | null; impressionsPerDay: number;
+  previousImpressionsPerDay: number | null; growth: number | null; previouslyReported: boolean; clicks: number;
+  previousClicks: number | null; position: number | null; previousPosition: number | null; increasePerDay: number | null;
+}
+export interface SeoDecayingPage {
+  page: string; clicks: number; previousClicks: number; clicksPerDay: number; previousClicksPerDay: number; change: number;
+  firstHalfClicksPerDay: number; secondHalfClicksPerDay: number; impressions: number; previousImpressions: number;
+  position: number | null; previousPosition: number | null; lostClicksPerDay: number;
+}
+export interface SeoInactivePage {
+  page: string; impressions: null; clicks: null; previousImpressions: number; previousClicks: number;
+  previousPosition: number | null; lastSeen: string | null;
+}
+/** One engine's SEO opportunities; Google and Bing are never summed. */
+export interface SeoSourceReport {
+  source: 'google' | 'bing'; connected: boolean; comparable: boolean;
+  coverage: { current: SeoPeriodCoverage; previous: SeoPeriodCoverage };
+  thresholds: SeoThresholds;
+  checks: Record<'quickWins' | 'risingQueries' | 'decayingPages' | 'inactivePages', SeoCheck>;
+  quickWins: SeoQuickWin[]; risingQueries: SeoRisingQuery[]; decayingPages: SeoDecayingPage[]; inactivePages: SeoInactivePage[];
+}
+export interface SeoOpportunitiesReport {
+  from: string; to: string; previousFrom: string; previousTo: string; thresholds: SeoThresholds; sources: SeoSourceReport[];
+}
 export interface ReportSubscription {
   id: string; siteId: string; name: string; webhookUrl: string; frequency: 'daily' | 'weekly';
   anomalyOnly: boolean; enabled: boolean; nextRunAt: string; lastSentAt?: string | null;
@@ -651,6 +689,7 @@ export class ApiClient {
   disconnectBing(id: string) { return this.request<void>(`/sites/${id}/integrations/bing`, { method: 'DELETE' }); }
   syncBing(id: string) { return this.request<{ status: string; rows: number }>(`/sites/${id}/integrations/bing/sync`, { method: 'POST' }); }
   bingReport(id: string, dimension: BingDimension = 'query', period: Period = 28) { return this.request<BingRow[]>(`/sites/${id}/reports/bing?${dateQuery(period, this.zone(id))}&dimension=${dimension}`, {}, () => demoSearchConsole(dimension, periodDays(period)).map((row) => { const impressions = Math.round(row.impressions / 6); return { ...row, clicks: Math.round(row.clicks / 6), impressions, rankedImpressions: dimension === 'date' ? 0 : impressions }; })); }
+  seoOpportunities(id: string, period: Period = 28) { return this.request<SeoOpportunitiesReport>(`/sites/${id}/reports/seo-opportunities?${dateQuery(period, this.zone(id))}`); }
   searchConsoleReport(id: string, dimension: SearchConsoleDimension = 'query', period: Period = 28) { return this.request<SearchConsoleRow[]>(`/sites/${id}/reports/search-console?${dateQuery(period, this.zone(id))}&dimension=${dimension}`, {}, () => demoSearchConsole(dimension, periodDays(period))); }
   reportSubscriptions(id: string) { return this.request<ReportSubscription[]>(`/sites/${id}/report-subscriptions`, {}, () => []); }
   createReportSubscription(id: string, subscription: Omit<ReportSubscription, 'id' | 'siteId' | 'nextRunAt' | 'createdAt' | 'lastSentAt' | 'lastStatus' | 'lastError' | 'signingSecret'>) { return this.request<ReportSubscription>(`/sites/${id}/report-subscriptions`, { method: 'POST', body: JSON.stringify(subscription) }); }

@@ -4881,6 +4881,26 @@
         }
       }
     },
+    "/api/sites/{siteId}/reports/seo-opportunities": {
+      "get": {
+        "tags": ["Reporting"],
+        "summary": "Find SEO quick wins and content decay",
+        "description": "Per engine (Google Search Console, then Bing), from cached rows: quick wins (queries at positions 4-15 with enough impressions and a CTR below the typical CTR for their position), rising queries, pages with sustained click decay in both halves of the period, and pages with impressions before but none reported now. The current period is compared with the matched period of the same length immediately before it. Each engine reports coverage (synced days) for both periods; comparisons are withheld (checks.*.evaluated=false with a reason) unless both periods meet minCoverage. Rates are per synced day. A query or page with no row in a period is null, never zero. See docs/SEO_OPPORTUNITIES.md.",
+        "operationId": "getSeoOpportunities",
+        "parameters": [
+          {"$ref": "#/components/parameters/SiteId"},
+          {"$ref": "#/components/parameters/FromDate"},
+          {"$ref": "#/components/parameters/ToDate"}
+        ],
+        "responses": {
+          "200": {"description": "from, to, previousFrom, previousTo, thresholds, and sources: one report per engine with connected, comparable, coverage, checks, quickWins, risingQueries, decayingPages and inactivePages"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
     "/api/integrations/search-console/callback": {
       "get": {
         "tags": ["Reporting"],
