@@ -138,9 +138,10 @@ is unchanged. Only advancing the end date increments the occurrence count.
 
 **Follow-up comparison.** Completing a task stores the subject's clicks, impressions and position
 for the 28 days before completion. The detail view compares them, per covered day, with up to 28
-days after completion. It reads `pending` until the after window is 28 days long with ≥ 80% of days
-synced, and `insufficientData` if the before window lacked coverage or either full window has
-no rows for this subject. Google coverage counts dates reporting the exact subject. Bing coverage
+days after completion. With a usable baseline, `pending` means the 28-day after window is still
+in progress. Either full window below 80% subject coverage yields `insufficientData`, not a
+change estimate. Later syncs can still fill gaps in the after window. Google coverage counts
+dates reporting the exact subject. Bing coverage
 is approximate: daily site coverage is capped at seven days per distinct window-relative week
 with a matching query or page bucket. Buckets are assigned by start date, not prorated.
 While completed, the task keeps its original subject and supporting selectors even when a

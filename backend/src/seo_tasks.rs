@@ -322,16 +322,16 @@ impl SubjectWindow {
 
 /// Compares a subject's per-covered-day search metrics in the window before completion with the
 /// window after it. `status` is `measured`, `pending` (the after window is not yet
-/// [`FOLLOW_UP_DAYS`] long and well covered) or `insufficientData` (missing observations).
+/// [`FOLLOW_UP_DAYS`] long) or `insufficientData` (a full window lacks coverage).
 pub fn follow_up(before: &SubjectWindow, after: &SubjectWindow) -> Value {
-    let status =
-        if !before.covered() || (after.days as i64 >= FOLLOW_UP_DAYS && after.covered_days == 0) {
-            "insufficientData"
-        } else if (after.days as i64) < FOLLOW_UP_DAYS || !after.covered() {
-            "pending"
-        } else {
-            "measured"
-        };
+    let elapsed = after.days as i64 >= FOLLOW_UP_DAYS;
+    let status = if !before.covered() || (elapsed && !after.covered()) {
+        "insufficientData"
+    } else if !elapsed {
+        "pending"
+    } else {
+        "measured"
+    };
     let change = (status == "measured").then(|| {
         let b = before.clicks / before.covered_days as f64;
         let a = after.clicks / after.covered_days as f64;

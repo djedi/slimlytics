@@ -220,6 +220,18 @@ fn follow_up_compares_per_covered_day_and_never_claims_cause() {
 }
 
 #[test]
+fn elapsed_follow_up_requires_eighty_percent_subject_coverage() {
+    let before = window(28.0, 2800.0, 28, 28);
+    for covered in [10, 22] {
+        let result = follow_up(&before, &window(10.0, 100.0, covered, 28));
+        assert_eq!(result["status"], "insufficientData");
+        assert!(result["change"].is_null());
+    }
+    let synced = follow_up(&before, &window(23.0, 230.0, 23, 28));
+    assert_eq!(synced["status"], "measured");
+}
+
+#[test]
 fn follow_up_waits_for_enough_covered_days_after_completion() {
     let result = follow_up(&window(28.0, 2800.0, 28, 28), &window(2.0, 100.0, 3, 3));
     assert_eq!(result["status"], "pending");
