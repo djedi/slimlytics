@@ -99,6 +99,17 @@
   } from '#lib/app-routes.ts';
   import ChangeBadge from '#lib/components/rollup/ChangeBadge.svelte';
   import SiteCard from '#lib/components/rollup/SiteCard.svelte';
+  import PinToggle from '#lib/components/rollup/PinToggle.svelte';
+  import PortfolioControls from '#lib/components/rollup/PortfolioControls.svelte';
+  import {
+    EMPTY_PORTFOLIO,
+    PortfolioRequests,
+    filterPortfolio,
+    pinFirst,
+    resolvePortfolioFilter,
+    type Portfolio,
+    type PortfolioFilter
+  } from '#lib/portfolio.ts';
   import { planAlert } from '#lib/billing.ts';
   import AntiAdblockSettingsPanel from '#lib/components/AntiAdblockSettings.svelte';
   import TrackingHealthCard from '#lib/components/TrackingHealthCard.svelte';
@@ -590,6 +601,7 @@
     loading = true;
     error = '';
     const recovering = sitesFailed;
+    void loadPortfolio();
     void loadBilling().then(() => {
       if (page.url.searchParams.get('billing') === 'success') void confirmCheckout();
     });
@@ -646,6 +658,86 @@
       if (request === sitesRequest) summariesPending = false;
     }
   }
+  // Per-user pins and groups. Tagged with the account that loaded them so a sign-in switch
+  // never shows another user's organization, even briefly.
+  let portfolioState = $state<{ account: string | undefined; value: Portfolio }>({ account: undefined, value: EMPTY_PORTFOLIO });
+  let portfolioError = $state('');
+  const portfolioRequests = new PortfolioRequests();
+  let portfolioChoice = $state<string>('all');
+  const portfolio = $derived(portfolioState.account === currentAccount() ? portfolioState.value : EMPTY_PORTFOLIO);
+  // A remembered or chosen group that was deleted (here or elsewhere) shows everything.
+  const portfolioFilter = $derived(resolvePortfolioFilter(portfolioChoice, portfolio));
+  const filterKey = () => `slimlytics_portfolio_filter:${currentAccount()}`;
+  let pendingPins = $state<string[]>([]);
+  let portfolioReady = $state(false);
+  async function loadPortfolio() {
+    const current = portfolioRequests.read();
+    if (!current) return;
+    if (portfolioState.account !== currentAccount()) portfolioReady = false;
+    const account = currentAccount();
+    try {
+      const value = await api.portfolio();
+      if (!current() || currentAccount() !== account) return;
+      portfolioState = { account, value };
+      portfolioError = '';
+      if (!portfolioReady) portfolioChoice = localStorage.getItem(filterKey()) ?? 'all';
+      portfolioReady = true;
+    } catch {
+      if (!current() || currentAccount() !== account) return;
+      if (portfolioReady) {
+        portfolioError = 'Pins and groups couldn’t refresh; showing the last saved view.';
+        return;
+      }
+      portfolioState = { account, value: EMPTY_PORTFOLIO };
+      portfolioChoice = 'all';
+      portfolioReady = false;
+      portfolioError = 'Pins and groups couldn’t load; showing all sites.';
+    }
+  }
+  function choosePortfolio(next: PortfolioFilter) {
+    portfolioChoice = next;
+    localStorage.setItem(filterKey(), next);
+  }
+  async function togglePin(siteId: string) {
+    const account = currentAccount();
+    const pinned = portfolio.favorites.includes(siteId);
+    if (pendingPins.includes(siteId)) return;
+    pendingPins = [...pendingPins, siteId];
+    try {
+      await portfolioRequests.write(() => api.setFavorite(siteId, !pinned));
+      if (account !== currentAccount()) return;
+      const favorites = portfolio.favorites.filter((id) => id !== siteId);
+      if (!pinned) favorites.push(siteId);
+      portfolioState = { account, value: { ...portfolio, favorites } };
+    } catch (reason) {
+      if (account === currentAccount()) error = reason instanceof Error ? reason.message : 'Could not update pinned sites.';
+    } finally {
+      pendingPins = pendingPins.filter((id) => id !== siteId);
+    }
+  }
+  async function saveGroup(group: { id?: string; name: string; siteIds: string[] }) {
+    const account = currentAccount();
+    const saved = await portfolioRequests.write(() => group.id
+      ? api.updatePortfolioGroup(group.id, { name: group.name, siteIds: group.siteIds })
+      : api.createPortfolioGroup(group.name, group.siteIds));
+    if (currentAccount() !== account) return saved;
+    if (portfolioState.account === account) {
+      const groups = [...portfolio.groups.filter((item) => item.id !== saved.id), saved].sort((a, b) =>
+        a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })
+      );
+      portfolioState = { account, value: { ...portfolio, groups } };
+    }
+    choosePortfolio(`group:${saved.id}`);
+    return saved;
+  }
+  async function deleteGroup(id: string) {
+    const account = currentAccount();
+    await portfolioRequests.write(() => api.deletePortfolioGroup(id));
+    if (currentAccount() !== account) return;
+    if (portfolioState.account === account)
+      portfolioState = { account, value: { ...portfolio, groups: portfolio.groups.filter((group) => group.id !== id) } };
+    choosePortfolio('all');
+  }
   // The date range the workspace overviews were loaded with. A site view can change the
   // range, so returning to All sites must reload when it no longer matches.
   let sitesRange: string | null = null;
@@ -679,6 +771,7 @@
     return loaded.map((item) => ({ ...item, overview: overviews.get(item.id) ?? item.overview }));
   }
   async function refreshSitesQuietly() {
+    void loadPortfolio();
     const requested = range;
     const requestedKey = dataKey(requested);
     const request = ++sitesRequest;
@@ -1495,16 +1588,18 @@
   // Where the measured site lives, for "open page in a new tab" links on path reports.
   const iconDimensions: IconDimension[] = ['countries', 'devices', 'browsers', 'operating-systems'];
   const siteOrigin = $derived(site ? (site.allowedOrigins?.[0] ?? `https://${site.domain}`) : undefined);
-  const totals = $derived(portfolioTotals(sites.map((item) => item.overview)));
-  const activeSites = $derived(sites.filter((item) => (item.overview?.visitors ?? 0) > 0).length);
-  const unavailableSites = $derived(sites.filter((item) => !item.overview).length);
+  // Totals and cards both read the filtered set, so they always describe the same sites.
+  const shownSites = $derived(filterPortfolio(sites, portfolio, portfolioFilter));
+  const totals = $derived(portfolioTotals(shownSites.map((item) => item.overview)));
+  const activeSites = $derived(shownSites.filter((item) => (item.overview?.visitors ?? 0) > 0).length);
+  const unavailableSites = $derived(shownSites.filter((item) => !item.overview).length);
   const sortedSites = $derived(
-    [...sites].sort((a, b) => {
+    pinFirst([...shownSites].sort((a, b) => {
       if (siteSort === 'name') return a.name.localeCompare(b.name);
       if (siteSort === 'change')
         return Math.abs(b.overview?.change ?? 0) - Math.abs(a.overview?.change ?? 0);
       return (b.overview?.visitors ?? 0) - (a.overview?.visitors ?? 0) || a.name.localeCompare(b.name);
-    })
+    }), portfolio.favorites)
   );
 </script>
 
@@ -1628,7 +1723,7 @@
           <div>
             <p class="eyebrow">Portfolio pulse</p>
             <h2>Your sites at a glance</h2>
-            <p class="muted">Traffic across all properties {periodText(range.period)}.</p>
+            <p class="muted">Traffic across {portfolioFilter === 'all' ? 'all' : 'selected'} properties {periodText(range.period)}.</p>
           </div>
           <button class="primary" onclick={() => (newSite = true)}><Plus size={16} /> Add site</button>
         </section>
@@ -1653,11 +1748,11 @@
             <div>
               <span class="label"><Radio size={15} aria-hidden="true" /> Online now</span>
               <strong>{summariesPending ? '—' : totals.online}</strong>
-              <small>across {sites.length} {sites.length === 1 ? 'site' : 'sites'}</small>
+              <small>across {shownSites.length} {shownSites.length === 1 ? 'site' : 'sites'}</small>
             </div>
             <div>
               <span class="label"><Layers size={15} aria-hidden="true" /> Active sites</span>
-              <strong>{summariesPending ? '—' : activeSites}<span class="of">/{sites.length}</span></strong>
+              <strong>{summariesPending ? '—' : activeSites}<span class="of">/{shownSites.length}</span></strong>
               <small>with visits {periodText(range.period)}</small>
             </div>
           </section>
@@ -1672,13 +1767,27 @@
             <WorkspaceState
               status="ready"
               {error}
-              trackingWarning={needsTrackingWarning(sites, summariesPending)}
+              trackingWarning={needsTrackingWarning(shownSites, summariesPending)}
               onretry={() => void loadSites()}
               onadd={() => (newSite = true)}
             />
           {/if}
+        {/if}
+        {#if portfolioError}<p class="rollup-note" role="status">{portfolioError}</p>{/if}
+        {#if sites.length || portfolioReady}
           <div class="rollup-toolbar">
             <h3>Sites</h3>
+            {#if portfolioReady}
+            <PortfolioControls
+              {sites}
+              {portfolio}
+              filter={portfolioFilter}
+              onfilter={choosePortfolio}
+              onsave={saveGroup}
+              ondelete={deleteGroup}
+            />
+            {/if}
+            {#if sites.length}
             <label class="sort-picker"
               ><span>Sort by</span><select bind:value={siteSort}
                 ><option value="visitors">Most visitors</option><option value="change"
@@ -1686,10 +1795,25 @@
                 ><option value="name">Name</option></select
               ></label
             >
+            {/if}
           </div>
+        {/if}
+        {#if sites.length}
           <div class="site-grid rollup-grid">
             {#each sortedSites as item (item.id)}
-              <SiteCard site={item} {range} {apiBase} pending={summariesPending && !item.overview} />
+              <div class="pinnable-card">
+                <SiteCard site={item} {range} {apiBase} pending={summariesPending && !item.overview} />
+                {#if portfolioReady}
+                <PinToggle
+                  disabled={pendingPins.includes(item.id)}
+                  name={item.name}
+                  pinned={portfolio.favorites.includes(item.id)}
+                  ontoggle={() => void togglePin(item.id)}
+                />
+                {/if}
+              </div>
+            {:else}
+              <p class="rollup-note">No sites in this view yet.</p>
             {/each}
             <button class="add-site-card" onclick={() => (newSite = true)}>
               <span><Plus size={20} aria-hidden="true" /></span>

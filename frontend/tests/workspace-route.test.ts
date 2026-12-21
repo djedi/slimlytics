@@ -21,6 +21,7 @@ it('recovers from #131 in the mounted dashboard and reports subsequent focus fai
   let broken = true;
   vi.stubGlobal('fetch', async (url: string) => {
     if (url.endsWith('/sites') && broken) throw new TypeError('Illegal invocation');
+    if (url.endsWith('/portfolio')) return Response.json({ favorites: [], groups: [{ id: 'g', name: 'Archive', siteIds: [] }] });
     // A successful list must remain available even when the independent summary fails.
     if (url.includes('/sites/summary?')) return new Response(null, { status: 503 });
     return Response.json(url.endsWith('/me') ? { email: 'fixture@example.test' } : []);
@@ -32,6 +33,9 @@ it('recovers from #131 in the mounted dashboard and reports subsequent focus fai
   broken = false;
   await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
   await screen.findByText('No sites yet');
+  await fireEvent.change(await screen.findByLabelText('Portfolio filter'), { target: { value: 'group:g' } });
+  expect(screen.getByRole('button', { name: 'Edit group Archive' })).toBeEnabled();
+  expect(screen.getByRole('button', { name: 'Delete group Archive' })).toBeEnabled();
   // Let the independent summaries request settle before focusing a visible tab.
   await new Promise((resolve) => setTimeout(resolve, 0));
   vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible');
@@ -55,6 +59,7 @@ it('ignores a late failure after navigating 28 → 7 → 28 days', async () => {
   const pending = new Promise<Response>((_, fail) => { reject = fail; });
   vi.stubGlobal('fetch', async (url: string) => {
     if (url.endsWith('/sites') && page.url.search === '?days=7') return pending;
+    if (url.endsWith('/portfolio')) return Response.json({ favorites: [], groups: [] });
     return Response.json(url.endsWith('/me') ? { email: 'fixture@example.test' } : []);
   });
   render(Dashboard);

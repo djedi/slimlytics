@@ -70,6 +70,18 @@ A site has a display name, canonical URL, timezone, allowed origins, retention p
 
 `GET /api/sites` and `GET /api/sites/{siteId}` include the secret `serverWriteKey` and `proxyKey` only when the caller is an owner or admin of that site and, for API tokens, the token has `sites:write`. Every response includes `serverWriteKeyHint` and `proxyKeyHint` (the last four characters) and `canManageKeys` (whether the keys were included). Viewers and read-only tokens still get the public browser `writeKey`. Owners and admins can always fetch the keys with `POST /api/sites/{siteId}/keys`. Create and update responses still return the full site to the owners and admins who make them. `ensure` follows the read rule: when it reuses a site the caller only views, the site comes back with the hints and without the secret keys.
 
+## Portfolio: pinned sites and groups
+
+Each user organizes the All sites view for themselves; pins and groups are never visible to other members of a site. See [PORTFOLIO.md](PORTFOLIO.md) for dashboard usage.
+
+- `GET /api/portfolio` — `{ "favorites": ["siteId"], "groups": [{ "id", "name", "siteIds": [] }] }`
+- `PUT /api/sites/{siteId}/favorite` / `DELETE /api/sites/{siteId}/favorite` — pin or unpin (`204`, idempotent; any role, including viewers)
+- `POST /api/portfolios` — `{ "name": "Clients", "siteIds": [] }` → `201` with the group
+- `PATCH /api/portfolios/{groupId}` — `{ "name"?, "siteIds"? }`; `siteIds` replaces the membership
+- `DELETE /api/portfolios/{groupId}` → `204`; the sites themselves are untouched
+
+Names are trimmed, 1–80 characters and unique per user ignoring case (`400` otherwise); a user may keep 100 groups. Pinning or grouping a site the caller is not a member of returns `404`, as does touching another user's group. When a membership is removed or a site deleted, it drops out of that user's pins and groups automatically; groups themselves remain, possibly empty. API tokens need `sites:read` to read and `sites:write` to change.
+
 ## Collection
 
 - `POST /api/collect/{writeKey}`
