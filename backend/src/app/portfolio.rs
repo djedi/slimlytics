@@ -458,12 +458,13 @@ async fn site_attention(
     .await?;
     out.extend(a::referral_findings(&referrers, days, &t));
 
-    // Sessions start on their first page view; one converts when it completes any goal.
+    // derive_ids limits a session to one 30-minute bucket. Include that lookback
+    // before selecting the first page view, then exclude carry-in sessions.
     let devices: Vec<a::DeviceRow> = sqlx::query_as(
-        "WITH s AS (SELECT DISTINCT ON (session_id) session_id, occurred_at >= $3 AS cur, \
+        "WITH s AS (SELECT DISTINCT ON (session_id) session_id, occurred_at AS started, occurred_at >= $3 AS cur, \
              lower(COALESCE(device_type,'unknown')) device \
            FROM events WHERE site_id=$1 AND traffic_class='human' AND event_name='pageview' \
-             AND occurred_at >= $2 AND occurred_at < $4 ORDER BY session_id, occurred_at, id), \
+             AND occurred_at >= $2::timestamptz - interval '30 minutes' AND occurred_at < $4 ORDER BY session_id, occurred_at, id), \
          c AS (SELECT DISTINCT e.session_id FROM goal_completions gc JOIN events e ON e.id=gc.event_id \
            WHERE gc.site_id=$1 AND e.site_id=$1 AND e.traffic_class='human' \
              AND gc.occurred_at >= $2 AND gc.occurred_at < $4) \
@@ -471,7 +472,7 @@ async fn site_attention(
            count(c.session_id) FILTER (WHERE cur)::float8, \
            count(*) FILTER (WHERE NOT cur)::float8, \
            count(c.session_id) FILTER (WHERE NOT cur)::float8 \
-         FROM s LEFT JOIN c USING (session_id) GROUP BY device",
+         FROM s LEFT JOIN c USING (session_id) WHERE s.started >= $2 GROUP BY device",
     )
     .bind(site)
     .bind(start)

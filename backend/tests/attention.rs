@@ -41,6 +41,24 @@ async fn attention_ranks_findings_across_member_sites() {
     // Shop: 200 mobile visitors before (40 from Google to /guide, 40 from ChatGPT, 40 of them
     // converting), 60 now (5 Google, 5 ChatGPT, 15 from a brand-new referrer, none converting).
     let goal = create_goal(&pool, &shop).await;
+    // Continuing a session across the lower boundary must not dilute the prior rate.
+    let start = (now - Duration::days(14))
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .unwrap()
+        .and_utc();
+    let crossing = pageview(
+        &pool,
+        &shop,
+        start - Duration::minutes(3),
+        "/",
+        None,
+        "mobile",
+    )
+    .await;
+    convert(&pool, &shop, &goal, &crossing, start - Duration::minutes(3)).await;
+    sqlx::query("INSERT INTO events(site_id,occurred_at,visitor_id,session_id,event_name,url,path,device_type) VALUES($1::uuid,$2,$3,$3,'pageview','https://example.test/','/','mobile')")
+        .bind(&shop).bind(start).bind(&crossing).execute(&pool).await.unwrap();
     for n in 0..200 {
         let referrer = match n {
             0..40 => Some("www.google.com"),
@@ -142,6 +160,7 @@ async fn attention_ranks_findings_across_member_sites() {
     let referral = &findings[position("newReferral")];
     assert_eq!(referral["evidence"]["host"], "news.example");
     let device = &findings[position("deviceConversionDrop")];
+    assert_eq!(device["evidence"]["previousSessions"], 200.0);
     assert_eq!(device["evidence"]["previousRate"], 20.0);
     assert_eq!(device["evidence"]["rate"], 0.0);
 
