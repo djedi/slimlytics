@@ -36,6 +36,7 @@ pub fn required_scope(method: &str, path: &str) -> &'static str {
         "/funnels",
         "/annotations",
         "/report-subscriptions",
+        "/seo-tasks",
         "/insights/",
         "/export.csv",
         "/stream",
