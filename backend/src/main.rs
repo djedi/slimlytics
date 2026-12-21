@@ -14,12 +14,33 @@ use slimlytics_backend::{
     enrichment::{AsnDb, GeoIp},
     maintenance::{
         classify_rapid_visitors, prune_auth_state, prune_expired_events, prune_oauth_state,
-        prune_stream_events, refresh_daily_rollups,
+        prune_stream_events, refresh_daily_rollups_with_cutoff,
     },
 };
 use sqlx::postgres::PgPoolOptions;
+
 use std::{env, net::SocketAddr};
 use tracing_subscriber::EnvFilter;
+
+// Due selection and report dates must both stay behind the last committed refresh.
+fn briefing_cutoff(
+    now: chrono::DateTime<chrono::Utc>,
+    refresh: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    now.min(refresh)
+}
+
+#[test]
+fn midnight_schedule_waits_for_post_midnight_rollup() {
+    let midnight = "2026-01-02T07:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let before = midnight - chrono::Duration::minutes(3);
+    let after = midnight + chrono::Duration::minutes(2);
+    assert!(briefing_cutoff(after, before) < midnight);
+    assert_eq!(briefing_cutoff(after, midnight), midnight);
+    assert_eq!(briefing_cutoff(midnight, after), midnight);
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -107,7 +128,7 @@ async fn main() -> Result<()> {
         }
     });
     let rollup_pool = pool.clone();
-    let (ready_tx, rollups_ready) = tokio::sync::watch::channel(false);
+    let (ready_tx, rollup_cutoff) = tokio::sync::watch::channel(None);
     tokio::spawn(async move {
         // Run full-history backfill as the first step of the rollup worker so deploys bind
         // immediately without overlapping the periodic rollup refreshes.
@@ -120,10 +141,11 @@ async fn main() -> Result<()> {
                 tracing::error!(%error, "startup rapid-browsing classification failed")
             }
         }
-        if let Err(error) = refresh_daily_rollups(&rollup_pool, 3660).await {
-            tracing::error!(%error, "startup daily analytics rollup refresh failed");
-        } else {
-            ready_tx.send_replace(true);
+        match refresh_daily_rollups_with_cutoff(&rollup_pool, 3660).await {
+            Err(error) => tracing::error!(%error, "startup daily analytics rollup refresh failed"),
+            Ok((_, cutoff)) => {
+                ready_tx.send_replace(Some(cutoff));
+            }
         }
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -138,15 +160,16 @@ async fn main() -> Result<()> {
                 tracing::error!(%error, "rapid-browsing classification failed");
             }
             // Retry the full backfill before allowing snapshots, including record history.
-            let days = if ready_tx.receiver_count() == 0 || *ready_tx.borrow() {
+            let days = if ready_tx.receiver_count() == 0 || ready_tx.borrow().is_some() {
                 8
             } else {
                 3660
             };
-            if let Err(error) = refresh_daily_rollups(&rollup_pool, days).await {
-                tracing::error!(%error, "daily analytics rollup refresh failed");
-            } else {
-                ready_tx.send_replace(true);
+            match refresh_daily_rollups_with_cutoff(&rollup_pool, days).await {
+                Err(error) => tracing::error!(%error, "daily analytics rollup refresh failed"),
+                Ok((_, cutoff)) => {
+                    ready_tx.send_replace(Some(cutoff));
+                }
             }
         }
     });
@@ -373,9 +396,10 @@ async fn main() -> Result<()> {
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 interval.tick().await;
-                if *rollups_ready.borrow() {
-                    match enqueue_briefings(&briefing_state, &summarizer, chrono::Utc::now()).await
-                    {
+                let refresh = *rollup_cutoff.borrow();
+                if let Some(refresh) = refresh {
+                    let cutoff = briefing_cutoff(chrono::Utc::now(), refresh);
+                    match enqueue_briefings(&briefing_state, &summarizer, cutoff).await {
                         Ok(count) if count > 0 => tracing::info!(count, "briefings queued"),
                         Ok(_) => {}
                         Err(error) => tracing::error!(%error, "briefing scheduling failed"),

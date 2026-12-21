@@ -520,7 +520,7 @@ pub async fn enqueue_briefings(
             break;
         }
         let claimed: Option<ClaimedSubscription> = sqlx::query_as(
-            "UPDATE briefing_subscriptions SET next_run_at=$2::timestamptz+interval '15 minutes'
+            "UPDATE briefing_subscriptions SET next_run_at=GREATEST(now(),$2::timestamptz)+interval '15 minutes'
              WHERE id=$1 AND enabled AND next_run_at<=$2
              RETURNING id,user_id,cadence,timezone,send_hour,weekday,ai_summary,updated_at",
         )

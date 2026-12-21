@@ -45,6 +45,9 @@ The window ends on the latest date complete in your time zone and every included
 zone. At 08:00 Monday in Auckland, Sunday can still be underway in Los Angeles, so a
 portfolio including that site reports through Saturday. Weekly reports cover seven days
 ending on that same date. Preview and delivery use the same rule.
+New emails wait for a successful rollup transaction started at or after the scheduled time.
+This normally adds up to one five-minute refresh cycle plus processing time. A failed refresh
+does not advance the scheduling clock or block delivery retries.
 
 ## Unsubscribe
 
