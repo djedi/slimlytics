@@ -518,6 +518,11 @@ mod database {
         assert_eq!(detail["followUp"]["interpretation"], "observational");
 
         // A completed task that is detected in a period ending before completion stays completed.
+        sqlx::query("UPDATE search_console_metrics SET query=upper(query) WHERE site_id=$1")
+            .bind(site_id)
+            .execute(&pool)
+            .await
+            .unwrap();
         let (_, body) = send(&router, request("POST", &later, Some(&owner), Value::Null)).await;
         let same = body["tasks"]
             .as_array()
@@ -527,6 +532,47 @@ mod database {
             .unwrap()
             .clone();
         assert_eq!(same["status"], "completed");
+        let pinned = same["supportingQueries"].clone();
+
+        // Daily Bing totals are not evidence that the subject was reported weekly.
+        sqlx::query("INSERT INTO bing_webmaster_integrations(site_id,site_url,api_key_encrypted,connected_by) VALUES ($1,'https://x.test',$2,$3)")
+            .bind(site_id).bind(random_secret()).bind(owner_id).execute(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO bing_webmaster_metrics(site_id,metric_date,kind,value,clicks,impressions)
+            SELECT $1,$2::date-n,'total','',10,100 FROM generate_series(1,28) n
+            UNION ALL SELECT $1,$2::date-28,'query','example',7,70",
+        )
+        .bind(site_id)
+        .bind(Utc::now().date_naive())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let bing: Uuid = sqlx::query_scalar("INSERT INTO seo_tasks(site_id,source,kind,dedupe_key,subject,supporting_queries,recommended_action,first_period_to,last_period_from,last_period_to)
+            VALUES ($1,'bing','quickWin','test','example',ARRAY['example'],'review',$2,$3,$2) RETURNING id")
+            .bind(site_id).bind(to).bind(from).fetch_one(&pool).await.unwrap();
+        let uri = format!("{base}/{bing}");
+        for expected in ["insufficientData", "pending"] {
+            let (status, _) = send(
+                &router,
+                request("PATCH", &uri, Some(&owner), json!({"action":"complete"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            let (_, result) = send(&router, request("GET", &uri, Some(&owner), Value::Null)).await;
+            assert_eq!(result["followUp"]["status"], expected);
+            if expected == "insufficientData" {
+                sqlx::query("INSERT INTO bing_webmaster_metrics(site_id,metric_date,kind,value,clicks,impressions)
+                    SELECT $1,$2::date-n,'query','example',7,70 FROM generate_series(7,21,7) n")
+                    .bind(site_id).bind(Utc::now().date_naive()).execute(&pool).await.unwrap();
+            }
+        }
+        sqlx::query("DELETE FROM bing_webmaster_integrations WHERE site_id=$1")
+            .bind(site_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        assert_eq!(pinned, task["supportingQueries"]);
+        assert_eq!(same["subject"], task["subject"]);
 
         let (status, list) = send(
             &router,

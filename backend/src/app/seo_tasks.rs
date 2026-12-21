@@ -236,8 +236,12 @@ async fn refresh_tasks(
         let recurred =
             status == "completed" && completed_at.is_some_and(|at| q.from > at.date_naive());
         sqlx::query(
-            "UPDATE seo_tasks SET subject=$2, potential_clicks=$3, supporting_queries=$4,
-                 supporting_pages=$5, evidence=$6,
+            "UPDATE seo_tasks SET
+                subject=CASE WHEN status='completed' AND NOT $10 THEN subject ELSE $2 END,
+                potential_clicks=$3,
+                supporting_queries=CASE WHEN status='completed' AND NOT $10 THEN supporting_queries ELSE $4 END,
+                supporting_pages=CASE WHEN status='completed' AND NOT $10 THEN supporting_pages ELSE $5 END,
+                evidence=$6,
                  last_period_from=$7,
                  last_period_to=GREATEST(last_period_to,$9),
                  occurrences=occurrences + CASE WHEN $8 THEN 1 ELSE 0 END,
@@ -451,7 +455,7 @@ async fn subject_window(
     }
     type Totals = (Option<f64>, f64, Option<f64>);
     let (covered, (clicks, impressions, position)): (i64, Totals) = if task.source == "bing" {
-        let covered = sqlx::query_scalar(
+        let covered: i64 = sqlx::query_scalar(
             "SELECT count(DISTINCT metric_date) FROM bing_webmaster_metrics
                  WHERE site_id=$1 AND kind='total' AND metric_date BETWEEN $2 AND $3",
         )
@@ -465,8 +469,10 @@ async fn subject_window(
             (None, Some(page)) => ("page", page.clone()),
             (None, None) => unreachable!(),
         };
-        let totals = sqlx::query_as(
-                "SELECT sum(clicks)::float8, COALESCE(sum(impressions),0)::float8,
+        // Roughly weekly buckets: duplicate labels in one week cannot fill gaps.
+        let (weeks, clicks, impressions, position): (i64, Option<f64>, f64, Option<f64>) = sqlx::query_as(
+                "SELECT count(DISTINCT ((metric_date-$2::date)/7)),
+                        sum(clicks)::float8, COALESCE(sum(impressions),0)::float8,
                         (sum(position*ranked_impressions)/NULLIF(sum(ranked_impressions),0))::float8
                  FROM bing_webmaster_metrics
                  WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3 AND kind=$4
@@ -479,19 +485,10 @@ async fn subject_window(
             .bind(value)
             .fetch_one(&mut *conn)
             .await?;
-        (covered, totals)
+        (covered.min(weeks * 7), (clicks, impressions, position))
     } else {
-        let covered = sqlx::query_scalar(
-            "SELECT count(DISTINCT metric_date) FROM search_console_metrics
-                 WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3",
-        )
-        .bind(site)
-        .bind(from)
-        .bind(to)
-        .fetch_one(&mut *conn)
-        .await?;
-        let totals = sqlx::query_as(
-            "SELECT sum(clicks)::float8, COALESCE(sum(impressions),0)::float8,
+        let (covered, clicks, impressions, position) = sqlx::query_as(
+            "SELECT count(DISTINCT metric_date), sum(clicks)::float8, COALESCE(sum(impressions),0)::float8,
                         (sum(position*impressions)/NULLIF(sum(impressions),0))::float8
                  FROM search_console_metrics
                  WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3
@@ -505,7 +502,7 @@ async fn subject_window(
         .bind(&page)
         .fetch_one(&mut *conn)
         .await?;
-        (covered, totals)
+        (covered, (clicks, impressions, position))
     };
     Ok(SubjectWindow {
         from,
