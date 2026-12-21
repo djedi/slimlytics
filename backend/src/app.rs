@@ -2,6 +2,8 @@
 mod account_security;
 #[path = "admin_routes.rs"]
 mod admin_routes;
+#[path = "app/alerts.rs"]
+mod alert_routes;
 #[path = "billing_routes.rs"]
 mod billing_routes;
 #[path = "mcp_oauth.rs"]
@@ -550,6 +552,7 @@ pub fn app(state: AppState) -> Router {
         .merge(admin_routes::routes())
         .merge(portfolio_routes::routes())
         .merge(seo_task_routes::routes())
+        .merge(alert_routes::routes())
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/api/openapi.json", get(openapi_document))
@@ -4706,6 +4709,12 @@ async fn fetch_search_console_rows(
             .error_for_status()
             .map_err(|error| {
                 tracing::warn!(%error, "Search Console sync rejected");
+                if matches!(
+                    error.status(),
+                    Some(StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+                ) {
+                    return ApiError::BadRequest("Google authorization failed during sync".into());
+                }
                 ApiError::BadRequest("Search Console sync was rejected".into())
             })?
             .json::<SearchAnalyticsResponse>()
@@ -5530,6 +5539,9 @@ async fn bing_request<T: serde::de::DeserializeOwned>(
         let body = response.text().await.unwrap_or_default();
         let message = bing_error_message(&body, credential.secret());
         tracing::warn!(%status, method, message, "Bing Webmaster request rejected");
+        if matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
+            return Err(ApiError::BadRequest("Bing authorization failed".into()));
+        }
         return Err(ApiError::BadRequest(match message {
             Some(message) => format!("Bing Webmaster Tools rejected the request: {message}"),
             None => "Bing Webmaster Tools rejected the request. Check the connection.".into(),

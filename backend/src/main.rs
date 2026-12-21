@@ -1,5 +1,6 @@
 use anyhow::{Context, Result};
 use base64::Engine;
+use slimlytics_backend::alerts::{deliver_due, evaluate_alerts, WebhookSender};
 use slimlytics_backend::bing_webmaster::{
     BingConfig, BingOAuthConfig, BING_API_BASE, BING_OAUTH_BASE,
 };
@@ -325,6 +326,45 @@ async fn main() -> Result<()> {
                     failed,
                     "scheduled Bing Webmaster refresh completed"
                 );
+            }
+        }
+    });
+    // Alerts: evaluate every five minutes, drain the notification queue every minute.
+    let alert_pool = pool.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            match evaluate_alerts(&alert_pool, chrono::Utc::now()).await {
+                Ok(summary) if summary.triggered + summary.recovered > 0 => {
+                    tracing::info!(?summary, "alert rules evaluated")
+                }
+                Ok(_) => {}
+                Err(error) => tracing::error!(%error, "alert evaluation failed"),
+            }
+        }
+    });
+    let alert_pool = pool.clone();
+    let alert_identity_secret = report_identity_secret.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            match deliver_due(
+                &alert_pool,
+                &alert_identity_secret,
+                &WebhookSender,
+                chrono::Utc::now(),
+            )
+            .await
+            {
+                Ok(summary) if summary != Default::default() => {
+                    tracing::info!(?summary, "alert notifications processed")
+                }
+                Ok(_) => {}
+                Err(error) => tracing::error!(%error, "alert delivery failed"),
             }
         }
     });

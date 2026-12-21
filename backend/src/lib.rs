@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod alerts;
 pub mod app;
 pub mod attention;
 pub mod auth;

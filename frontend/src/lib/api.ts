@@ -1,6 +1,7 @@
 import { DEFAULT_RANGE, periodDates, periodDays, type DateRange, type Period } from './app-routes';
 import { trafficQuery, type TrafficView } from './traffic-view';
 import { EMPTY_PORTFOLIO, type Portfolio, type PortfolioGroup } from './portfolio';
+import type { AlertKind, AlertNotification, AlertRule, AlertRuleInput, AlertRuleList, NotificationList } from './alerts';
 import { EMPTY_ATTENTION, type AttentionDays, type AttentionReport, type AttentionSort } from './attention';
 
 export interface TrendPoint { date: string; visitors: number; pageViews: number }
@@ -655,6 +656,14 @@ export class ApiClient {
   attention(days: AttentionDays, sort: AttentionSort) {
     return this.request<AttentionReport>(`/portfolio/attention?days=${days}&sort=${sort}`, {}, () => ({ ...structuredClone(EMPTY_ATTENTION), days, sort }));
   }
+  /** The caller's own alert rules for a site; every kind is listed, disabled until opted in. */
+  alertRules(siteId: string) { return this.request<AlertRuleList>(`/sites/${encodeURIComponent(siteId)}/alerts`, {}, () => ({ siteId, canUseWebhook: false, rules: [] })); }
+  saveAlertRule(siteId: string, kind: AlertKind, input: AlertRuleInput) {
+    return this.request<AlertRule>(`/sites/${encodeURIComponent(siteId)}/alerts/${kind}`, { method: 'PUT', body: JSON.stringify(input) });
+  }
+  notifications(limit = 50) { return this.request<NotificationList>(`/account/notifications?limit=${limit}`, {}, () => ({ notifications: [], unread: 0 })); }
+  retryNotification(id: string) { return this.request<AlertNotification>(`/account/notifications/${encodeURIComponent(id)}/retry`, { method: 'POST' }); }
+  readNotification(id: string) { return this.request<AlertNotification>(`/account/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }); }
   setFavorite(siteId: string, pinned: boolean) { return this.request<void>(`/sites/${siteId}/favorite`, { method: pinned ? 'PUT' : 'DELETE' }, () => undefined); }
   createPortfolioGroup(name: string, siteIds: string[]) { return this.request<PortfolioGroup>('/portfolios', { method: 'POST', body: JSON.stringify({ name, siteIds }) }); }
   updatePortfolioGroup(id: string, changes: { name?: string; siteIds?: string[] }) { return this.request<PortfolioGroup>(`/portfolios/${id}`, { method: 'PATCH', body: JSON.stringify(changes) }); }
