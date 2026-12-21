@@ -267,6 +267,22 @@ fn spike(
     }
 }
 
+fn referrer_observation<'a>(
+    hosts: impl Iterator<Item = &'a (String, f64)>,
+    threshold: f64,
+) -> Observation {
+    let mut hosts = hosts;
+    match hosts.find(|(_, visitors)| *visitors >= threshold) {
+        Some((host, visitors)) => Observation::Firing {
+            value: *visitors,
+            subject: host.clone(),
+            title: format!("New referrer {host} sent {visitors:.0} visitors"),
+            detail: json!({"host": host, "visitors": visitors}),
+        },
+        None => Observation::Clear { value: None },
+    }
+}
+
 /// Decides what a rule's signal currently says. Pure, so every threshold is unit-tested.
 pub fn evaluate(kind: Kind, threshold: f64, m: &Metrics) -> Observation {
     let clear = |value: Option<f64>| Observation::Clear { value };
@@ -377,15 +393,7 @@ pub fn evaluate(kind: Kind, threshold: f64, m: &Metrics) -> Observation {
         }
         Kind::NewReferrer => match &m.new_referrers {
             None => Observation::Unavailable,
-            Some(hosts) => match hosts.iter().find(|(_, visitors)| *visitors >= threshold) {
-                Some((host, visitors)) => Observation::Firing {
-                    value: *visitors,
-                    subject: host.clone(),
-                    title: format!("New referrer {host} sent {visitors:.0} visitors"),
-                    detail: json!({"host": host, "visitors": visitors}),
-                },
-                None => clear(None),
-            },
+            Some(hosts) => referrer_observation(hosts.iter(), threshold),
         },
     }
 }
@@ -526,7 +534,7 @@ pub async fn evaluate_alerts(
             let Some(kind) = Kind::parse(&kind) else {
                 continue;
             };
-            let observation = evaluate(kind, threshold, &metrics);
+            let mut observation = evaluate(kind, threshold, &metrics);
             summary.evaluated += 1;
             let context = RuleContext {
                 rule,
@@ -538,7 +546,7 @@ pub async fn evaluate_alerts(
                 site_name: &name,
                 site_domain: &domain,
             };
-            match apply(pool, &context, &observation, now).await? {
+            match apply(pool, &context, &mut observation, &metrics, now).await? {
                 Decision::Trigger => summary.triggered += 1,
                 Decision::Recover => summary.recovered += 1,
                 Decision::Suppress => summary.suppressed += 1,
@@ -567,12 +575,14 @@ type StateRow = (
     Option<String>,
     Option<DateTime<Utc>>,
     Option<String>,
+    Option<DateTime<Utc>>,
 );
 
 async fn apply(
     pool: &PgPool,
     c: &RuleContext<'_>,
-    observation: &Observation,
+    observation: &mut Observation,
+    metrics: &Metrics,
     now: DateTime<Utc>,
 ) -> Result<Decision, sqlx::Error> {
     let mut tx = pool.begin().await?;
@@ -597,12 +607,38 @@ async fn apply(
         .await?;
     // The row lock serializes concurrent evaluators for this rule.
     let row: StateRow = sqlx::query_as(
-        "SELECT status,episode,subject,last_triggered_at,fired_once
+        "SELECT status,episode,subject,last_triggered_at,fired_once,last_evaluated_at
          FROM alert_states WHERE rule_id=$1 FOR UPDATE",
     )
     .bind(c.rule)
     .fetch_one(&mut *tx)
     .await?;
+    if row
+        .5
+        .is_some_and(|last| last.timestamp_micros() >= now.timestamp_micros())
+    {
+        return Ok(Decision::Hold);
+    }
+    // Pick the highest-volume unseen host under the same lock as enqueueing.
+    if c.kind == Kind::NewReferrer && matches!(observation, Observation::Firing { .. }) {
+        let seen: Vec<String> = sqlx::query_scalar(
+            "SELECT payload->>'subject' FROM alert_notifications WHERE rule_id=$1
+             AND (payload->>'occurredAt')::timestamptz > $2",
+        )
+        .bind(c.rule)
+        .bind(now - Duration::days(1))
+        .fetch_all(&mut *tx)
+        .await?;
+        let seen: std::collections::HashSet<_> = seen.into_iter().collect();
+        *observation = referrer_observation(
+            metrics
+                .new_referrers
+                .iter()
+                .flatten()
+                .filter(|(host, _)| !seen.contains(host)),
+            c.threshold,
+        );
+    }
     let state = RuleState {
         firing: row.0 == "firing",
         episode: row.1,
@@ -855,8 +891,15 @@ pub async fn measure(
         .fetch_optional(pool)
         .await?;
     }
-    // "New" needs a week of history to compare against.
-    if needs(&[Kind::NewReferrer]) && baseline_days >= 7.0 {
+    // The current day plus the entire preceding 30-day comparison window.
+    if needs(&[Kind::NewReferrer])
+        && first_seen.is_some_and(|first| first <= now - Duration::days(31))
+        && sqlx::query_scalar::<_, bool>("SELECT retention_days >= 31 FROM sites WHERE id=$1")
+            .bind(site)
+            .fetch_optional(pool)
+            .await?
+            .unwrap_or(false)
+    {
         m.new_referrers = Some(
             sqlx::query_as(
                 "WITH recent AS (
@@ -872,7 +915,7 @@ pub async fn measure(
                    AND NOT EXISTS (
                      SELECT 1 FROM events p WHERE p.site_id=$1 AND lower(p.referrer_host)=r.host
                        AND p.occurred_at>$2-interval '31 days' AND p.occurred_at<=$2-interval '1 day')
-                 ORDER BY r.visitors DESC,r.host LIMIT 5",
+                 ORDER BY r.visitors DESC,r.host",
             )
             .bind(site)
             .bind(now)
@@ -936,6 +979,10 @@ pub async fn deliver_due(
     let mut summary = DeliverySummary::default();
     let started = std::time::Instant::now();
     for _ in 0..200 {
+        // Leave room for one final 20-second attempt before the next minute.
+        if started.elapsed().as_secs() >= 40 {
+            break;
+        }
         let now = now + Duration::milliseconds(started.elapsed().as_millis() as i64);
         let lease = now + Duration::minutes(2);
         let claimed: Option<ClaimRow> = sqlx::query_as(

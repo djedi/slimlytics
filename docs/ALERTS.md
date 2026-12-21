@@ -36,7 +36,7 @@ URLs must be public `https://` hosts on port 443 (the same rules as scheduled re
 | `rankingDrop` | positions (3) | Impression-weighted average Google position over the last 7 days is worse than the 28 days before by the threshold | Search Console connected with ≥50 impressions in each period |
 | `googleAuthFailure` | — | The Search Console connection's last error is an authorization error (expired, revoked, reconnect needed) | Search Console connected |
 | `bingAuthFailure` | — | Same for Bing Webmaster Tools | Bing connected |
-| `newReferrer` | visitors (10) | A referrer host not seen in the previous 30 days sends that many visitors in 24 h (own and internal domains excluded) | ≥7 days of history |
+| `newReferrer` | visitors (10) | A referrer host not seen in the previous 30 days sends that many visitors in 24 h (own and internal domains excluded) | ≥31 days of history and retention |
 | `notFoundSpike` | % increase (100) | Custom events named `404`, `notFound`, `not_found`, `pageNotFound` or `page_not_found` (≥10 in 24 h) exceed the daily average | the site sends such custom events (for example from its error page) |
 
 A signal that is not available is shown on the rule as *Not available for this site yet*; it never
@@ -45,7 +45,9 @@ fires an alert.
 ## How alerts behave
 
 * **Evaluation** runs every five minutes in the backend (`alerts::evaluate_alerts`). Each site is
-  measured once for all of its enabled rules.
+  measured once for all of its enabled rules. Delivery runs independently every minute.
+  New referrers are selected by visitor count, one unseen host per check, subject to the
+  rule cooldown while the host qualifies. A host already notified in the last day is skipped.
 * **Deduplication.** A rule fires when its signal starts, not on every check. Each firing is an
   *episode*; each notification has a unique key of rule, episode and transition, and the rule's
   state row is locked during evaluation, so repeated or overlapping runs never queue duplicates.

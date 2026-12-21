@@ -331,23 +331,27 @@ async fn main() -> Result<()> {
     });
     // Alerts: evaluate every five minutes, drain the notification queue every minute.
     let alert_pool = pool.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            match evaluate_alerts(&alert_pool, chrono::Utc::now()).await {
+                Ok(summary) if summary.triggered + summary.recovered > 0 => {
+                    tracing::info!(?summary, "alert rules evaluated")
+                }
+                Ok(_) => {}
+                Err(error) => tracing::error!(%error, "alert evaluation failed"),
+            }
+        }
+    });
+    let alert_pool = pool.clone();
     let alert_identity_secret = report_identity_secret.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut tick: u64 = 0;
         loop {
             interval.tick().await;
-            if tick.is_multiple_of(5) {
-                match evaluate_alerts(&alert_pool, chrono::Utc::now()).await {
-                    Ok(summary) if summary.triggered + summary.recovered > 0 => {
-                        tracing::info!(?summary, "alert rules evaluated")
-                    }
-                    Ok(_) => {}
-                    Err(error) => tracing::error!(%error, "alert evaluation failed"),
-                }
-            }
-            tick = tick.wrapping_add(1);
             match deliver_due(
                 &alert_pool,
                 &alert_identity_secret,

@@ -491,6 +491,43 @@ async fn alert_rules_fire_recover_and_deliver_durably() {
         .await
         .unwrap();
     assert_eq!(rules, 0);
+
+    let ref_path = path("newReferrer");
+    let (status, _) = call(
+        &router,
+        "PUT",
+        &ref_path,
+        &alice,
+        Some(json!({"enabled":true,"threshold":1,"cooldownMinutes":0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    for host in ["a.test", "a.test", "b.test"] {
+        pageview(&pool, &site, now, Some(host)).await;
+    }
+    let at = now + Duration::hours(2);
+    let count = || async {
+        notification_kinds(&router, &alice)
+            .await
+            .iter()
+            .filter(|k| k.0 == "newReferrer")
+            .count()
+    };
+    evaluate_alerts(&pool, at).await.unwrap();
+    assert_eq!(count().await, 0, "short tracking history");
+    pageview(&pool, &site, now - Duration::days(32), None).await;
+    for (minute, days, expected) in [(1, 7, 0), (2, 90, 1), (1, 90, 1), (3, 90, 2), (4, 90, 2)] {
+        sqlx::query("UPDATE sites SET retention_days=$2 WHERE id=$1::uuid")
+            .bind(&site)
+            .bind(days)
+            .execute(&pool)
+            .await
+            .unwrap();
+        evaluate_alerts(&pool, at + Duration::minutes(minute))
+            .await
+            .unwrap();
+        assert_eq!(count().await, expected, "minute {minute}, retention {days}");
+    }
 }
 
 async fn notification_kinds(router: &Router, token: &str) -> Vec<(String, String)> {
