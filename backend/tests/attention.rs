@@ -127,6 +127,14 @@ async fn attention_ranks_findings_across_member_sites() {
     assert_eq!(organic["evidence"]["previous"], 40.0);
     assert_eq!(organic["link"]["view"], "pages");
     assert_eq!(
+        organic["link"]["from"],
+        json!((now - Duration::days(7)).date_naive())
+    );
+    assert_eq!(
+        organic["link"]["to"],
+        json!((now - Duration::days(1)).date_naive())
+    );
+    assert_eq!(
         organic["link"]["filter"],
         json!({"dimension": "page", "value": "/guide"})
     );

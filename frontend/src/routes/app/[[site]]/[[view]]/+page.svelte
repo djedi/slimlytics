@@ -1880,7 +1880,8 @@
         {#if sites.length && !demo}
           <AttentionPanel
             load={(days, sort) => api.attention(days, sort)}
-            siteIds={portfolioFilter === 'all' ? null : shownSites.map((item) => item.id)}
+            siteIds={shownSites.map((item) => item.id)}
+            membershipKey={sites.map((item) => item.id).sort().join(',')}
           />
         {/if}
         {#if sites.length || portfolioReady}

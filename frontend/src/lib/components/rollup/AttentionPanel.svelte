@@ -14,12 +14,14 @@
 
   let {
     load,
+    membershipKey,
     siteIds = null
   }: {
     /** Fetches the report; errors are shown in place with a retry. */
     load: (days: AttentionDays, sort: AttentionSort) => Promise<AttentionReport>;
     /** Sites in the current portfolio view, or null for every site. */
     siteIds?: readonly string[] | null;
+    membershipKey?: string;
   } = $props();
 
   let days = $state<AttentionDays>(7);
@@ -29,7 +31,7 @@
   let attempt = $state(0);
 
   $effect(() => {
-    const request = { days, sort, attempt };
+    const request = { days, sort, attempt, membershipKey };
     let stale = false;
     failed = false;
     report = null;
@@ -57,8 +59,8 @@
     <h3 id="attention-heading">Needs attention</h3>
     <label
       ><span>Period</span><select bind:value={days} aria-label="Attention period"
-        ><option value={7}>Last 7 days</option><option value={14}>Last 14 days</option><option value={28}
-          >Last 28 days</option
+        ><option value={7}>Last 7 full days</option><option value={14}>Last 14 full days</option><option value={28}
+          >Last 28 full days</option
         ></select
       ></label
     >

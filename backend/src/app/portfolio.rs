@@ -253,8 +253,8 @@ struct AttentionQuery {
     sort: Option<String>,
 }
 
-type AttentionSite = (Uuid, String, bool);
-type SiteFinding = (Uuid, String, crate::attention::Draft);
+type AttentionSite = (Uuid, String, String, DateTime<Utc>);
+type SiteFinding = (Uuid, String, crate::attention::Draft, NaiveDate, NaiveDate);
 
 /// What needs attention across every site the caller can see, ranked. Each site's checks run
 /// independently: a site whose data cannot be read, or whose history does not yet cover the
@@ -272,33 +272,48 @@ async fn get_attention(
     let sort = Sort::parse(q.sort.as_deref())
         .ok_or_else(|| ApiError::BadRequest("sort must be priority or opportunity".into()))?;
     let now = Utc::now();
-    let split = now - chrono::Duration::days(days);
-    let start = split - chrono::Duration::days(days);
     // Whether retained history reaches back to the start of the comparison period.
     let sites: Vec<AttentionSite> = sqlx::query_as(
-        "SELECT s.id, s.name, \
+        "SELECT s.id, s.name, s.timezone, \
            GREATEST(s.created_at, s.tracking_history_start, \
-             now() - make_interval(days => s.retention_days)) <= $2 \
+             now() - make_interval(days => s.retention_days)) \
          FROM sites s JOIN site_memberships m ON m.site_id=s.id \
          WHERE m.user_id=$1 ORDER BY lower(s.name), s.id",
     )
     .bind(user)
-    .bind(start)
     .fetch_all(&state.pool)
     .await?;
     let mut findings: Vec<SiteFinding> = vec![];
     let mut partial = vec![];
-    for (index, (id, name, full_history)) in sites.iter().enumerate() {
+    for (index, (id, name, zone, retained)) in sites.iter().enumerate() {
         if index >= MAX_ATTENTION_SITES {
             partial.push(json!({"siteId": id, "siteName": name, "reason": "notChecked"}));
             continue;
         }
-        match site_attention(&state.pool, *id, days, now, *full_history).await {
+        // Only complete local days, pinned in links even across midnight and DST.
+        let window = zone.parse::<chrono_tz::Tz>().ok().and_then(|tz| {
+            let today = now.with_timezone(&tz).date_naive();
+            let from = today - ChronoDuration::days(days);
+            let to = today - ChronoDuration::days(1);
+            date_bounds(from, to, zone)
+                .ok()
+                .map(|bounds| (from, to, bounds))
+        });
+        let Some((from, to, bounds)) = window else {
+            partial.push(json!({"siteId": id, "siteName": name, "reason": "unavailable"}));
+            continue;
+        };
+        let full_history = *retained <= bounds.2;
+        match site_attention(&state.pool, *id, days, bounds, full_history).await {
             Ok(drafts) => {
                 if !full_history {
                     partial.push(json!({"siteId": id, "siteName": name, "reason": "shortHistory"}));
                 }
-                findings.extend(drafts.into_iter().map(|draft| (*id, name.clone(), draft)));
+                findings.extend(
+                    drafts
+                        .into_iter()
+                        .map(|draft| (*id, name.clone(), draft, from, to)),
+                );
             }
             Err(error) => {
                 tracing::warn!(site = %id, ?error, "attention checks failed");
@@ -321,7 +336,7 @@ async fn get_attention(
     );
     let findings: Vec<Value> = findings
         .into_iter()
-        .map(|(site_id, site_name, draft)| {
+        .map(|(site_id, site_name, draft, from, to)| {
             let filter = draft
                 .link
                 .filter
@@ -330,6 +345,10 @@ async fn get_attention(
             let mut value = serde_json::to_value(&draft).unwrap_or(Value::Null);
             value["siteId"] = json!(site_id);
             value["siteName"] = json!(site_name);
+            if draft.link.view != "settings" {
+                value["link"]["from"] = json!(from);
+                value["link"]["to"] = json!(to);
+            }
             value["link"]["filter"] = filter.unwrap_or(Value::Null);
             value
         })
@@ -337,9 +356,7 @@ async fn get_attention(
     Ok(Json(json!({
         "days": days,
         "sort": if sort == Sort::Priority { "priority" } else { "opportunity" },
-        "currentFrom": split,
-        "previousFrom": start,
-        "to": now,
+        "checkedAt": now,
         "sitesChecked": sites.len().min(MAX_ATTENTION_SITES),
         "findings": findings,
         "partial": partial,
@@ -361,7 +378,7 @@ async fn site_attention(
     pool: &PgPool,
     site: Uuid,
     days: i64,
-    now: DateTime<Utc>,
+    (split, end, start): (DateTime<Utc>, DateTime<Utc>, DateTime<Utc>),
     full_history: bool,
 ) -> Result<Vec<crate::attention::Draft>, ApiError> {
     use crate::attention as a;
@@ -384,8 +401,6 @@ async fn site_attention(
         return Ok(out);
     }
     let hosts = internal_referrer_hosts(pool, site).await?;
-    let split = now - chrono::Duration::days(days);
-    let start = split - chrono::Duration::days(days);
     let events = attention_events();
     let (visitors, previous, ai, ai_previous): (i64, i64, i64, i64) = sqlx::query_as(&format!(
         "{events} SELECT count(DISTINCT visitor_id) FILTER (WHERE cur), \
@@ -397,7 +412,7 @@ async fn site_attention(
     .bind(start)
     .bind(split)
     .bind(&hosts)
-    .bind(now)
+    .bind(end)
     .fetch_one(pool)
     .await?;
     out.extend(a::traffic_finding(
@@ -419,7 +434,7 @@ async fn site_attention(
     .bind(start)
     .bind(split)
     .bind(&hosts)
-    .bind(now)
+    .bind(end)
     .bind(t.min_segment_visitors as i64)
     .fetch_all(pool)
     .await?;
@@ -437,7 +452,7 @@ async fn site_attention(
     .bind(start)
     .bind(split)
     .bind(&hosts)
-    .bind(now)
+    .bind(end)
     .bind(t.min_new_referral_visitors as i64)
     .fetch_all(pool)
     .await?;
@@ -461,7 +476,7 @@ async fn site_attention(
     .bind(site)
     .bind(start)
     .bind(split)
-    .bind(now)
+    .bind(end)
     .fetch_all(pool)
     .await?;
     out.extend(a::device_findings(&devices, days, &t));

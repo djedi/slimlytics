@@ -41,7 +41,8 @@ afterEach(cleanup);
 
 describe('attention helpers', () => {
   it('builds a deep link with the period and focus', () => {
-    expect(attentionHref(finding())).toBe(`/app/${shop}/pages?days=7&focus=page%3A%2Fguide`);
+    const dated = { ...finding().link, from: '2026-03-04', to: '2026-03-10' };
+    expect(attentionHref(finding({ link: dated }))).toBe(`/app/${shop}/pages?from=2026-03-04&to=2026-03-10&focus=page%3A%2Fguide`);
     expect(attentionHref(finding({ link: { view: 'settings', days: 28, filter: null } }))).toBe(`/app/${shop}/settings`);
     expect(parseFocus(new URLSearchParams('focus=page%3A%2Fguide'))).toEqual({ dimension: 'page', value: '/guide' });
     expect(parseFocus(new URLSearchParams('focus=broken'))).toBeNull();
@@ -77,6 +78,15 @@ describe('attention helpers', () => {
 });
 
 describe('AttentionPanel', () => {
+  it('reloads on membership change and rejects stale findings', async () => {
+    const load = vi.fn(async () => report({ findings: [finding()] }));
+    const panel = render(AttentionPanel, { load, siteIds: [shop, blog], membershipKey: `${shop},${blog}` });
+    expect(await screen.findByText(/Organic visitors/)).toBeTruthy();
+    await panel.rerender({ load, siteIds: [blog], membershipKey: blog });
+    expect(await screen.findByText(/All quiet/)).toBeTruthy();
+    expect(screen.queryByText(/Organic visitors/)).toBeNull();
+    expect(load).toHaveBeenCalledTimes(2);
+  });
   it('shows ranked findings with evidence, recommendation and link, and re-sorts', async () => {
     const load = vi.fn(async () =>
       report({ findings: [finding(), finding({ siteId: blog, siteName: 'Blog', kind: 'newReferral', severity: 'low', title: 'New referral from news.example', evidence: { current: 15 }, recommendation: 'Thank the author.', link: { view: 'referrers', days: 7, filter: { dimension: 'referrer', value: 'news.example' } } })] })

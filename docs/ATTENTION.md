@@ -15,7 +15,8 @@ a member of and lists the problems and opportunities worth your time, ranked.
 | AI referral change | Visitors from AI assistants (ChatGPT, Perplexity, Claude, Gemini, Copilot and others) rose or fell sharply. | Referrers |
 
 Visitor comparisons use human page views. Outages use collection health. Periods are
-rolling: the last 7, 14 or 28 days compared with the same length just before.
+the last 7, 14 or 28 complete site-local calendar days compared with the same length just before.
+Links pin inclusive dates so opening them later still shows the measured period. Outages are live.
 
 Each finding shows the site, the evidence (before → after), a recommendation and a link to
 the site's relevant panel for the same number of days. When the finding is about one page,
@@ -59,13 +60,13 @@ of are examined. Unknown parameters or values return `400`.
 ```json
 {
   "days": 7, "sort": "priority", "sitesChecked": 4,
-  "currentFrom": "…", "previousFrom": "…", "to": "…",
+  "checkedAt": "…",
   "findings": [{
     "siteId": "…", "siteName": "Shop", "kind": "organicDecline", "severity": "high",
     "score": 307.5, "opportunity": 35, "title": "Organic visitors to /guide fell -88%",
     "evidence": {"path": "/guide", "current": 5, "previous": 40, "change": -87.5},
     "recommendation": "…",
-    "link": {"view": "pages", "days": 7, "filter": {"dimension": "page", "value": "/guide"}}
+    "link": {"view": "pages", "days": 7, "from": "2026-03-04", "to": "2026-03-10", "filter": {"dimension": "page", "value": "/guide"}}
   }],
   "partial": [{"siteId": "…", "siteName": "New site", "reason": "shortHistory"}]
 }

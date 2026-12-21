@@ -1,4 +1,4 @@
-import { appHref, type SiteView } from './app-routes';
+import { appHref, customPeriod, type SiteView } from './app-routes';
 
 export type AttentionKind =
   | 'trackingOutage'
@@ -20,7 +20,7 @@ export interface AttentionFinding {
   title: string;
   evidence: Record<string, unknown>;
   recommendation: string;
-  link: { view: SiteView; days: number; filter: { dimension: string; value: string } | null };
+  link: { view: SiteView; days: number; from?: string; to?: string; filter: { dimension: string; value: string } | null };
 }
 
 export interface AttentionPartial {
@@ -59,7 +59,8 @@ export const partialReasons: Record<AttentionPartial['reason'], string> = {
  * device or channel) travels as `?focus=` so the panel can be read with it in mind.
  */
 export function attentionHref(finding: AttentionFinding): string {
-  const base = appHref(finding.siteId, finding.link.view, { period: finding.link.days, compare: 'previous' });
+  const { from, to, days } = finding.link;
+  const base = appHref(finding.siteId, finding.link.view, { period: from && to ? customPeriod(from, to) : days, compare: 'previous' });
   const filter = finding.link.filter;
   if (!filter) return base;
   const params = new URLSearchParams({ focus: `${filter.dimension}:${filter.value}` });
