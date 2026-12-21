@@ -44,7 +44,10 @@ recomputed after every run, so the wall-clock time is kept across DST changes:
 The window ends on the latest date complete in your time zone and every included site's
 zone. At 08:00 Monday in Auckland, Sunday can still be underway in Los Angeles, so a
 portfolio including that site reports through Saturday. Weekly reports cover seven days
-ending on that same date. Preview and delivery use the same rule.
+ending on that same date. Weekly visitors are distinct human visitor IDs per site over
+that window, not summed daily counts. Preview shows the latest complete period. If a
+cross-zone DST change completes two dates between daily sends, both dates are queued
+separately for an unchanged subscription.
 New emails wait for a successful rollup transaction started at or after the scheduled time.
 This normally adds up to one five-minute refresh cycle plus processing time. A failed refresh
 does not advance the scheduling clock or block delivery retries.
@@ -65,7 +68,9 @@ exactly the same content. A worker runs every minute: it claims due subscription
 uses the same lease and backoff as alert notifications — retries after 1, 4, 16, 64 and 256 minutes
 (capped at 6 h), then `failed` after 6 attempts; **Retry** (or the API) requeues it. Deliveries are
 cancelled if the subscription is turned off or the account is disabled. Messages share a stable
-`Message-ID` per delivery so a resend after a crash can be deduplicated.
+`Message-ID` per delivery. SMTP is at-least-once: a crash after acceptance but before
+recording success can cause a duplicate. Delivered and cancelled bodies are cleared;
+failed bodies remain available for manual retry until cancellation or successful delivery.
 
 ## Privacy
 

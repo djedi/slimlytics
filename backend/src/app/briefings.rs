@@ -223,7 +223,7 @@ async fn cancel_outstanding(
     reason: &str,
 ) -> Result<(), ApiError> {
     sqlx::query(
-        "UPDATE briefing_deliveries SET status='cancelled',locked_until=NULL,last_error=$2
+        "UPDATE briefing_deliveries SET status='cancelled',body='',locked_until=NULL,last_error=$2
          WHERE subscription_id=$1 AND status IN ('pending','delivering','failed')",
     )
     .bind(subscription)
@@ -248,8 +248,15 @@ async fn preview(
     .fetch_optional(&state.pool)
     .await?;
     let (timezone, ai_summary) = saved.unwrap_or_else(|| ("UTC".into(), false));
-    let briefing =
-        build_briefing(&state.pool, caller.user_id, cadence, &timezone, Utc::now()).await?;
+    let briefing = build_briefing(
+        &state.pool,
+        caller.user_id,
+        cadence,
+        &timezone,
+        Utc::now(),
+        None,
+    )
+    .await?;
     let content = b::compose(
         &briefing,
         None,
@@ -358,6 +365,7 @@ async fn build_briefing(
     cadence: Cadence,
     timezone: &str,
     now: DateTime<Utc>,
+    daily_cap: Option<NaiveDate>,
 ) -> Result<Briefing, ApiError> {
     let tz = parse_tz(timezone).unwrap_or(Tz::UTC);
     let sites: Vec<(Uuid, String, String)> = sqlx::query_as(
@@ -378,6 +386,10 @@ async fn build_briefing(
             .take(MAX_SITES)
             .map(|s| parse_tz(&s.2).unwrap_or(Tz::UTC)),
     );
+    let (from, to) = match daily_cap {
+        Some(date) if cadence == Cadence::Daily && date < to => (date, date),
+        _ => (from, to),
+    };
     let days = cadence.days() as i64;
     let previous_to = from - ChronoDuration::days(1);
     let previous_from = previous_to - ChronoDuration::days(days - 1);
@@ -468,6 +480,22 @@ async fn build_briefing(
             date_bounds(from, to, &site_tz),
             date_bounds(previous_from, previous_to, &site_tz),
         ) {
+            // UTC-day IDs can span two site-local dates. Include all human events,
+            // not just the page views used for attribution below.
+            if cadence == Cadence::Weekly {
+                (d.visitors, d.previous_visitors) = sqlx::query_as(
+                    "SELECT count(DISTINCT visitor_id) FILTER (WHERE occurred_at >= $3),
+                            count(DISTINCT visitor_id) FILTER (WHERE occurred_at < $3)
+                     FROM events WHERE site_id=$1 AND traffic_class='human'
+                     AND occurred_at >= $2 AND occurred_at < $4",
+                )
+                .bind(site)
+                .bind(start)
+                .bind(split)
+                .bind(end)
+                .fetch_one(pool)
+                .await?;
+            }
             let hosts = internal_referrer_hosts(pool, site).await?;
             let events = super::portfolio_routes::attention_events();
             let (ai, ai_previous): (i64, i64) = sqlx::query_as(&format!(
@@ -515,7 +543,7 @@ pub async fn enqueue_briefings(
     .await?;
     let mut queued = 0;
     let started = Instant::now();
-    for id in due {
+    'due: for id in due {
         if started.elapsed().as_secs() >= 40 {
             break;
         }
@@ -536,47 +564,71 @@ pub async fn enqueue_briefings(
             continue;
         };
         let tz = parse_tz(&timezone).unwrap_or(Tz::UTC);
-        let briefing = match build_briefing(pool, user, cadence, &timezone, now).await {
+        let briefing = match build_briefing(pool, user, cadence, &timezone, now, None).await {
             Ok(briefing) => briefing,
             Err(error) => {
                 tracing::error!(%error, "briefing could not be built");
                 continue;
             }
         };
-        let key = b::period_key(cadence, briefing.to);
-        let exists: bool = sqlx::query_scalar(
+        // A cross-zone DST jump can complete two dates between consecutive runs.
+        // Only bridge a one-day gap in this opt-in; never backfill a new subscription.
+        let mut reports = Vec::with_capacity(2);
+        if cadence == Cadence::Daily {
+            let missing = briefing.to - ChronoDuration::days(1);
+            let bridge: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT FROM briefing_deliveries WHERE subscription_id=$1
+                 AND period_key=$2 AND created_at >= $3) AND NOT EXISTS(
+                 SELECT FROM briefing_deliveries WHERE subscription_id=$1 AND period_key=$4)",
+            )
+            .bind(id)
+            .bind(b::period_key(cadence, missing - ChronoDuration::days(1)))
+            .bind(version)
+            .bind(b::period_key(cadence, missing))
+            .fetch_one(pool)
+            .await?;
+            if bridge {
+                reports.push(
+                    build_briefing(pool, user, cadence, &timezone, now, Some(missing)).await?,
+                );
+            }
+        }
+        reports.push(briefing);
+        for briefing in reports {
+            let key = b::period_key(cadence, briefing.to);
+            let exists: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM briefing_deliveries WHERE subscription_id=$1 AND period_key=$2)",
         )
         .bind(id)
         .bind(&key)
         .fetch_one(pool)
         .await?;
-        if !exists && !briefing.sites.is_empty() {
-            let sites: Vec<_> = briefing.sites.iter().map(|s| s.site_id).collect();
-            let authorized: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM briefing_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.enabled AND s.updated_at=$2 AND u.disabled_at IS NULL AND $3::uuid[] <@ ARRAY(SELECT site_id FROM site_memberships WHERE user_id=s.user_id))").bind(id).bind(version).bind(&sites).fetch_one(pool).await?;
-            if !authorized {
-                continue;
-            }
-            let summary = if ai_summary && state.briefing_ai {
-                // Aggregates only; on any failure the email stays deterministic.
-                match summarizer.summarize(&b::ai_input(&briefing)).await {
-                    Ok(text) => Some(text),
-                    Err(error) => {
-                        tracing::warn!(%error, "briefing AI summary unavailable");
-                        None
-                    }
+            if !exists && !briefing.sites.is_empty() {
+                let sites: Vec<_> = briefing.sites.iter().map(|s| s.site_id).collect();
+                let authorized: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM briefing_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.enabled AND s.updated_at=$2 AND u.disabled_at IS NULL AND $3::uuid[] <@ ARRAY(SELECT site_id FROM site_memberships WHERE user_id=s.user_id))").bind(id).bind(version).bind(&sites).fetch_one(pool).await?;
+                if !authorized {
+                    continue 'due;
                 }
-            } else {
-                None
-            };
-            let token = b::unsubscribe_token(&state.identity_secret, id);
-            let content = b::compose(
-                &briefing,
-                summary.as_deref(),
-                &state.public_url,
-                &format!("{}/unsubscribe?token={token}", state.public_url),
-            );
-            let inserted = sqlx::query(
+                let summary = if ai_summary && state.briefing_ai {
+                    // Aggregates only; on any failure the email stays deterministic.
+                    match summarizer.summarize(&b::ai_input(&briefing)).await {
+                        Ok(text) => Some(text),
+                        Err(error) => {
+                            tracing::warn!(%error, "briefing AI summary unavailable");
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let token = b::unsubscribe_token(&state.identity_secret, id);
+                let content = b::compose(
+                    &briefing,
+                    summary.as_deref(),
+                    &state.public_url,
+                    &format!("{}/unsubscribe?token={token}", state.public_url),
+                );
+                let inserted = sqlx::query(
                         "INSERT INTO briefing_deliveries(subscription_id,user_id,period_key,subject,
                            body,ai_summary,site_ids)
                          SELECT $1,$2,$3,$4,$5,$6,$7 FROM briefing_subscriptions
@@ -590,7 +642,8 @@ pub async fn enqueue_briefings(
                     .bind(summary.is_some()).bind(&sites).bind(version)
                     .execute(pool)
                     .await?;
-            queued += inserted.rows_affected();
+                queued += inserted.rows_affected();
+            }
         }
         let day = b::weekday_from_iso(weekday).unwrap_or(Weekday::Mon);
         sqlx::query(
@@ -675,7 +728,7 @@ pub async fn deliver_briefings(
             Ok(()) => {
                 summary.delivered += 1;
                 sqlx::query(
-                    "UPDATE briefing_deliveries SET status='delivered',attempts=$2,delivered_at=$3,
+                    "UPDATE briefing_deliveries SET status='delivered',body='',attempts=$2,delivered_at=$3,
                        locked_until=NULL,last_error=NULL WHERE id=$1 AND locked_until=$4",
                 )
                 .bind(id)
@@ -704,6 +757,7 @@ pub async fn deliver_briefings(
                 };
                 sqlx::query(
                     "UPDATE briefing_deliveries SET status=$2,attempts=$3,last_error=$4,
+                       body=CASE WHEN $2='cancelled' THEN '' ELSE body END,
                        next_attempt_at=$5,locked_until=NULL WHERE id=$1 AND locked_until=$6",
                 )
                 .bind(id)

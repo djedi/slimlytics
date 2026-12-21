@@ -224,6 +224,14 @@ async fn briefings_schedule_preview_deliver_retry_and_unsubscribe() {
         .await
         .unwrap();
     assert_eq!(summary.delivered, 1, "{summary:?}");
+    let cleared: bool = sqlx::query_scalar(
+        "SELECT body='' FROM briefing_deliveries WHERE user_id=$1 AND status='delivered'",
+    )
+    .bind(alice_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert!(cleared);
     {
         let sent = mailer.sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
@@ -435,6 +443,58 @@ async fn briefings_schedule_preview_deliver_retry_and_unsubscribe() {
     let data = sink.await.unwrap();
     assert!(data.contains(&format!("RCPT TO:<{alice_email}>")), "{data}");
     assert!(data.contains("List-Unsubscribe-Post: List-Unsubscribe=One-Click"));
+}
+
+#[tokio::test]
+#[ignore = "requires disposable TEST_DATABASE_URL"]
+async fn cross_zone_coverage() {
+    let pool = PgPoolOptions::new()
+        .connect(&std::env::var("TEST_DATABASE_URL").unwrap())
+        .await
+        .unwrap();
+    sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+    let state = AppState::new(pool.clone(), random_secret(), random_secret().into_bytes())
+        .with_briefing_features(true, false);
+    let router = app(state.clone());
+    let (token, user, _) = register(&router).await;
+    let (site, _) = create_site(&router, &token).await;
+    let site = site.parse::<uuid::Uuid>().unwrap();
+    sqlx::query("UPDATE sites SET timezone='America/Los_Angeles' WHERE id=$1")
+        .bind(site)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO events(site_id,occurred_at,visitor_id,session_id,event_name,url,path,traffic_class) SELECT $1, '2026-03-07 08:00Z'::timestamptz + n * interval '1 minute','same','session','pageview','https://example.test/','/','human' FROM unnest(ARRAY[-1,1]) n").bind(site).execute(&pool).await.unwrap();
+    seed_history(&pool, &site.to_string(), "2026-03-09".parse().unwrap()).await;
+    sqlx::query("INSERT INTO briefing_subscriptions(user_id,cadence,enabled,send_hour,next_run_at) VALUES ($1,'daily',true,7,'2026-03-08 07:00Z'),($1,'weekly',true,7,'2026-03-09 07:00Z')").bind(user).execute(&pool).await.unwrap();
+    for date in ["2026-03-08T07:00:00Z", "2026-03-09T07:00:00Z"] {
+        enqueue_briefings(&state, &FakeSummarizer::default(), date.parse().unwrap())
+            .await
+            .unwrap();
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT period_key,body FROM briefing_deliveries WHERE user_id=$1 ORDER BY period_key",
+    )
+    .bind(user)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let keys: Vec<_> = rows.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(
+        keys,
+        [
+            "daily:2026-03-06",
+            "daily:2026-03-07",
+            "daily:2026-03-08",
+            "weekly:2026-03-08"
+        ]
+    );
+    assert!(rows.last().unwrap().1.contains("Visitors: 1 ("));
+    sqlx::query("DELETE FROM users WHERE id=$1")
+        .bind(user)
+        .execute(&pool)
+        .await
+        .unwrap();
 }
 
 async fn mail_sink() -> (u16, tokio::task::JoinHandle<String>) {
