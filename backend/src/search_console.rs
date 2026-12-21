@@ -220,6 +220,10 @@ pub fn integration_status(
     }
 }
 
+pub use crate::search_landings::{
+    landing_path, search_landings, LandingInputs, LandingThresholds, OrganicLanding, QueryPage,
+};
+
 /// Which search engine a set of cached rows came from. Engines are analysed separately and never
 /// summed: their positions, CTRs and reporting buckets are not comparable.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
@@ -295,14 +299,18 @@ pub fn previous_period(from: NaiveDate, to: NaiveDate) -> (NaiveDate, NaiveDate)
     (from - Duration::days(days), from - Duration::days(1))
 }
 
+/// The benchmark CTR for positions 1–20 that [`expected_ctr`] interpolates; reports return it so
+/// every estimate's assumption is visible.
+pub const CTR_CURVE: [f64; 20] = [
+    0.28, 0.155, 0.10, 0.07, 0.05, 0.04, 0.03, 0.025, 0.02, 0.018, 0.012, 0.011, 0.010, 0.009,
+    0.008, 0.007, 0.0065, 0.006, 0.0055, 0.005,
+];
+
 /// Typical organic click-through rate at a position (positions 1–20, linearly interpolated;
 /// deeper positions use the position-20 rate). A benchmark curve, not a promise: it ranks how far
 /// a query's CTR is below what its position usually earns.
 pub fn expected_ctr(position: f64) -> f64 {
-    const CURVE: [f64; 20] = [
-        0.28, 0.155, 0.10, 0.07, 0.05, 0.04, 0.03, 0.025, 0.02, 0.018, 0.012, 0.011, 0.010, 0.009,
-        0.008, 0.007, 0.0065, 0.006, 0.0055, 0.005,
-    ];
+    const CURVE: [f64; 20] = CTR_CURVE;
     let position = position.clamp(1.0, CURVE.len() as f64);
     let index = position.floor() as usize - 1;
     let Some(next) = CURVE.get(index + 1) else {
@@ -340,7 +348,7 @@ fn rate(total: Option<f64>, days: usize) -> Option<f64> {
     total.filter(|_| days > 0).map(|total| total / days as f64)
 }
 
-fn check(reason: Option<&str>) -> Value {
+pub(crate) fn check(reason: Option<&str>) -> Value {
     match reason {
         None => json!({"evaluated": true}),
         Some(reason) => json!({"evaluated": false, "reason": reason}),

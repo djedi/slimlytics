@@ -50,3 +50,46 @@ impressions) and capped at 25.
 - The expected-CTR curve is a generic benchmark, used for ranking, not a forecast.
 - Comparisons need history: the scheduled sync keeps a rolling 28 days, so a newly connected site
   shows comparisons as withheld until the previous period has accumulated or been synced.
+
+## Competing pages, weak landings and valuable search landings
+
+API: `GET /api/sites/{id}/reports/search-landings?from=YYYY-MM-DD&to=YYYY-MM-DD` (any site member;
+up to a 367-day period; non-members get 404, anonymous callers 401). Shown under the SEO
+opportunities panel in the Search Console view (`/app/{site}/search`). Logic: `search_landings`
+in `backend/src/search_landings.rs`; SQL: `ORGANIC_LANDINGS_SQL`, `DAILY_CONVERSIONS_SQL`,
+`SEARCH_QUERY_PAGES_SQL` and `SEARCH_PAGE_DAILY_CLICKS_SQL` in `backend/src/report_query.rs`.
+
+| Finding | Rule |
+| --- | --- |
+| Competing pages | Query with ≥ 100 impressions (all pages) where ≥ 2 pages each hold ≥ 10% of its impressions. `primaryPage` is the competitor with the best position. |
+| Weak landing match | Query–page pair with ≥ 100 ranked impressions, position ≤ 20, and CTR below 50% of the benchmark CTR for its position. `queryTermsInPath: false` (no query word of 3+ characters in the URL path) is added as a second, informational reason. |
+| Valuable landing | Path whose Organic Search landing sessions number ≥ 30 with ≥ 5 converting sessions and a conversion rate above the organic baseline (`baselineConversionRate`, over all organic landing sessions). |
+| Correlation | Page with ≥ 20 search clicks, over ≥ 14 synced days with ≥ 5 site goal completions: Pearson coefficient of daily page clicks against daily site goal completions. |
+
+**Estimates are transparent.** Every `estimate` carries `incrementalClicks`, `assumedPosition`,
+`assumedCtr` and a plain-language `method`, and `assumptions.ctrCurve` returns the benchmark
+curve. Competing: impressions × CTR(best competitor's position) − current clicks (floored at 0).
+Weak landing: impressions × (benchmark CTR − current CTR). They rank work; they are not forecasts.
+
+**Attribution vs. correlation.** `valuableLandings` (`attribution: "sameSessionGoalCompletion"`)
+counts a conversion only when a human session's first page view in the period came from Organic
+Search (the same channel rules as reports), landed on that path, and the same cookieless session
+completed a goal afterwards. `correlations` (`kind: "aggregateCorrelation"`) only describe
+co-movement across days and are never added to attributed conversions; the UI shows them in a
+separate table labelled as such.
+
+**Sparse results are suppressed.** The organic baseline also requires 30 sessions and 5 converting
+sessions. Search totals per path and individual top queries each require 100 impressions. Query
+strings and fragments are removed before grouping competing URLs. Landing pages under the session or conversion floor, and pages
+too sparse to correlate, are counted in `suppressed` but never returned, so small numbers cannot
+single out visitors. Checks that could not run report `evaluated: false` with `notConnected`,
+`noData`, `noOrganicLandings`, `insufficientDays` or `insufficientConversions`.
+
+**Privacy.** Search page URLs pass through the same redaction as tracked URLs, are shown without
+query strings or fragments, and credential-bearing or non-HTTP(S) URLs are dropped. Only aggregate
+counts leave the database; no visitor or session identifiers are returned.
+
+Limitations: Google only (Bing has no query–page pairs); search clicks per landing path come from
+query–page rows and exclude anonymised queries; Search Console dates are Pacific-time days while
+conversions use the site timezone, so day-level correlations can be offset by hours; landings
+match by path, ignoring host, so multi-host properties merge identical paths.

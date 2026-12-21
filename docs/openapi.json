@@ -4901,6 +4901,26 @@
         }
       }
     },
+    "/api/sites/{siteId}/reports/search-landings": {
+      "get": {
+        "tags": ["Reporting"],
+        "summary": "Find competing pages, weak landing matches and valuable organic landings",
+        "description": "Joins cached Google Search Console query/page rows with the site's own cookieless sessions. competingPages and weakLandings carry click estimates with their assumed position, CTR and method. valuableLandings counts only Organic Search landing sessions that completed a goal in the same session; correlations compare daily page search clicks with daily site goal completions and are never attribution. Pages under the session/conversion floors are counted in suppressed and not returned. See docs/SEO_OPPORTUNITIES.md.",
+        "operationId": "getSearchLandings",
+        "parameters": [
+          {"$ref": "#/components/parameters/SiteId"},
+          {"$ref": "#/components/parameters/FromDate"},
+          {"$ref": "#/components/parameters/ToDate"}
+        ],
+        "responses": {
+          "200": {"description": "from, to, connected, thresholds, assumptions, baselineConversionRate, checks, suppressed, competingPages, weakLandings, valuableLandings and correlations"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
     "/api/integrations/search-console/callback": {
       "get": {
         "tags": ["Reporting"],

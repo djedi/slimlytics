@@ -71,6 +71,7 @@
     type SearchConsoleRow,
     type SearchConsoleStatus,
     type SeoOpportunitiesReport,
+    type SearchLandingsReport,
     type BillingStatus,
     type Site,
     type Visitor
@@ -133,6 +134,7 @@
   import SearchConsoleView from '#lib/components/SearchConsoleView.svelte';
   import BingWebmasterView from '#lib/components/BingWebmasterView.svelte';
   import SeoOpportunities from '#lib/components/SeoOpportunities.svelte';
+  import SearchLandings from '#lib/components/SearchLandings.svelte';
   import type { IconDimension } from '#lib/components/DimensionIcon.svelte';
   import SiteIcon from '#lib/components/SiteIcon.svelte';
   import SiteIconSettingsCard from '#lib/components/SiteIconSettings.svelte';
@@ -295,9 +297,15 @@
     if (!valid()) return;
     const key = seoKey;
     seoResult = undefined;
+    landingsResult = undefined;
+    const landings = view === 'search' ? api.searchLandings(id, period).catch(() => null) : Promise.resolve(null);
     const report = await api.seoOpportunities(id, period).catch(() => null);
     if (valid() && key === seoKey) seoResult = { key, report };
+    const landingReport = await landings;
+    if (valid() && key === seoKey) landingsResult = { key, report: landingReport };
   }
+  let landingsResult = $state<{ key: string; report: SearchLandingsReport | null }>();
+  const landingsReport = $derived(landingsResult?.key === seoKey ? landingsResult.report : undefined);
   const bingReports = $derived((site && bingReportsByKey[`${site.id}:${range.period}`]) || emptyBingReports());
   let bingApiKey = $state('');
   // Sites with a connect or disconnect in flight; their controls stay disabled until it ends, even
@@ -2064,6 +2072,7 @@
         {#if searchConsole?.connected && searchConsole.propertyUrl}
           {@const seo = seoReport?.sources.find((row) => row.source === 'google')}
           {#if seo?.connected}<SeoOpportunities report={seo} />{:else if seoReport === null}<p>SEO opportunities unavailable.</p>{/if}
+          {#if landingsReport}<SearchLandings report={landingsReport} />{:else if landingsReport === null}<p>Landing page analysis unavailable.</p>{/if}
         {/if}
       {:else if view === 'bing'}
         <BingWebmasterView
