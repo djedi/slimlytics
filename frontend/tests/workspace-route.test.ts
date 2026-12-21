@@ -12,6 +12,7 @@ vi.mock('$app/env/public', () => ({ PUBLIC_API_BASE_URL: '/api', PUBLIC_DEMO_MOD
 
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   localStorage.clear();
@@ -76,6 +77,8 @@ it('ignores a late failure after navigating 28 → 7 → 28 days', async () => {
 });
 
 it('compares sites in a table with revenue per currency, remembering the layout', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2026-12-01T23:59:00Z'));
   vi.stubGlobal('ResizeObserver', class { observe() {} unobserve() {} disconnect() {} });
   localStorage.setItem('slimlytics_token', `fixture.${btoa(JSON.stringify({ sub: crypto.randomUUID() }))}.test`);
   const ids = [crypto.randomUUID(), crypto.randomUUID()];
@@ -84,7 +87,7 @@ it('compares sites in a table with revenue per currency, remembering the layout'
   vi.stubGlobal('fetch', async (url: string) => {
     if (url.endsWith('/portfolio')) return Response.json({ favorites: [], groups: [] });
     if (url.includes('/sites/summary?'))
-      return Response.json([summary(ids[0], 40, 50, [{ currency: 'EUR', current: 12, previous: 4 }]), summary(ids[1], 20, 10, [])]);
+      return Response.json([summary(ids[0], 40, 50, [{ currency: 'EUR', current: url.includes('to=2026-12-02') ? 17 : 12, previous: 4 }]), summary(ids[1], 20, 10, [])]);
     if (url.includes('/overview?')) {
       const metric = { current: 41, previous: 50 };
       return Response.json({ visitors: metric, sessions: metric, views: metric, events: metric, currentOnline: 0, trend: [] });
@@ -107,7 +110,13 @@ it('compares sites in a table with revenue per currency, remembering the layout'
   const returned = await screen.findByRole('table', { name: /Site comparison/ });
   expect(returned).toHaveTextContent('41');
   expect(returned.querySelector('tfoot')).toHaveTextContent('€12.00');
+  vi.setSystemTime(new Date('2026-12-02T00:01:00Z'));
+  url.pathname = `/app/${ids[0]}`;
+  await screen.findAllByText('41');
+  url.pathname = '/app';
+  const tomorrow = await screen.findByRole('table', { name: /Site comparison/ });
+  expect(tomorrow.querySelector('tfoot')).toHaveTextContent('€17.00');
   await fireEvent.click(screen.getByRole('button', { name: 'Hide revenue' }));
-  expect(screen.getByRole('table', { name: /Site comparison/ })).not.toHaveTextContent('€12.00');
+  expect(screen.getByRole('table', { name: /Site comparison/ })).not.toHaveTextContent('€17.00');
   expect(localStorage.getItem('slimlytics_portfolio_revenue')).toBe('hidden');
 });

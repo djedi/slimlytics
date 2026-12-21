@@ -481,7 +481,13 @@
       // A site load still in flight no longer owns the spinner or the error banner.
       viewLoads++;
       latestViewWindow = '';
-      if (sitesRange !== dataKey(range) && !sessionExpired) await loadSites();
+      const rolledOver = sites.some((item) => {
+        const cached = item.overview?.summaryDates;
+        if (!cached) return false;
+        const span = dates(range.period, item.timezone);
+        return cached.from !== span.from || cached.to !== span.to;
+      });
+      if ((sitesRange !== dataKey(range) || rolledOver) && !sessionExpired) await loadSites();
       else loading = false;
       return;
     }
@@ -864,14 +870,14 @@
       excluded = nextExcluded;
       topPages = (demo ? demoReport('pages') : pages).slice(0, 5);
       topReferrers = (demo ? demoReport('referrers') : referrers).slice(0, 5);
-      // Single-site overviews omit revenue. Retain it only for the same range and traffic view.
-      sites = sites.map((item) =>
-        item.id === id
-          ? { ...item, overview: { ...nextOverview, revenue: loaded.range === sitesRange ? item.overview?.revenue : undefined } }
-          : item
-      );
-      // That entry now holds this range; the workspace cache no longer has one consistent range.
-      if (dataKey(range) !== sitesRange) sitesRange = null;
+      // A rolling preset can keep its key across local midnight. Never mix two windows.
+      const cached = sites.find((item) => item.id === id)?.overview;
+      const summaryDates = cached?.summaryDates;
+      if (loaded.range !== sitesRange || summaryDates?.from !== span.from || summaryDates.to !== span.to) {
+        sitesRange = null;
+      }
+      const updated = sitesRange === null ? nextOverview : { ...nextOverview, summaryDates, revenue: cached?.revenue };
+      sites = sites.map((item) => item.id === id ? { ...item, overview: updated } : item);
     } else if (view === 'insights') {
       // Load sections independently so one failing query cannot blank the whole page.
       const id = site.id;
