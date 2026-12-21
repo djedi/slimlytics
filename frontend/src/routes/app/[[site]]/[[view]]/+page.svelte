@@ -72,6 +72,8 @@
     type SearchConsoleStatus,
     type SeoOpportunitiesReport,
     type SearchLandingsReport,
+    type SeoTask,
+    type SeoTaskAction,
     type BillingStatus,
     type Site,
     type Visitor
@@ -135,6 +137,8 @@
   import BingWebmasterView from '#lib/components/BingWebmasterView.svelte';
   import SeoOpportunities from '#lib/components/SeoOpportunities.svelte';
   import SearchLandings from '#lib/components/SearchLandings.svelte';
+  import SeoTasks from '#lib/components/SeoTasks.svelte';
+  import { SeoTaskLoadGenerations } from '#lib/seo-task-loads.ts';
   import type { IconDimension } from '#lib/components/DimensionIcon.svelte';
   import SiteIcon from '#lib/components/SiteIcon.svelte';
   import SiteIconSettingsCard from '#lib/components/SiteIconSettings.svelte';
@@ -299,10 +303,31 @@
     seoResult = undefined;
     landingsResult = undefined;
     const landings = view === 'search' ? api.searchLandings(id, period).catch(() => null) : Promise.resolve(null);
+    void loadSeoTasks(id);
     const report = await api.seoOpportunities(id, period).catch(() => null);
     if (valid() && key === seoKey) seoResult = { key, report };
     const landingReport = await landings;
     if (valid() && key === seoKey) landingsResult = { key, report: landingReport };
+  }
+  // Persisted SEO tasks per site (both engines); null when they could not be loaded.
+  let seoTasksBySite = $state<Record<string, SeoTask[] | null>>({});
+  let seoEditable = $state<Record<string, boolean>>({});
+  // A background SEO load can overlap an explicit refresh or task action. Per-site generations
+  // ensure only the newest request may replace the list that controls just changed.
+  const seoTaskLoads = new SeoTaskLoadGenerations();
+  async function loadSeoTasks(id: string, generation = seoTaskLoads.begin(id)) {
+    const list = await api.seoTasks(id).catch(() => null);
+    if (!seoTaskLoads.isCurrent(id, generation)) return;
+    seoEditable = { ...seoEditable, [id]: list?.canEdit === true };
+    seoTasksBySite = { ...seoTasksBySite, [id]: list?.tasks ?? null };
+  }
+  async function refreshSeoTasks(id: string) {
+    const generation = await seoTaskLoads.mutate(id, () => api.refreshSeoTasks(id, range.period));
+    await loadSeoTasks(id, generation);
+  }
+  async function updateSeoTask(id: string, task: SeoTask, update: { action: SeoTaskAction; days?: number; note?: string }) {
+    const generation = await seoTaskLoads.mutate(id, () => api.updateSeoTask(id, task.id, update));
+    await loadSeoTasks(id, generation);
   }
   let landingsResult = $state<{ key: string; report: SearchLandingsReport | null }>();
   const landingsReport = $derived(landingsResult?.key === seoKey ? landingsResult.report : undefined);
@@ -1657,6 +1682,21 @@
   );
 </script>
 
+{#snippet seoTaskPanel(id: string, source: 'google' | 'bing')}
+  {@const tasks = seoTasksBySite[id]}
+  {#if tasks}
+    <SeoTasks
+      tasks={tasks.filter((task) => task.source === source)}
+      canEdit={seoEditable[id] === true}
+      onrefresh={() => refreshSeoTasks(id)}
+      onaction={(task, update) => updateSeoTask(id, task, update)}
+      loadDetail={(task) => api.seoTask(id, task.id)}
+    />
+  {:else if tasks === null}
+    <p>SEO tasks unavailable.</p>
+  {/if}
+{/snippet}
+
 <svelte:head>
   <title
     >{site
@@ -2073,6 +2113,7 @@
           {@const seo = seoReport?.sources.find((row) => row.source === 'google')}
           {#if seo?.connected}<SeoOpportunities report={seo} />{:else if seoReport === null}<p>SEO opportunities unavailable.</p>{/if}
           {#if landingsReport}<SearchLandings report={landingsReport} />{:else if landingsReport === null}<p>Landing page analysis unavailable.</p>{/if}
+          {@render seoTaskPanel(site.id, 'google')}
         {/if}
       {:else if view === 'bing'}
         <BingWebmasterView
@@ -2085,6 +2126,7 @@
         {#if bing?.connected && bing.siteUrl}
           {@const seo = seoReport?.sources.find((row) => row.source === 'bing')}
           {#if seo?.connected}<SeoOpportunities report={seo} />{:else if seoReport === null}<p>SEO opportunities unavailable.</p>{/if}
+          {@render seoTaskPanel(site.id, 'bing')}
         {/if}
       {:else if view === 'visitors'}
         <section class="panel">

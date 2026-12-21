@@ -8,6 +8,8 @@ mod billing_routes;
 mod mcp_oauth;
 #[path = "app/portfolio.rs"]
 mod portfolio_routes;
+#[path = "app/seo_tasks.rs"]
+mod seo_task_routes;
 #[path = "tracking_setup.rs"]
 mod tracking_setup;
 use crate::{
@@ -547,6 +549,7 @@ pub fn app(state: AppState) -> Router {
         .merge(account_security::routes())
         .merge(admin_routes::routes())
         .merge(portfolio_routes::routes())
+        .merge(seo_task_routes::routes())
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/api/openapi.json", get(openapi_document))
@@ -4820,6 +4823,21 @@ async fn search_landings_report(
     Query(q): Query<RangeQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require_site(&s.pool, u, site, false).await?;
+    Ok(Json(search_landings_value(&s, site, q.from, q.to).await?))
+}
+
+async fn search_landings_value(
+    s: &AppState,
+    site: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Value, ApiError> {
+    let q = RangeQuery {
+        from,
+        to,
+        compare: Default::default(),
+        traffic: Default::default(),
+    };
     if q.to < q.from || (q.to - q.from).num_days() > SEO_MAX_DAYS {
         return Err(ApiError::BadRequest("invalid date range".into()));
     }
@@ -4906,7 +4924,7 @@ async fn search_landings_report(
             .into_iter()
             .collect();
 
-    Ok(Json(search_landings(
+    Ok(search_landings(
         &LandingInputs {
             connected,
             pairs: &pairs,
@@ -4918,7 +4936,7 @@ async fn search_landings_report(
         q.from,
         q.to,
         &LandingThresholds::default(),
-    )))
+    ))
 }
 
 /// SEO quick wins, rising queries, sustained decay and inactive pages from the cached Search
@@ -4930,6 +4948,21 @@ async fn seo_opportunities_report(
     Query(q): Query<RangeQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require_site(&s.pool, u, site, false).await?;
+    Ok(Json(seo_opportunities_value(&s, site, q.from, q.to).await?))
+}
+
+async fn seo_opportunities_value(
+    s: &AppState,
+    site: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Value, ApiError> {
+    let q = RangeQuery {
+        from,
+        to,
+        compare: Default::default(),
+        traffic: Default::default(),
+    };
     if q.to < q.from || (q.to - q.from).num_days() > SEO_MAX_DAYS {
         return Err(ApiError::BadRequest("invalid date range".into()));
     }
@@ -5039,7 +5072,7 @@ async fn seo_opportunities_report(
             )
             .collect::<Vec<_>>()
     };
-    Ok(Json(json!({
+    Ok(json!({
         "from": q.from,
         "to": q.to,
         "previousFrom": previous_from,
@@ -5051,7 +5084,7 @@ async fn seo_opportunities_report(
             seo_opportunities(SeoSource::Bing, bing_connected, &metrics(bing_rows),
                               &bing_days, q.from, q.to, &thresholds),
         ],
-    })))
+    }))
 }
 
 fn porkbun_config(state: &AppState) -> Result<&PorkbunConfig, ApiError> {

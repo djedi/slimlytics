@@ -94,3 +94,72 @@ Limitations: Google only (Bing has no query–page pairs); search clicks per lan
 query–page rows and exclude anonymised queries. Correlations use Pacific days (America/Los_Angeles)
 for both clicks and goals. Session attribution uses the site's timezone. Landings
 match by path, ignoring host, so multi-host properties merge identical paths.
+
+## SEO tasks
+
+The Search Console and Bing views show an **SEO tasks** panel under the reports. Tasks turn the
+findings above into a tracked, prioritised list. Logic: `backend/src/seo_tasks.rs`; routes:
+`backend/src/app/seo_tasks.rs`; storage: migrations 0036 and 0037; UI:
+`frontend/src/lib/components/SeoTasks.svelte`.
+
+| Endpoint | Who |
+| --- | --- |
+| `GET /api/sites/{id}/seo-tasks[?status=open\|snoozed\|dismissed\|completed\|all]` | any member |
+| `POST /api/sites/{id}/seo-tasks/refresh?from=…&to=…` | owners/editors (viewers 403) |
+| `GET /api/sites/{id}/seo-tasks/{taskId}` (history + follow-up) | any member |
+| `PATCH /api/sites/{id}/seo-tasks/{taskId}` `{"action": "snooze"\|"dismiss"\|"complete"\|"reopen", "days"?: 1–365, "note"?: ≤500 chars}` | owners/editors |
+
+Non-members get 404 and anonymous callers 401; a task id from another site is 404.
+API tokens require `analytics:read` to read and `analytics:write` to change tasks. The list
+returns `canEdit` for the member's role. Viewers see history but no editing controls.
+
+**Creating tasks.** *Update from findings* (or `refresh`) runs both reports for the selected period
+and turns every quick win, rising query, sustained decay, inactive page, competing-pages query and
+weak landing match into a task with its supporting queries/pages, the finding as evidence and a
+recommended action. Nothing is created automatically in the background.
+
+**Priority.** Tasks are ranked by `potentialClicks`, a benchmark estimate from the report:
+quick win `potentialClicks`; rising query impressions × benchmark CTR at its position − clicks;
+decay clicks lost per day × covered days; inactive page previous-period clicks; competing pages
+and weak landings their `estimate.incrementalClicks`. Negative values are floored at 0. Estimates
+rank work; they are not forecasts.
+
+**Deduplication and history.** A task is identified by engine, kind and its subject normalised
+(query case and whitespace, URL host case and trailing slash; path case is preserved). The same finding in a later period updates the task's
+evidence and priority and counts another `occurrence` when the end date advances. Older periods
+cannot replace newer evidence; refreshing the same period again changes
+nothing in history. Every change is logged in `seo_task_events` (`created`, `detected`,
+`recurred`, `snoozed`, `dismissed`, `completed`, `reopened`, with optional notes).
+
+**Statuses.** Snoozed tasks return to *open* on their snooze date. Dismissed tasks stay dismissed
+when found again. A completed task stays completed unless the finding appears in a period that
+starts after its completion date, which reopens it with a `recurred` event even if the end date
+is unchanged. Only advancing the end date increments the occurrence count.
+
+**Follow-up comparison.** Completing a task stores the subject's clicks, impressions and position
+for the 28 days before completion. The detail view compares them, per covered day, with up to 28
+days after completion. With a usable baseline, `pending` means the 28-day after window is still
+in progress. Either full window below 80% subject coverage yields `insufficientData`, not a
+change estimate. Later syncs can still fill gaps in the after window. Google coverage counts
+dates reporting the exact subject. Bing coverage
+is approximate: daily site coverage is capped at seven days per distinct window-relative week
+with a matching query or page bucket. Buckets are assigned by start date, not prorated.
+While completed, the task keeps its original subject and supporting selectors even when a
+normalised variant supplies newer evidence and priority. Unreported totals are null, not zero.
+The comparison is
+`interpretation: "observational"`: the UI and API say explicitly that demand, seasonality and
+ranking updates also move these numbers and that it does not show the action caused a change.
+
+**Privacy.** Tasks hold only aggregate search metrics and page URLs already stripped of query
+strings and fragments; no visitor data. History records which user acted but the API returns no
+user identifiers. Notes are visible to site members; do not enter sensitive information.
+Disconnecting an engine or switching properties clears its tasks and history. Reconnecting Bing
+also clears its tasks because it creates a new connection identity.
+
+Open Follow-up once the 28-day window has synced. The first measured comparison is saved for
+that completion, so later cache pruning cannot change it. Repeating `complete` on a completed
+task leaves the date, comparison and history unchanged. Reopen to start a new completion.
+Until that first measurement, the after window depends on cached rows (scheduled sync covers
+a rolling 28 days). Snooze dates and "today" use UTC;
+query subjects match exactly, so a query with different casing on the engine side is a separate
+row in the comparison.

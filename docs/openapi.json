@@ -4901,6 +4901,94 @@
         }
       }
     },
+    "/api/sites/{siteId}/seo-tasks": {
+      "get": {
+        "tags": ["Reporting"],
+        "summary": "List SEO tasks",
+        "description": "Persisted, deduplicated tasks created from SEO opportunities and search landings findings. Any site member. Sorted open, snoozed, done, dismissed, then by potential clicks.",
+        "operationId": "listSeoTasks",
+        "parameters": [
+          {"$ref": "#/components/parameters/SiteId"},
+          {"name": "status", "in": "query", "required": false, "schema": {"type": "string", "enum": ["all", "open", "snoozed", "dismissed", "completed"]}}
+        ],
+        "responses": {
+          "200": {"description": "canEdit and tasks: id, source, kind, subject, status, snoozedUntil, potentialClicks, recommendedAction, supportingQueries, supportingPages, evidence, occurrences, firstPeriodTo, lastPeriodFrom, lastPeriodTo, completedAt, createdAt, updatedAt"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/sites/{siteId}/seo-tasks/refresh": {
+      "post": {
+        "tags": ["Reporting"],
+        "summary": "Update SEO tasks from current findings",
+        "description": "Runs the SEO opportunities and search landings reports for the period and upserts each finding as a task, deduplicated by engine, kind and normalised subject. Dismissed and snoozed tasks keep their status; a completed task reopens only if found in a period starting after its completion. Owners and editors only.",
+        "operationId": "refreshSeoTasks",
+        "parameters": [
+          {"$ref": "#/components/parameters/SiteId"},
+          {"$ref": "#/components/parameters/FromDate"},
+          {"$ref": "#/components/parameters/ToDate"}
+        ],
+        "responses": {
+          "200": {"description": "from, to, detected (findings this run) and tasks"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
+    "/api/sites/{siteId}/seo-tasks/{taskId}": {
+      "get": {
+        "tags": ["Reporting"],
+        "summary": "Get an SEO task with history and follow-up",
+        "description": "The task, its history (created, detected, recurred, snoozed, dismissed, completed, reopened, with notes) and, for completed tasks, an observational before/after comparison of the subject's search metrics (28 days each side, per covered day). The comparison never attributes cause. Any site member.",
+        "operationId": "getSeoTask",
+        "parameters": [
+          {"$ref": "#/components/parameters/SiteId"},
+          {"name": "taskId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "responses": {
+          "200": {"description": "Task fields plus history and followUp (null unless completed)"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      },
+      "patch": {
+        "tags": ["Reporting"],
+        "summary": "Snooze, dismiss, complete or reopen an SEO task",
+        "operationId": "updateSeoTask",
+        "parameters": [
+          {"$ref": "#/components/parameters/SiteId"},
+          {"name": "taskId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["action"],
+            "properties": {
+              "action": {"type": "string", "enum": ["snooze", "dismiss", "complete", "reopen"]},
+              "days": {"type": "integer", "minimum": 1, "maximum": 365, "description": "Required for snooze"},
+              "note": {"type": "string", "maxLength": 500}
+            }
+          }}}
+        },
+        "responses": {
+          "200": {"description": "The updated task"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
     "/api/sites/{siteId}/reports/search-landings": {
       "get": {
         "tags": ["Reporting"],

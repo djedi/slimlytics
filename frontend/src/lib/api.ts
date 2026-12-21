@@ -256,6 +256,32 @@ export interface SeoSourceReport {
 export interface SeoOpportunitiesReport {
   from: string; to: string; previousFrom: string; previousTo: string; thresholds: SeoThresholds; sources: SeoSourceReport[];
 }
+export type SeoTaskKind = 'quickWin' | 'risingQuery' | 'decayingPage' | 'inactivePage' | 'competingPages' | 'weakLanding';
+export type SeoTaskStatus = 'open' | 'snoozed' | 'dismissed' | 'completed';
+export type SeoTaskAction = 'snooze' | 'dismiss' | 'complete' | 'reopen';
+export interface SeoTask {
+  id: string; source: 'google' | 'bing'; kind: SeoTaskKind; subject: string; status: SeoTaskStatus;
+  snoozedUntil: string | null; potentialClicks: number; recommendedAction: string;
+  supportingQueries: string[]; supportingPages: string[]; evidence: Record<string, unknown>;
+  occurrences: number; firstPeriodTo: string; lastPeriodFrom: string; lastPeriodTo: string;
+  completedAt: string | null; createdAt: string; updatedAt: string;
+}
+export interface SeoTaskWindow {
+  from: string; to: string; days: number; coveredDays: number; clicks: number | null; impressions: number | null;
+  clicksPerDay: number | null; impressionsPerDay: number | null; ctr: number | null; position: number | null;
+}
+export interface SeoTaskFollowUp {
+  status: 'measured' | 'pending' | 'insufficientData'; windowDays: number; minCoverage: number;
+  before: SeoTaskWindow; after: SeoTaskWindow;
+  change: { clicksPerDay: number; clicksPerDayRatio: number | null; impressionsPerDay: number; position: number | null } | null;
+  interpretation: 'observational'; note: string;
+}
+export interface SeoTaskEvent {
+  action: 'created' | 'detected' | 'recurred' | 'snoozed' | 'dismissed' | 'completed' | 'reopened';
+  note: string | null; periodFrom: string | null; periodTo: string | null; potentialClicks: number | null; createdAt: string;
+}
+export interface SeoTaskDetail extends SeoTask { history: SeoTaskEvent[]; followUp: SeoTaskFollowUp | null }
+export interface SeoTaskList { tasks: SeoTask[]; canEdit?: boolean; from?: string; to?: string; detected?: number }
 export interface LandingCheck {
   evaluated: boolean;
   reason?: 'notConnected' | 'noData' | 'noOrganicLandings' | 'insufficientDays' | 'insufficientConversions';
@@ -724,6 +750,10 @@ export class ApiClient {
   syncBing(id: string) { return this.request<{ status: string; rows: number }>(`/sites/${id}/integrations/bing/sync`, { method: 'POST' }); }
   bingReport(id: string, dimension: BingDimension = 'query', period: Period = 28) { return this.request<BingRow[]>(`/sites/${id}/reports/bing?${dateQuery(period, this.zone(id))}&dimension=${dimension}`, {}, () => demoSearchConsole(dimension, periodDays(period)).map((row) => { const impressions = Math.round(row.impressions / 6); return { ...row, clicks: Math.round(row.clicks / 6), impressions, rankedImpressions: dimension === 'date' ? 0 : impressions }; })); }
   seoOpportunities(id: string, period: Period = 28) { return this.request<SeoOpportunitiesReport>(`/sites/${id}/reports/seo-opportunities?${dateQuery(period, this.zone(id))}`); }
+  seoTasks(id: string) { return this.request<SeoTaskList>(`/sites/${id}/seo-tasks`); }
+  refreshSeoTasks(id: string, period: Period = 28) { return this.request<SeoTaskList>(`/sites/${id}/seo-tasks/refresh?${dateQuery(period, this.zone(id))}`, { method: 'POST' }); }
+  seoTask(id: string, taskId: string) { return this.request<SeoTaskDetail>(`/sites/${id}/seo-tasks/${taskId}`); }
+  updateSeoTask(id: string, taskId: string, update: { action: SeoTaskAction; days?: number; note?: string }) { return this.request<SeoTask>(`/sites/${id}/seo-tasks/${taskId}`, { method: 'PATCH', body: JSON.stringify(update) }); }
   searchLandings(id: string, period: Period = 28) { return this.request<SearchLandingsReport>(`/sites/${id}/reports/search-landings?${dateQuery(period, this.zone(id))}`); }
   searchConsoleReport(id: string, dimension: SearchConsoleDimension = 'query', period: Period = 28) { return this.request<SearchConsoleRow[]>(`/sites/${id}/reports/search-console?${dateQuery(period, this.zone(id))}&dimension=${dimension}`, {}, () => demoSearchConsole(dimension, periodDays(period))); }
   reportSubscriptions(id: string) { return this.request<ReportSubscription[]>(`/sites/${id}/report-subscriptions`, {}, () => []); }

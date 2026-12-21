@@ -18,6 +18,7 @@ pub mod report_query;
 pub mod reporting;
 pub mod search_console;
 pub mod search_landings;
+pub mod seo_tasks;
 pub mod server_ingest;
 pub mod site_icon;
 pub mod traffic;
