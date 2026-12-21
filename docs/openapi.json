@@ -75,6 +75,84 @@
     }
   ],
   "paths": {
+    "/api/sites/{siteId}/alerts": {
+      "get": {
+        "tags": ["Sites"],
+        "summary": "List the caller's alert rules for a site (every kind, disabled until opted in)",
+        "operationId": "listAlertRules",
+        "parameters": [{"name": "siteId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "200": {"description": "Rules with their latest evaluation state", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/sites/{siteId}/alerts/{kind}": {
+      "put": {
+        "tags": ["Sites"],
+        "summary": "Create or update one of the caller's alert rules; webhooks need an owner or admin",
+        "operationId": "putAlertRule",
+        "parameters": [
+          {"name": "siteId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+          {"name": "kind", "in": "path", "required": true, "schema": {"type": "string", "enum": ["trafficSpike", "trafficDrop", "staleTracking", "firstVisitor", "firstConversion", "revenueMilestone", "botSpike", "rankingDrop", "googleAuthFailure", "bingAuthFailure", "newReferrer", "notFoundSpike"]}}
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "properties": {
+            "enabled": {"type": "boolean"},
+            "threshold": {"type": "number", "exclusiveMinimum": 0},
+            "cooldownMinutes": {"type": "integer", "minimum": 0, "maximum": 10080},
+            "channel": {"type": "string", "enum": ["inApp", "webhook"]},
+            "webhookUrl": {"type": "string", "format": "uri"}
+          }}}}
+        },
+        "responses": {
+          "200": {"description": "The saved rule; webhook rules include signingSecret", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/account/notifications": {
+      "get": {
+        "tags": ["Sites"],
+        "summary": "The caller's alert notifications with delivery status, newest first",
+        "operationId": "listNotifications",
+        "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 200}}],
+        "responses": {
+          "200": {"description": "Notifications and unread count", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"}
+        }
+      }
+    },
+    "/api/account/notifications/{notificationId}/retry": {
+      "post": {
+        "tags": ["Sites"],
+        "summary": "Requeue a notification that exhausted its delivery attempts",
+        "operationId": "retryNotification",
+        "parameters": [{"name": "notificationId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "200": {"description": "The requeued notification", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/account/notifications/{notificationId}/read": {
+      "post": {
+        "tags": ["Sites"],
+        "summary": "Mark a notification read",
+        "operationId": "readNotification",
+        "parameters": [{"name": "notificationId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "200": {"description": "The notification", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
     "/api/auth/refresh": {
       "post": {
         "tags": [

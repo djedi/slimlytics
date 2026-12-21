@@ -17,6 +17,7 @@
   import { describeUserAgent, formatDate, formatDateTime, suggestedPasskeyName } from '#lib/account.ts';
   import ConsoleBar from '#lib/components/account/ConsoleBar.svelte';
   import PlanCard from '#lib/components/billing/PlanCard.svelte';
+  import AlertSettings from '#lib/components/account/AlertSettings.svelte';
 
   const api = new ApiClient(PUBLIC_API_BASE_URL || '/api', fetch, false);
   api.onUnauthorized = () => {
@@ -34,6 +35,8 @@
   let passkeyName = $state('Passkey');
   let password = $state('');
   let porkbun = $state<PorkbunStatus | null>(null);
+  // Sites for the alert settings; loaded separately so a failure never hides the rest.
+  let alertSites = $state<{ id: string; name: string }[]>([]);
   let porkbunKey = $state('');
   let porkbunSecret = $state('');
   // Hosted-plan billing; stays { enabled: false } on self-hosted installs.
@@ -80,6 +83,10 @@
           document.getElementById('plan')?.scrollIntoView();
         }
       },
+      () => {}
+    );
+    void api.sites().then(
+      (sites) => (alertSites = sites.map((site) => ({ id: site.id, name: site.name }))),
       () => {}
     );
     try {
@@ -309,6 +316,10 @@
         </form>
         {/if}
       </section>
+    {/if}
+
+    {#if account}
+      <AlertSettings {api} sites={alertSites} />
     {/if}
 
     <section class="console-card" aria-labelledby="devices-title">

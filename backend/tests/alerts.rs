@@ -1,0 +1,636 @@
+use axum::{
+    body::{to_bytes, Body},
+    http::{header, Request, StatusCode},
+    Router,
+};
+use chrono::{DateTime, Duration, Utc};
+use serde_json::{json, Value};
+use slimlytics_backend::{
+    alerts::{deliver_due, evaluate_alerts, Sender, MAX_ATTEMPTS},
+    app, AppState,
+};
+use sqlx::{postgres::PgPoolOptions, PgPool};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Mutex,
+};
+use tower::ServiceExt;
+use uuid::Uuid;
+
+/// Records webhook deliveries instead of sending them; fails while `fail` is set.
+#[derive(Default)]
+struct FakeSender {
+    fail: AtomicBool,
+    sent: Mutex<Vec<(String, Value, String)>>,
+}
+
+impl Sender for FakeSender {
+    async fn send(&self, url: &str, payload: &Value, secret: &str) -> Result<(), String> {
+        if self.fail.load(Ordering::SeqCst) {
+            return Err("webhook returned HTTP 503".into());
+        }
+        self.sent
+            .lock()
+            .unwrap()
+            .push((url.to_owned(), payload.clone(), secret.to_owned()));
+        Ok(())
+    }
+}
+
+/// Rules are opt-in and per user; evaluation fires once per episode, honours cooldowns, sends
+/// recoveries, skips unavailable signals; the queue retries with backoff, gives up, can be
+/// retried by its owner, and never crosses tenants.
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn alert_rules_fire_recover_and_deliver_durably() {
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+    let identity = random_secret().into_bytes();
+    let router = app(AppState::new(
+        pool.clone(),
+        random_secret(),
+        identity.clone(),
+    ));
+    let (alice, alice_id) = register(&router).await;
+    let (bob, _) = register(&router).await;
+    let (carol, carol_id) = register(&router).await;
+    let site = create_site(&router, &alice).await;
+    let foreign = create_site(&router, &bob).await;
+    sqlx::query("INSERT INTO site_memberships(site_id,user_id,role) VALUES($1::uuid,$2,'viewer')")
+        .bind(&site)
+        .bind(carol_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    // Every kind is listed, and every one starts disabled.
+    let (status, body) = call(
+        &router,
+        "GET",
+        &format!("/api/sites/{site}/alerts"),
+        &alice,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let rules = body["rules"].as_array().unwrap();
+    assert_eq!(rules.len(), 12, "{body}");
+    assert!(rules.iter().all(|r| r["enabled"] == false), "{body}");
+    for kind in [
+        "trafficSpike",
+        "trafficDrop",
+        "staleTracking",
+        "firstVisitor",
+        "firstConversion",
+        "revenueMilestone",
+        "botSpike",
+        "rankingDrop",
+        "googleAuthFailure",
+        "bingAuthFailure",
+        "newReferrer",
+        "notFoundSpike",
+    ] {
+        assert!(rules.iter().any(|r| r["kind"] == kind), "{kind}: {body}");
+    }
+
+    // Tenant isolation and permissions.
+    let path = |kind: &str| format!("/api/sites/{site}/alerts/{kind}");
+    let (status, _) = call(
+        &router,
+        "GET",
+        &format!("/api/sites/{site}/alerts"),
+        &bob,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _) = call(
+        &router,
+        "PUT",
+        &path("trafficDrop"),
+        &bob,
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let webhook = json!({"enabled": true, "channel": "webhook", "webhookUrl": "https://alerts.example.test/hook"});
+    let (status, _) = call(&router, "PUT", &path("firstVisitor"), &carol, Some(webhook)).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "viewers may only use in-app alerts"
+    );
+    let (status, body) = call(
+        &router,
+        "PUT",
+        &path("firstVisitor"),
+        &carol,
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    // Validation.
+    for bad in [
+        json!({"enabled": true, "threshold": -1}),
+        json!({"enabled": true, "cooldownMinutes": 999999}),
+        json!({"enabled": true, "channel": "webhook", "webhookUrl": "http://localhost/hook"}),
+        json!({"enabled": true, "channel": "webhook"}),
+        json!({"enabled": true, "channel": "sms"}),
+    ] {
+        let (status, body) = call(
+            &router,
+            "PUT",
+            &path("trafficDrop"),
+            &alice,
+            Some(bad.clone()),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+    let (status, _) = call(
+        &router,
+        "PUT",
+        &path("weather"),
+        &alice,
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // Alice opts in.
+    for (kind, input) in [
+        (
+            "trafficDrop",
+            json!({"enabled": true, "threshold": 50, "cooldownMinutes": 60}),
+        ),
+        ("staleTracking", json!({"enabled": true, "threshold": 24})),
+        ("firstVisitor", json!({"enabled": true})),
+        ("rankingDrop", json!({"enabled": true})),
+        ("googleAuthFailure", json!({"enabled": true})),
+    ] {
+        let (status, body) = call(&router, "PUT", &path(kind), &alice, Some(input)).await;
+        assert_eq!(status, StatusCode::OK, "{kind}: {body}");
+        assert_eq!(body["enabled"], true);
+    }
+    let (status, body) = call(
+        &router,
+        "PUT",
+        &path("revenueMilestone"),
+        &alice,
+        Some(
+            json!({"enabled": true, "threshold": 100, "channel": "webhook",
+                    "webhookUrl": "https://alerts.example.test/hook"}),
+        ),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let revenue_secret = body["signingSecret"]
+        .as_str()
+        .expect("webhook secret")
+        .to_owned();
+    // A disabled rule never fires.
+    call(
+        &router,
+        "PUT",
+        &path("botSpike"),
+        &alice,
+        Some(json!({"enabled": false})),
+    )
+    .await;
+    // Bob's site has traffic and a rule, but Alice must never see its notifications.
+    let (status, _) = call(
+        &router,
+        "PUT",
+        &format!("/api/sites/{foreign}/alerts/firstVisitor"),
+        &bob,
+        Some(json!({"enabled": true})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let now = Utc::now();
+    // 100 human page views a day for the previous week, then 10 in the last day.
+    for day in 1..=7 {
+        for _ in 0..100 {
+            pageview(
+                &pool,
+                &site,
+                now - Duration::days(day) - Duration::hours(1),
+                None,
+            )
+            .await;
+        }
+    }
+    for _ in 0..10 {
+        pageview(&pool, &site, now - Duration::hours(2), None).await;
+    }
+    pageview(&pool, &foreign, now - Duration::hours(2), None).await;
+    revenue(&pool, &site, now - Duration::hours(3), "150").await;
+    set_last_accepted(&pool, &site, now - Duration::hours(30)).await;
+
+    let summary = evaluate_alerts(&pool, now).await.unwrap();
+    assert!(summary.triggered >= 5, "{summary:?}");
+    let kinds = notification_kinds(&router, &alice).await;
+    for kind in [
+        "trafficDrop",
+        "staleTracking",
+        "firstVisitor",
+        "revenueMilestone",
+    ] {
+        assert!(
+            kinds.contains(&(kind.to_owned(), "triggered".to_owned())),
+            "{kind}: {kinds:?}"
+        );
+    }
+    assert!(!kinds.iter().any(|(k, _)| k == "botSpike"), "{kinds:?}");
+    assert!(
+        !kinds.iter().any(|(k, _)| k == "rankingDrop"),
+        "no Search Console data: {kinds:?}"
+    );
+    let carol_kinds = notification_kinds(&router, &carol).await;
+    assert_eq!(
+        carol_kinds,
+        vec![("firstVisitor".to_owned(), "triggered".to_owned())]
+    );
+    let (_, body) = call(&router, "GET", "/api/account/notifications", &bob, None).await;
+    assert!(
+        body["notifications"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|n| n["siteId"] == foreign.as_str()),
+        "{body}"
+    );
+
+    // Unavailable signals are reported on the rule, not as alerts.
+    let (_, body) = call(
+        &router,
+        "GET",
+        &format!("/api/sites/{site}/alerts"),
+        &alice,
+        None,
+    )
+    .await;
+    let rule = |kind: &str| {
+        body["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["kind"] == kind)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        rule("rankingDrop")["state"]["availability"],
+        "unavailable",
+        "{body}"
+    );
+    assert_eq!(rule("trafficDrop")["state"]["status"], "firing", "{body}");
+
+    // Re-running an evaluation never duplicates.
+    let before = notification_count(&pool, alice_id).await;
+    evaluate_alerts(&pool, now).await.unwrap();
+    evaluate_alerts(&pool, now + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(notification_count(&pool, alice_id).await, before);
+
+    // An expired Google authorization fires once connected.
+    sqlx::query(
+        "INSERT INTO search_console_integrations(site_id,refresh_token_encrypted,connected_by,last_error)
+         VALUES($1::uuid,'x',$2,'Google authorization expired or was revoked (invalid_grant)')",
+    )
+    .bind(&site)
+    .bind(alice_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    evaluate_alerts(&pool, now + Duration::minutes(2))
+        .await
+        .unwrap();
+    let kinds = notification_kinds(&router, &alice).await;
+    assert!(
+        kinds.contains(&("googleAuthFailure".to_owned(), "triggered".to_owned())),
+        "{kinds:?}"
+    );
+
+    let (_, inbox) = call(&router, "GET", "/api/account/notifications", &alice, None).await;
+    assert!(!inbox.to_string().contains("invalid_grant"));
+    // Traffic and tracking recover; one-shot alerts do not "recover".
+    for _ in 0..100 {
+        pageview(&pool, &site, now - Duration::hours(1), None).await;
+    }
+    set_last_accepted(&pool, &site, now).await;
+    evaluate_alerts(&pool, now + Duration::minutes(3))
+        .await
+        .unwrap();
+    let kinds = notification_kinds(&router, &alice).await;
+    assert!(
+        kinds.contains(&("trafficDrop".to_owned(), "recovered".to_owned())),
+        "{kinds:?}"
+    );
+    assert!(
+        kinds.contains(&("staleTracking".to_owned(), "recovered".to_owned())),
+        "{kinds:?}"
+    );
+    assert!(
+        !kinds.contains(&("firstVisitor".to_owned(), "recovered".to_owned())),
+        "{kinds:?}"
+    );
+
+    // A relapse inside the 60 minute cooldown is suppressed; after it, it fires again.
+    sqlx::query("DELETE FROM events WHERE site_id=$1::uuid AND occurred_at > $2")
+        .bind(&site)
+        .bind(now - Duration::hours(12))
+        .execute(&pool)
+        .await
+        .unwrap();
+    let drops = |kinds: &[(String, String)]| {
+        kinds
+            .iter()
+            .filter(|k| k.0 == "trafficDrop" && k.1 == "triggered")
+            .count()
+    };
+    evaluate_alerts(&pool, now + Duration::minutes(10))
+        .await
+        .unwrap();
+    assert_eq!(drops(&notification_kinds(&router, &alice).await), 1);
+    evaluate_alerts(&pool, now + Duration::minutes(90))
+        .await
+        .unwrap();
+    assert_eq!(drops(&notification_kinds(&router, &alice).await), 2);
+
+    // Delivery: in-app delivers immediately; a failing webhook retries with backoff.
+    let sender = FakeSender::default();
+    sender.fail.store(true, Ordering::SeqCst);
+    let at = now + Duration::minutes(91);
+    let result = deliver_due(&pool, &identity, &sender, at).await.unwrap();
+    assert!(result.delivered >= 5, "{result:?}");
+    assert_eq!(result.retried, 1, "{result:?}");
+    let (attempts, status, next): (i32, String, DateTime<Utc>) = sqlx::query_as(
+        "SELECT attempts,status,next_attempt_at FROM alert_notifications WHERE kind='revenueMilestone'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((attempts, status.as_str()), (1, "pending"));
+    assert!(next > at, "backoff schedules the retry later");
+    let again = deliver_due(&pool, &identity, &sender, at).await.unwrap();
+    assert_eq!(again.retried + again.failed, 0, "not due yet: {again:?}");
+    let mut clock = at;
+    for _ in 1..MAX_ATTEMPTS {
+        clock += Duration::days(1);
+        deliver_due(&pool, &identity, &sender, clock).await.unwrap();
+    }
+    let (attempts, status): (i32, String) = sqlx::query_as(
+        "SELECT attempts,status FROM alert_notifications WHERE kind='revenueMilestone'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!((attempts, status.as_str()), (MAX_ATTEMPTS, "failed"));
+
+    // Only the owner may retry; then delivery succeeds with a signed, privacy-safe payload.
+    let id: Uuid =
+        sqlx::query_scalar("SELECT id FROM alert_notifications WHERE kind='revenueMilestone'")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (status, _) = call(
+        &router,
+        "POST",
+        &format!("/api/account/notifications/{id}/retry"),
+        &bob,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/api/account/notifications/{id}/retry"),
+        &alice,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "pending");
+    sender.fail.store(false, Ordering::SeqCst);
+    deliver_due(&pool, &identity, &sender, Utc::now() + Duration::days(30))
+        .await
+        .unwrap();
+    let sent = sender.sent.lock().unwrap().clone();
+    assert_eq!(sent.len(), 1, "{sent:?}");
+    let (url, payload, secret) = &sent[0];
+    assert_eq!(url, "https://alerts.example.test/hook");
+    assert_eq!(secret, &revenue_secret);
+    assert_eq!(payload["kind"], "revenueMilestone");
+    assert_eq!(payload["transition"], "triggered");
+    let text = payload.to_string();
+    assert!(
+        !text.contains("@example.test"),
+        "no email in payloads: {text}"
+    );
+    assert!(
+        !text.contains("visitor"),
+        "no visitor identifiers in payloads: {text}"
+    );
+
+    // Marking read is per owner.
+    let (status, _) = call(
+        &router,
+        "POST",
+        &format!("/api/account/notifications/{id}/read"),
+        &bob,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, body) = call(
+        &router,
+        "POST",
+        &format!("/api/account/notifications/{id}/read"),
+        &alice,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert!(body["readAt"].is_string());
+
+    // A downgrade must invalidate webhook delivery even for already claimed work.
+    sqlx::query("UPDATE site_memberships SET role='viewer' WHERE site_id=$1::uuid AND user_id=$2")
+        .bind(&site)
+        .bind(alice_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE alert_notifications SET status='delivering', locked_until=now() WHERE id=$1",
+    )
+    .bind(id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    deliver_due(&pool, &identity, &sender, Utc::now() + Duration::days(31))
+        .await
+        .unwrap();
+    assert_eq!(sender.sent.lock().unwrap().len(), 1);
+    // Losing access removes the rule and cancels anything still queued for that user.
+    sqlx::query("DELETE FROM site_memberships WHERE site_id=$1::uuid AND user_id=$2")
+        .bind(&site)
+        .bind(carol_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(notification_kinds(&router, &carol).await.is_empty());
+    let rules: i64 = sqlx::query_scalar("SELECT count(*) FROM alert_rules WHERE user_id=$1")
+        .bind(carol_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rules, 0);
+}
+
+async fn notification_kinds(router: &Router, token: &str) -> Vec<(String, String)> {
+    let (status, body) = call(router, "GET", "/api/account/notifications", token, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let mut kinds: Vec<(String, String)> = body["notifications"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|n| {
+            (
+                n["kind"].as_str().unwrap().to_owned(),
+                n["transition"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect();
+    kinds.sort();
+    kinds
+}
+
+async fn notification_count(pool: &PgPool, user: Uuid) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM alert_notifications WHERE user_id=$1")
+        .bind(user)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn pageview(pool: &PgPool, site: &str, at: DateTime<Utc>, referrer: Option<&str>) {
+    let visitor = Uuid::new_v4().simple().to_string();
+    sqlx::query(
+        "INSERT INTO events(site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer_host)
+         VALUES($1::uuid,$2,$3,$3,'pageview','https://example.test/','/',$4)",
+    )
+    .bind(site)
+    .bind(at)
+    .bind(&visitor)
+    .bind(referrer)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn revenue(pool: &PgPool, site: &str, at: DateTime<Utc>, amount: &str) {
+    let visitor = Uuid::new_v4().simple().to_string();
+    sqlx::query(
+        "INSERT INTO events(site_id,occurred_at,visitor_id,session_id,event_name,url,path,
+           revenue_amount,revenue_currency)
+         VALUES($1::uuid,$2,$3,$3,'purchase','https://example.test/','/',$4::numeric,'USD')",
+    )
+    .bind(site)
+    .bind(at)
+    .bind(&visitor)
+    .bind(amount)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn set_last_accepted(pool: &PgPool, site: &str, at: DateTime<Utc>) {
+    sqlx::query(
+        "INSERT INTO collection_health(site_id,accepted_total,last_accepted_at) VALUES($1::uuid,1,$2)
+         ON CONFLICT (site_id) DO UPDATE SET last_accepted_at=$2",
+    )
+    .bind(site)
+    .bind(at)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn random_secret() -> String {
+    format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple())
+}
+
+async fn register(router: &Router) -> (String, Uuid) {
+    let email = format!("{}@example.test", Uuid::new_v4().simple());
+    let request = Request::builder()
+        .method("POST")
+        .uri("/api/auth/register")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({"email": email, "password": random_secret()}).to_string(),
+        ))
+        .unwrap();
+    let (status, body) = send(router, request).await;
+    assert!(status.is_success(), "{status}: {body}");
+    let token = body["token"].as_str().unwrap().to_owned();
+    let (_, me) = call(router, "GET", "/api/auth/me", &token, None).await;
+    let id = me["id"]
+        .as_str()
+        .or(me["user"]["id"].as_str())
+        .unwrap()
+        .parse()
+        .unwrap();
+    (token, id)
+}
+
+async fn create_site(router: &Router, token: &str) -> String {
+    let domain = format!("{}.example.test", Uuid::new_v4().simple());
+    let (status, body) = call(
+        router,
+        "POST",
+        "/api/sites",
+        token,
+        Some(json!({"name": domain, "domain": domain, "timezone": "UTC",
+                    "allowed_origins": [format!("https://{domain}")]})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    body["id"].as_str().unwrap().to_owned()
+}
+
+async fn call(
+    router: &Router,
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header(header::AUTHORIZATION, format!("Bearer {token}"));
+    let body = match body {
+        Some(value) => {
+            builder = builder.header(header::CONTENT_TYPE, "application/json");
+            Body::from(value.to_string())
+        }
+        None => Body::empty(),
+    };
+    send(router, builder.body(body).unwrap()).await
+}
+
+async fn send(router: &Router, request: Request<Body>) -> (StatusCode, Value) {
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+    )
+}
