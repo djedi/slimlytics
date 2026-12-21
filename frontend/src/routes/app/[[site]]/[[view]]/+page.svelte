@@ -70,6 +70,7 @@
     type SearchConsoleProperty,
     type SearchConsoleRow,
     type SearchConsoleStatus,
+    type SeoOpportunitiesReport,
     type BillingStatus,
     type Site,
     type Visitor
@@ -131,6 +132,7 @@
   import InsightsView from '#lib/components/insights/InsightsView.svelte';
   import SearchConsoleView from '#lib/components/SearchConsoleView.svelte';
   import BingWebmasterView from '#lib/components/BingWebmasterView.svelte';
+  import SeoOpportunities from '#lib/components/SeoOpportunities.svelte';
   import type { IconDimension } from '#lib/components/DimensionIcon.svelte';
   import SiteIcon from '#lib/components/SiteIcon.svelte';
   import SiteIconSettingsCard from '#lib/components/SiteIconSettings.svelte';
@@ -286,6 +288,16 @@
   const bingDimensions: BingDimension[] = ['query', 'page', 'date'];
   const emptyBingReports = (): Record<BingDimension, BingRow[]> => ({ query: [], page: [], date: [] });
   let bingReportsByKey = $state<Record<string, Record<BingDimension, BingRow[]>>>({});
+  let seoResult = $state<{ key: string; report: SeoOpportunitiesReport | null }>();
+  const seoKey = $derived(JSON.stringify([site?.id, range.period, view]));
+  const seoReport = $derived(seoResult?.key === seoKey ? seoResult.report : undefined);
+  async function loadSeo(id: string, period: typeof range.period, valid: () => boolean) {
+    if (!valid()) return;
+    const key = seoKey;
+    seoResult = undefined;
+    const report = await api.seoOpportunities(id, period).catch(() => null);
+    if (valid() && key === seoKey) seoResult = { key, report };
+  }
   const bingReports = $derived((site && bingReportsByKey[`${site.id}:${range.period}`]) || emptyBingReports());
   let bingApiKey = $state('');
   // Sites with a connect or disconnect in flight; their controls stay disabled until it ends, even
@@ -978,6 +990,7 @@
       if (generation !== searchLoadGeneration || changes !== searchConsoleChanges) return;
       setSearchConsole(id, status);
       searchReportsByKey = { ...searchReportsByKey, [`${id}:${period}`]: reports };
+      if (status.connected && status.propertyUrl) void loadSeo(id, period, () => current() && generation === searchLoadGeneration && changes === searchConsoleChanges);
     } else if (view === 'bing') {
       const id = site.id;
       const period = range.period;
@@ -994,6 +1007,7 @@
       if (generation !== bingGenerations[id]) return;
       setBing(id, status);
       bingReportsByKey = { ...bingReportsByKey, [`${id}:${period}`]: reports };
+      if (status.connected && status.siteUrl) void loadSeo(id, period, () => current() && generation === bingGenerations[id]);
     } else if (view === 'settings') {
       // A pending DNS record and notice belong to the site they were issued for.
       if (searchConsoleSetupSite !== site.id) {
@@ -2047,6 +2061,10 @@
           onSync={() => void syncSearchConsole()}
           syncing={loading}
         />
+        {#if searchConsole?.connected && searchConsole.propertyUrl}
+          {@const seo = seoReport?.sources.find((row) => row.source === 'google')}
+          {#if seo?.connected}<SeoOpportunities report={seo} />{:else if seoReport === null}<p>SEO opportunities unavailable.</p>{/if}
+        {/if}
       {:else if view === 'bing'}
         <BingWebmasterView
           status={bing}
@@ -2055,6 +2073,10 @@
           onSync={() => void syncBing()}
           syncing={loading}
         />
+        {#if bing?.connected && bing.siteUrl}
+          {@const seo = seoReport?.sources.find((row) => row.source === 'bing')}
+          {#if seo?.connected}<SeoOpportunities report={seo} />{:else if seoReport === null}<p>SEO opportunities unavailable.</p>{/if}
+        {/if}
       {:else if view === 'visitors'}
         <section class="panel">
           <div class="panel-head">

@@ -50,9 +50,10 @@ use crate::{
     },
     search_console::{
         authorization_url, decrypt_token, domain_property, encrypt_token, forbidden_message,
-        integration_status, missing_scopes, oauth_state, preferred_property, refresh_date_range,
-        site_resource_url, state_hash, verification_request, verified_property_urls,
-        IntegrationStatus, SearchConsoleConfig,
+        integration_status, missing_scopes, oauth_state, preferred_property, previous_period,
+        refresh_date_range, seo_opportunities, site_resource_url, state_hash, verification_request,
+        verified_property_urls, IntegrationStatus, SearchConsoleConfig, SeoKind, SeoMetric,
+        SeoSource, SeoThresholds,
     },
     server_ingest::{
         server_event_classification, valid_server_event_name, validate_server_event,
@@ -79,7 +80,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sqlx::{PgPool, Postgres, Transaction};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     convert::Infallible,
     net::{IpAddr, SocketAddr},
     sync::Arc,
@@ -681,6 +682,10 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/sites/{site_id}/reports/search-console",
             get(search_console_report),
+        )
+        .route(
+            "/api/sites/{site_id}/reports/seo-opportunities",
+            get(seo_opportunities_report),
         )
         .route(
             "/api/sites/{site_id}/integrations/bing",
@@ -4786,6 +4791,143 @@ async fn search_console_report(
             })
             .collect(),
     ))
+}
+
+/// Longest current period for SEO opportunities, the same year the other search reports allow.
+const SEO_MAX_DAYS: i64 = 366;
+type SeoRow = (String, NaiveDate, String, f64, f64, Option<f64>, f64);
+
+/// SEO quick wins, rising queries, sustained decay and inactive pages from the cached Search
+/// Console and Bing rows, per engine, with coverage for the period and its matched predecessor.
+async fn seo_opportunities_report(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, false).await?;
+    if q.to < q.from || (q.to - q.from).num_days() > SEO_MAX_DAYS {
+        return Err(ApiError::BadRequest("invalid date range".into()));
+    }
+    if q.from
+        .checked_sub_signed(ChronoDuration::days((q.to - q.from).num_days() + 1))
+        .is_none()
+    {
+        return Err(ApiError::BadRequest("invalid comparison range".into()));
+    }
+    let (previous_from, previous_to) = previous_period(q.from, q.to);
+    let thresholds = SeoThresholds::default();
+
+    let google_connected: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM search_console_integrations
+                       WHERE site_id=$1 AND property_url IS NOT NULL)",
+    )
+    .bind(site)
+    .fetch_one(&s.pool)
+    .await?;
+    // Search Console rows are per query, page, country and device; fold them to one row per day
+    // for each query and each page, position weighted by impressions.
+    let google_rows: Vec<SeoRow> = sqlx::query_as(
+        "SELECT kind, metric_date, value, sum(clicks)::float8, sum(impressions)::float8,
+                    (sum(position*impressions)/NULLIF(sum(impressions),0))::float8,
+                    sum(impressions)::float8
+             FROM search_console_metrics,
+                  LATERAL (VALUES ('query', query), ('page', page)) AS v(kind, value)
+             WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3 AND value<>''
+             GROUP BY kind, metric_date, value",
+    )
+    .bind(site)
+    .bind(previous_from)
+    .bind(q.to)
+    .fetch_all(&s.pool)
+    .await?;
+    let google_days: BTreeSet<NaiveDate> = sqlx::query_scalar(
+        "SELECT DISTINCT metric_date FROM search_console_metrics
+         WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3",
+    )
+    .bind(site)
+    .bind(previous_from)
+    .bind(q.to)
+    .fetch_all(&s.pool)
+    .await?
+    .into_iter()
+    .collect();
+
+    let bing_connected: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM bing_webmaster_integrations
+                       WHERE site_id=$1 AND site_url IS NOT NULL)",
+    )
+    .bind(site)
+    .fetch_one(&s.pool)
+    .await?;
+    let bing_rows: Vec<SeoRow> = sqlx::query_as(
+        "SELECT kind, metric_date, value, clicks, impressions, position, ranked_impressions
+         FROM bing_webmaster_metrics
+         WHERE site_id=$1 AND kind IN ('query','page') AND metric_date BETWEEN $2 AND $3",
+    )
+    .bind(site)
+    .bind(previous_from)
+    .bind(q.to)
+    .fetch_all(&s.pool)
+    .await?;
+    // Bing's query and page rows come in multi-day buckets; its daily site totals say which days
+    // were actually synced.
+    let bing_days: BTreeSet<NaiveDate> = sqlx::query_scalar(
+        "SELECT metric_date FROM bing_webmaster_metrics
+         WHERE site_id=$1 AND kind='total' AND metric_date BETWEEN $2 AND $3",
+    )
+    .bind(site)
+    .bind(previous_from)
+    .bind(q.to)
+    .fetch_all(&s.pool)
+    .await?
+    .into_iter()
+    .collect();
+
+    let metrics = |rows: Vec<SeoRow>| {
+        rows.into_iter()
+            .filter_map(
+                |(kind, date, value, clicks, impressions, position, ranked_impressions)| {
+                    let value = if kind == "page" {
+                        let clean = sanitize_url(&value).ok()?;
+                        let url = Url::parse(&clean).ok()?;
+                        if !url.username().is_empty() || url.password().is_some() {
+                            return None;
+                        }
+                        clean
+                    } else {
+                        value
+                    };
+                    Some(SeoMetric {
+                        kind: if kind == "page" {
+                            SeoKind::Page
+                        } else {
+                            SeoKind::Query
+                        },
+                        date,
+                        value,
+                        clicks,
+                        impressions,
+                        position,
+                        ranked_impressions,
+                    })
+                },
+            )
+            .collect::<Vec<_>>()
+    };
+    Ok(Json(json!({
+        "from": q.from,
+        "to": q.to,
+        "previousFrom": previous_from,
+        "previousTo": previous_to,
+        "thresholds": thresholds,
+        "sources": [
+            seo_opportunities(SeoSource::Google, google_connected, &metrics(google_rows),
+                              &google_days, q.from, q.to, &thresholds),
+            seo_opportunities(SeoSource::Bing, bing_connected, &metrics(bing_rows),
+                              &bing_days, q.from, q.to, &thresholds),
+        ],
+    })))
 }
 
 fn porkbun_config(state: &AppState) -> Result<&PorkbunConfig, ApiError> {
