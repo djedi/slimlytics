@@ -31,7 +31,7 @@ URLs must be public `https://` hosts on port 443 (the same rules as scheduled re
 | `staleTracking` | hours (24) | No event accepted for that long | the site has received an event |
 | `firstVisitor` | — | The first human page view | always (fires once) |
 | `firstConversion` | — | The first goal completion | always (fires once) |
-| `revenueMilestone` | amount (1000) | Total recorded revenue reaches the amount (currencies are summed as recorded) | always (fires once per milestone; changing it re-arms) |
+| `revenueMilestone` | amount (1000) | Non-bot revenue in the site's rolling retention window reaches the amount (currencies summed as recorded, not lifetime revenue) | once per distinct threshold; extending retention cannot restore deleted events |
 | `botSpike` | % increase (200) | Bot requests in the last 24 h (≥50) exceed the daily average by the threshold | ≥3 days of history |
 | `rankingDrop` | positions (3) | Impression-weighted average Google position over the last 7 days is worse than the 28 days before by the threshold | Search Console connected with ≥50 impressions in each period |
 | `googleAuthFailure` | — | The Search Console connection's last error is an authorization error (expired, revoked, reconnect needed) | Search Console connected |
@@ -72,7 +72,9 @@ fires an alert.
 
 All routes need a signed-in session or an API token (`analytics:read` for `GET`, `analytics:write`
 otherwise). Only owner/admin sessions can configure webhooks or see destinations. Disabling a rule
-or changing destinations cancels outstanding work; an HTTP request already sent cannot be recalled.
+cancels outstanding work. Changing destinations moves outstanding first-visitor, first-conversion
+and revenue notifications to the new destination and cancels other outstanding work. Delivered
+notifications are not replayed. An HTTP request already sent cannot be recalled.
 Webhook delivery is at least once: deduplicate repeated bodies after a worker crash.
 
 * `GET /api/sites/{siteId}/alerts` — every kind with your settings and its latest state.

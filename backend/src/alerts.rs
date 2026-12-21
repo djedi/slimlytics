@@ -101,7 +101,7 @@ impl Kind {
             Kind::StaleTracking => "Tracking stopped",
             Kind::FirstVisitor => "First visitor",
             Kind::FirstConversion => "First conversion",
-            Kind::RevenueMilestone => "Revenue milestone",
+            Kind::RevenueMilestone => "Revenue milestone (site retention window)",
             Kind::BotSpike => "Bot spike",
             Kind::RankingDrop => "Search ranking drop",
             Kind::GoogleAuthFailure => "Google authorization failed",
@@ -358,7 +358,7 @@ pub fn evaluate(kind: Kind, threshold: f64, m: &Metrics) -> Observation {
                 value: total,
                 // Re-arms when the user sets a new milestone.
                 subject: format!("{threshold}"),
-                title: format!("Revenue reached {threshold}"),
+                title: format!("Revenue in the site retention window reached {threshold}"),
                 detail: json!({"revenue": round1(total), "milestone": threshold}),
             },
             Some(total) => clear(Some(total)),
@@ -805,6 +805,13 @@ pub async fn measure(
         .bind(&names)
         .fetch_one(pool)
         .await?;
+        // A previous spike proves support even after the counting window ages out.
+        if needs(&[Kind::NotFoundSpike]) && row.4 == 0.0 && !row.6 && sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM alert_rules r JOIN alert_states s ON s.rule_id=r.id
+             WHERE r.site_id=$1 AND r.enabled AND r.kind='notFoundSpike' AND s.last_triggered_at IS NOT NULL)",
+        ).bind(site).fetch_one(pool).await? {
+            m.not_found = Some((0.0, 0.0));
+        }
         // Fewer than three days of history cannot say what is normal.
         if baseline_days >= 3.0 {
             m.traffic = Some((row.0, row.1 / baseline_days));
@@ -848,7 +855,8 @@ pub async fn measure(
     if needs(&[Kind::RevenueMilestone]) {
         m.revenue_total = Some(sqlx::query_scalar(
             "SELECT COALESCE(sum(revenue_amount),0)::float8 FROM events
-             WHERE site_id=$1 AND revenue_amount IS NOT NULL AND traffic_class<>'bot' AND occurred_at<=$2",
+             WHERE site_id=$1 AND revenue_amount IS NOT NULL AND traffic_class<>'bot' AND occurred_at<=$2
+             AND occurred_at > $2 - (SELECT make_interval(days => retention_days) FROM sites WHERE id=$1)",
         )
         .bind(site)
         .bind(now)
@@ -894,8 +902,9 @@ pub async fn measure(
     // The current day plus the entire preceding 30-day comparison window.
     if needs(&[Kind::NewReferrer])
         && first_seen.is_some_and(|first| first <= now - Duration::days(31))
-        && sqlx::query_scalar::<_, bool>("SELECT retention_days >= 31 FROM sites WHERE id=$1")
+        && sqlx::query_scalar::<_, bool>("SELECT retention_days >= 31 AND (tracking_history_start IS NULL OR tracking_history_start <= $2) FROM sites WHERE id=$1")
             .bind(site)
+            .bind(now - Duration::days(31))
             .fetch_optional(pool)
             .await?
             .unwrap_or(false)

@@ -516,7 +516,23 @@ async fn alert_rules_fire_recover_and_deliver_durably() {
     evaluate_alerts(&pool, at).await.unwrap();
     assert_eq!(count().await, 0, "short tracking history");
     pageview(&pool, &site, now - Duration::days(32), None).await;
-    for (minute, days, expected) in [(1, 7, 0), (2, 90, 1), (1, 90, 1), (3, 90, 2), (4, 90, 2)] {
+    for (minute, days, expected) in [
+        (1, 7, 0),
+        (2, 90, 0),
+        (3, 90, 1),
+        (2, 90, 1),
+        (4, 90, 2),
+        (5, 90, 2),
+    ] {
+        if minute == 3 {
+            // Simulate a site with uninterrupted retained history.
+            sqlx::query("UPDATE sites SET tracking_history_start=$2 WHERE id=$1::uuid")
+                .bind(&site)
+                .bind(now - Duration::days(32))
+                .execute(&pool)
+                .await
+                .unwrap();
+        }
         sqlx::query("UPDATE sites SET retention_days=$2 WHERE id=$1::uuid")
             .bind(&site)
             .bind(days)
@@ -527,6 +543,78 @@ async fn alert_rules_fire_recover_and_deliver_durably() {
             .await
             .unwrap();
         assert_eq!(count().await, expected, "minute {minute}, retention {days}");
+    }
+
+    // A pending one-shot follows the destination without changing its dedupe identity.
+
+    let visitor = format!("/api/sites/{foreign}/alerts/firstVisitor");
+    let (_, saved) = call(
+        &router,
+        "PUT",
+        &visitor,
+        &bob,
+        Some(json!({"channel":"webhook","webhookUrl":"https://alerts.example.test/new"})),
+    )
+    .await;
+    assert_eq!(saved["channel"], "webhook");
+    let (_, inbox) = call(&router, "GET", "/api/account/notifications", &bob, None).await;
+    assert_eq!(inbox["notifications"][0]["status"], "delivered");
+
+    let milestone = format!("/api/sites/{foreign}/alerts/revenueMilestone");
+    revenue(&pool, &foreign, now - Duration::days(100), "500").await;
+    revenue(&pool, &foreign, now, "120").await;
+    sqlx::query("UPDATE sites SET retention_days=7 WHERE id=$1::uuid")
+        .bind(&foreign)
+        .execute(&pool)
+        .await
+        .unwrap();
+    call(
+        &router,
+        "PUT",
+        &milestone,
+        &bob,
+        Some(json!({"enabled":true,"threshold":100})),
+    )
+    .await;
+    call(
+        &router,
+        "PUT",
+        &path("notFoundSpike"),
+        &alice,
+        Some(json!({"enabled":true})),
+    )
+    .await;
+    sqlx::query("INSERT INTO events(site_id,occurred_at,visitor_id,session_id,event_name,url,path) SELECT $1::uuid,$2,'v','s','404','https://example.test/','/' FROM generate_series(1,12)").bind(&site).bind(now).execute(&pool).await.unwrap();
+    evaluate_alerts(&pool, now + Duration::hours(3))
+        .await
+        .unwrap();
+    call(
+        &router,
+        "PUT",
+        &milestone,
+        &bob,
+        Some(json!({"channel":"webhook","webhookUrl":"https://alerts.example.test/new"})),
+    )
+    .await;
+    evaluate_alerts(&pool, now + Duration::days(9))
+        .await
+        .unwrap();
+    let (_, inbox) = call(&router, "GET", "/api/account/notifications", &bob, None).await;
+    let n = &inbox["notifications"][0];
+    let recovered = notification_kinds(&router, &alice)
+        .await
+        .contains(&("notFoundSpike".into(), "recovered".into()));
+    assert_eq!(
+        json!([n["channel"], n["status"], n["payload"]["value"], recovered]),
+        json!(["webhook", "pending", 120.0, true])
+    );
+    // Do not leave expired events or pending work for other worker tests.
+    for fixture in [&foreign, &site] {
+        sqlx::query("DELETE FROM sites WHERE id=$1::uuid")
+            .bind(fixture)
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }
 

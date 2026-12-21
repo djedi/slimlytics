@@ -204,8 +204,21 @@ async fn put_rule(
             .as_ref()
             .is_some_and(|r| r.5 != channel || r.6 != webhook_url)
     {
-        sqlx::query("UPDATE alert_notifications SET status='cancelled',locked_until=NULL,last_error='Rule disabled or destination changed' WHERE rule_id=$1 AND status IN ('pending','delivering','failed')")
+        if enabled && kind.one_shot() {
+            // Preserve the dedupe key and invalidate any old worker's lease.
+            sqlx::query(
+                "UPDATE alert_notifications SET status='pending',channel=$2,attempts=0,
+                locked_until=NULL,last_error=NULL,next_attempt_at=now()
+                WHERE rule_id=$1 AND status IN ('pending','delivering','failed')",
+            )
+            .bind(id)
+            .bind(&channel)
+            .execute(&mut *tx)
+            .await?;
+        } else {
+            sqlx::query("UPDATE alert_notifications SET status='cancelled',locked_until=NULL,last_error='Rule disabled or destination changed' WHERE rule_id=$1 AND status IN ('pending','delivering','failed')")
             .bind(id).execute(&mut *tx).await?;
+        }
     }
     let row: RuleRow = sqlx::query_as(&format!("{RULE_SELECT} WHERE r.id=$1"))
         .bind(id)
