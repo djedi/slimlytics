@@ -64,7 +64,7 @@ in `backend/src/search_landings.rs`; SQL: `ORGANIC_LANDINGS_SQL`, `DAILY_CONVERS
 | Competing pages | Query with ≥ 100 impressions (all pages) where ≥ 2 pages each hold ≥ 10% of its impressions. `primaryPage` is the competitor with the best position. |
 | Weak landing match | Query–page pair with ≥ 100 ranked impressions, position ≤ 20, and CTR below 50% of the benchmark CTR for its position. `queryTermsInPath: false` (no query word of 3+ characters in the URL path) is added as a second, informational reason. |
 | Valuable landing | Path whose Organic Search landing sessions number ≥ 30 with ≥ 5 converting sessions and a conversion rate above the organic baseline (`baselineConversionRate`, over all organic landing sessions). |
-| Correlation | Page with ≥ 20 search clicks, over ≥ 14 synced days with ≥ 5 site goal completions: Pearson coefficient of daily page clicks against daily site goal completions. |
+| Correlation | Pearson coefficient over ≥ 14 days with observations for that page, ≥ 20 clicks and ≥ 5 site goal completions on those same days. Missing page days are excluded, reported zeros count, and constant series are suppressed. |
 
 **Estimates are transparent.** Every `estimate` carries `incrementalClicks`, `assumedPosition`,
 `assumedCtr` and a plain-language `method`, and `assumptions.ctrCurve` returns the benchmark

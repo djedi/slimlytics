@@ -196,7 +196,8 @@
           </table>
         </div>
       {:else}
-        <p class="muted">No page had enough search clicks to correlate.</p>
+        <p class="muted">No page qualified. Correlation requires at least {t.minCorrelationDays} reported page days,
+          {t.minPageClicks} clicks and {t.minConversions} site goals on those days, with variation in both series.</p>
       {/if}
     </section>
   </div>

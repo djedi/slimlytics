@@ -109,6 +109,12 @@ describe('Search landings', () => {
     expect(document.body).toHaveTextContent('3 landing pages hidden');
   });
 
+  it('explains per-page correlation floors when no sample qualifies', () => {
+    render(SearchLandings, { report: report({ correlations: [] }) });
+    expect(document.body).toHaveTextContent('14 reported page days');
+    expect(document.body).toHaveTextContent('5 site goals');
+  });
+
   it('explains checks that were not evaluated instead of reporting nothing found', () => {
     const off = { evaluated: false, reason: 'notConnected' as const };
     render(SearchLandings, {

@@ -413,26 +413,31 @@ pub fn search_landings(
     if correlation_reason.is_none() {
         let mut daily: HashMap<String, HashMap<NaiveDate, f64>> = HashMap::new();
         for (page, date, clicks) in inputs.page_daily_clicks {
-            if let Some(page) = display_page(page).filter(|_| (from..=to).contains(date)) {
+            if !inputs.covered.contains(date) || !(from..=to).contains(date) {
+                continue;
+            }
+            if let Some(page) = display_page(page) {
                 *daily.entry(page).or_default().entry(*date).or_default() += clicks;
             }
         }
         for (page, clicks) in &daily {
             let total: f64 = clicks.values().sum();
-            if total < thresholds.min_page_clicks {
+            if clicks.len() < thresholds.min_correlation_days || total < thresholds.min_page_clicks
+            {
                 suppressed_correlations += 1;
                 continue;
             }
-            let series: Vec<_> = days
+            let series: Vec<_> = clicks
                 .iter()
-                .map(|day| {
+                .map(|(day, &count)| {
                     (
-                        clicks.get(day).copied().unwrap_or(0.0),
+                        count,
                         inputs.daily_conversions.get(day).copied().unwrap_or(0.0),
                     )
                 })
                 .collect();
-            let coefficient = pearson(&series);
+            let goals: f64 = series.iter().map(|pair| pair.1).sum();
+            let coefficient = pearson(&series).filter(|_| goals >= thresholds.min_conversions);
             let Some(coefficient) = coefficient else {
                 suppressed_correlations += 1;
                 continue;
@@ -440,9 +445,9 @@ pub fn search_landings(
             correlations.push(json!({
                 "page": page,
                 "kind": "aggregateCorrelation",
-                "days": days.len(),
+                "days": series.len(),
                 "searchClicks": total,
-                "siteConversions": total_conversions,
+                "siteConversions": goals,
                 "coefficient": coefficient,
             }));
         }
@@ -473,7 +478,7 @@ pub fn search_landings(
             "ctrCurve": CTR_CURVE,
             "ctrCurveNote": "Benchmark organic CTR for positions 1–20, linearly interpolated; deeper positions use position 20. It is an industry-style average, not a forecast for this site.",
             "attribution": "A conversion is attributed to an organic landing page only when the session's first page view in the period came from Organic Search, landed on that page, and the same session completed a goal afterwards. Sessions are cookieless.",
-            "correlation": "Correlations compare a page's daily Search Console clicks with the site's daily goal completions over covered days. They describe co-movement, not cause, and are never added to attributed conversions.",
+            "correlation": "Correlations compare daily Search Console clicks with site goal completions only on days Google reported that page. They describe co-movement, not cause, and are never added to attributed conversions.",
         },
         "baselineConversionRate": baseline,
         "checks": {

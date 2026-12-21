@@ -233,6 +233,27 @@ fn valuable_landings_use_attributable_sessions_and_suppress_sparse_pages() {
 }
 
 #[test]
+fn correlations_require_observed_page_days_and_goals_on_those_days() {
+    let mut fixture = Fixture {
+        daily_conversions: [(day(0), 4.0), (day(20), 10.0)].into(),
+        page_daily_clicks: (0..13)
+            .map(|i| ("https://x.test/a".into(), day(i), i as f64))
+            .collect(),
+        ..Fixture::default()
+    };
+    assert!(list(&run(&fixture), "correlations").is_empty());
+    fixture
+        .page_daily_clicks
+        .push(("https://x.test/a".into(), day(13), 0.0));
+    assert!(list(&run(&fixture), "correlations").is_empty());
+    fixture.daily_conversions.insert(day(13), 1.0);
+    let item = &run(&fixture)["correlations"][0];
+    assert_eq!(item["days"], 14);
+    assert_eq!(item["siteConversions"], 5.0);
+    assert_eq!(item["searchClicks"], 78.0);
+}
+
+#[test]
 fn correlations_are_separate_from_attribution_and_need_enough_days() {
     let mut daily_conversions = BTreeMap::new();
     let mut page_daily_clicks = Vec::new();
@@ -355,6 +376,17 @@ mod database {
         let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
         let pool = PgPoolOptions::new().connect(&url).await.unwrap();
         sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+        // Google totals use all impressions as ranked, unlike Bing.
+        let required: bool = sqlx::query_scalar(
+            "SELECT attnotnull FROM pg_attribute WHERE attrelid='search_console_metrics'::regclass AND attname='position'",
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        assert!(
+            required,
+            "nullable positions require a filtered denominator"
+        );
         let router = app(AppState::new(
             pool.clone(),
             random_secret(),
