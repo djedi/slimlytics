@@ -246,6 +246,7 @@ pub struct RangeQuery {
 }
 #[derive(Debug, Deserialize)]
 pub struct ReportQuery {
+    pub focus: Option<String>,
     pub from: NaiveDate,
     pub to: NaiveDate,
     pub limit: Option<i64>,

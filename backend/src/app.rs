@@ -3379,7 +3379,32 @@ async fn report(
     };
     // Page views only, so a report's rows sum to the overview's page views.
     // $5: the site's internal referrer hosts, which referrer and source rows group as (internal).
-    let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND event_name='pageview' AND $5::text[] IS NOT NULL {extra_filter} GROUP BY 1 ORDER BY views DESC LIMIT $4");
+    let channel = crate::report_query::CHANNEL_SQL;
+    let (predicate, value) = match (
+        dimension.as_str(),
+        q.focus.as_deref().and_then(|s| s.split_once(':')),
+    ) {
+        (_, None) if q.focus.is_none() => ("$6::text IS NULL".to_owned(), None),
+        ("pages", Some(("page", path))) => (
+            format!("coalesce(nullif(rtrim(path,'/'),''),'/')=$6 AND ({channel})='Organic Search'"),
+            Some(path),
+        ),
+        ("devices", Some(("device", device))) => (
+            "lower(coalesce(device_type,'unknown'))=$6".to_owned(),
+            Some(device),
+        ),
+        ("referrers", Some(("referrer", host))) => (
+            format!(
+                "rtrim(lower(referrer_host),'.')=$6 AND ({channel}) NOT IN ('Internal','Direct')"
+            ),
+            Some(host),
+        ),
+        ("referrers", Some(("channel", "AI Assistants"))) => {
+            (format!("({channel})=$6"), Some("AI Assistants"))
+        }
+        _ => return Err(ApiError::BadRequest("Invalid report focus".into())),
+    };
+    let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND event_name='pageview' AND $5::text[] IS NOT NULL {extra_filter} AND ({predicate}) GROUP BY 1 ORDER BY views DESC LIMIT $4");
     let internal = internal_referrer_hosts(&s.pool, site).await?;
     Ok(Json(
         sqlx::query_as(&q.traffic.apply(&sql))
@@ -3388,6 +3413,7 @@ async fn report(
             .bind(b)
             .bind(limit)
             .bind(&internal)
+            .bind(value)
             .fetch_all(&s.pool)
             .await?,
     ))

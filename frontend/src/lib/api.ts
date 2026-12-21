@@ -1,6 +1,7 @@
 import { DEFAULT_RANGE, periodDates, periodDays, type DateRange, type Period } from './app-routes';
 import { trafficQuery, type TrafficView } from './traffic-view';
 import { EMPTY_PORTFOLIO, type Portfolio, type PortfolioGroup } from './portfolio';
+import { EMPTY_ATTENTION, type AttentionDays, type AttentionReport, type AttentionSort } from './attention';
 
 export interface TrendPoint { date: string; visitors: number; pageViews: number }
 /** One local hour of a single-day range; the counts are null for hours that have not started yet. */
@@ -650,6 +651,10 @@ export class ApiClient {
   deleteSite(id: string) { return this.request<void>(`/sites/${id}`, { method: 'DELETE' }, () => undefined); }
   /** The caller's own pins and groups; never shared with other members of a site. */
   portfolio() { return this.request<Portfolio>('/portfolio', {}, () => structuredClone(EMPTY_PORTFOLIO)); }
+  /** Ranked problems and opportunities across every site the caller can see. */
+  attention(days: AttentionDays, sort: AttentionSort) {
+    return this.request<AttentionReport>(`/portfolio/attention?days=${days}&sort=${sort}`, {}, () => ({ ...structuredClone(EMPTY_ATTENTION), days, sort }));
+  }
   setFavorite(siteId: string, pinned: boolean) { return this.request<void>(`/sites/${siteId}/favorite`, { method: pinned ? 'PUT' : 'DELETE' }, () => undefined); }
   createPortfolioGroup(name: string, siteIds: string[]) { return this.request<PortfolioGroup>('/portfolios', { method: 'POST', body: JSON.stringify({ name, siteIds }) }); }
   updatePortfolioGroup(id: string, changes: { name?: string; siteIds?: string[] }) { return this.request<PortfolioGroup>(`/portfolios/${id}`, { method: 'PATCH', body: JSON.stringify(changes) }); }
@@ -718,7 +723,11 @@ export class ApiClient {
       })
     );
   }
-  async report(id: string, type: string, period: Period = 28, traffic: TrafficView = 'human') { const rows = await this.request<WireReportRow[]>(`/sites/${id}/reports/${type}?${dateQuery(period, this.zone(id))}${trafficQuery(traffic)}`, {}, () => []); return rows.map((row) => ({ label: row.value, value: row.views, visitors: row.visitors })); }
+  async report(id: string, type: string, period: Period = 28, traffic: TrafficView = 'human', focus?: string | null) {
+    const filter = focus ? `&focus=${encodeURIComponent(focus)}` : '';
+    const rows = await this.request<WireReportRow[]>(`/sites/${id}/reports/${type}?${dateQuery(period, this.zone(id))}${trafficQuery(traffic)}${filter}`, {}, () => []);
+    return rows.map((row) => ({ label: row.value, value: row.views, visitors: row.visitors }));
+  }
   /** Events bot heuristics left out of a range, by reason. */
   excludedTraffic(id: string, period: Period = 28) { return this.request<ExcludedTraffic>(`/sites/${id}/excluded-traffic?${dateQuery(period, this.zone(id))}`, {}, () => ({ total: 0, byReason: [] })); }
   journeys(id: string, period: Period = 28) { return this.request<Journey[]>(`/sites/${id}/insights/journeys?${dateQuery(period, this.zone(id))}`, {}, () => []); }

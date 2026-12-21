@@ -109,6 +109,8 @@
   import SiteCard from '#lib/components/rollup/SiteCard.svelte';
   import PinToggle from '#lib/components/rollup/PinToggle.svelte';
   import PortfolioControls from '#lib/components/rollup/PortfolioControls.svelte';
+  import AttentionPanel from '#lib/components/rollup/AttentionPanel.svelte';
+  import { parseFocus } from '#lib/attention.ts';
   import {
     EMPTY_PORTFOLIO,
     PortfolioRequests,
@@ -383,7 +385,8 @@
   let source: EventSource | null = null;
   let theme = $state<Theme>('system');
   // Which traffic the overview, all-sites cards, and dimension reports count, for every site.
-  let traffic = $state<TrafficView>('human');
+  let preferredTraffic = $state<TrafficView>('human');
+  let traffic = $derived(page.url.searchParams.get('traffic') === 'human' ? 'human' : preferredTraffic);
   // Events bot detection left out of the open site's range, by reason.
   let excluded = $state<ExcludedTraffic | null>(null);
   let newGoal = $state(false);
@@ -401,7 +404,7 @@
 
   onMount(() => {
     theme = (localStorage.getItem('slimlytics_theme') ?? 'system') as Theme;
-    traffic = loadTrafficView();
+    preferredTraffic = loadTrafficView();
     api.useSession(browserSession);
     if (!api.accessToken && !demo) {
       void goto('/login');
@@ -493,6 +496,7 @@
   const siteParam = $derived(page.params.site);
   const viewParam = $derived(page.params.view);
   const rangeParam = $derived(parseRange(page.url.searchParams));
+  const attentionFocus = $derived(parseFocus(page.url.searchParams));
   $effect(() => {
     const route = { siteId: siteParam, segment: viewParam, nextRange: rangeParam };
     if (!sitesLoaded) return;
@@ -562,10 +566,16 @@
   /** Views whose numbers follow the traffic switch; goals, insights, visitors and the rest count people only. */
   const followsTraffic = $derived(!site || view === 'overview' || DIMENSION_VIEWS.includes(view));
   function changeTraffic(next: TrafficView) {
-    traffic = next;
+    preferredTraffic = next;
     saveTrafficView(next);
     // Every site's cards and the open view were counted under the old view.
     sitesRange = null;
+    if (page.url.searchParams.get('traffic') === 'human') {
+      const url = new URL(page.url.href);
+      url.searchParams.delete('traffic');
+      void goto(url, { replaceState: true });
+      return;
+    }
     if (site) void loadView();
     else void loadSites();
   }
@@ -884,7 +894,8 @@
     // midnight; the API reads only from/to (and compare), so this changes nothing else.
     const span = dates(range.period, site.timezone);
     const period = customPeriod(span.from, span.to);
-    const requestedWindow = `${loaded.id} ${loaded.view} ${loaded.range} ${period}`;
+    const focus = page.url.searchParams.get('focus');
+    const requestedWindow = `${loaded.id} ${loaded.view} ${loaded.range} ${period} ${focus ?? ''}`;
     const request = ++viewRequests;
     // Leaving a window and coming back starts it afresh: requests from the earlier visit stay
     // obsolete even though their key matches again.
@@ -987,7 +998,7 @@
       ].includes(view)
     )
     {
-      const rows = await api.report(site.id, view, period, shown);
+      const rows = await api.report(site.id, view, period, shown, focus);
       if (current()) report = rows;
     } else if (view === 'visitors') {
       const rows = await api.visitors(site.id, period);
@@ -1805,6 +1816,11 @@
           <span><strong>Not just people.</strong> {TRAFFIC_VIEW_NOTICE[traffic]}</span><button onclick={() => changeTraffic('human')}>Show people only</button>
         </div>
       {/if}
+      {#if site && attentionFocus && (view === 'pages' || view === 'referrers' || view === 'devices')}
+        <div class="alert page-alert" role="status">
+          <span><strong>From Needs attention:</strong> Filtered by {attentionFocus.dimension} <code>{attentionFocus.value}</code>. <a href={appHref(site.id, view, range)}>Clear filter</a></span>
+        </div>
+      {/if}
       {#if !site && workspace !== 'ready' && workspace !== 'empty' && !(workspace === 'error' && staleAt)}
         <WorkspaceState status={workspace} {error} onretry={() => void loadSites()} onadd={() => (newSite = true)} />
       {:else if loading && site}
@@ -1868,6 +1884,13 @@
           {/if}
         {/if}
         {#if portfolioError}<p class="rollup-note" role="status">{portfolioError}</p>{/if}
+        {#if sites.length && !demo}
+          <AttentionPanel
+            load={(days, sort) => api.attention(days, sort)}
+            siteIds={shownSites.map((item) => item.id)}
+            membershipKey={sites.map((item) => item.id).sort().join(',')}
+          />
+        {/if}
         {#if sites.length || portfolioReady}
           <div class="rollup-toolbar">
             <h3>Sites</h3>
