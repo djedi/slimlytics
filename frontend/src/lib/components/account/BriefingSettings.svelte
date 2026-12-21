@@ -18,6 +18,8 @@
   let { api, timeZone = browserTimeZone() }: { api: ApiClient; timeZone?: string } = $props();
 
   let email = $state('');
+  let emailVerified = $state(false);
+  let code = $state('');
   let emailAvailable = $state(false);
   let aiAvailable = $state(false);
   let subscriptions = $state<BriefingSubscription[]>([]);
@@ -35,12 +37,27 @@
     try {
       const settings = await api.briefings();
       email = settings.email;
+      emailVerified = settings.emailVerified === true;
       emailAvailable = settings.emailAvailable === true;
       aiAvailable = settings.aiAvailable === true;
       subscriptions = settings.subscriptions ?? [];
       deliveries = settings.deliveries ?? [];
     } catch (reason) {
       error = reason instanceof Error ? reason.message : 'Could not load email reports.';
+    }
+  }
+
+  async function verify(codeInput?: string) {
+    busy = true;
+    error = notice = '';
+    try {
+      emailVerified = (await api.verifyBriefingEmail(codeInput)).verified;
+      notice = emailVerified ? 'Email verified. Choose which reports to receive.' : 'Check your inbox. The code expires in 15 minutes.';
+      code = '';
+    } catch (reason) {
+      error = reason instanceof Error ? reason.message : 'Could not verify email.';
+    } finally {
+      busy = false;
     }
   }
 
@@ -102,13 +119,19 @@
       <h2 id="briefings-title">Email reports</h2>
       <p class="card-intro">
         A short email with portfolio changes, records, tracking issues, SEO opportunities, AI referrals and one
-        top action{email ? `, sent to ${email}` : ''}. Off until you turn it on; every email has an unsubscribe link.
+        top action{email ? `, sent to ${email}` : ''}. Off until you turn it on; every report has an unsubscribe link.
       </p>
     </div>
   </div>
 
   {#if error}<div class="alert" role="alert">{error}</div>{/if}
   {#if notice}<div class="console-notice" role="status">{notice}</div>{/if}
+  {#if emailAvailable && !emailVerified}
+    <p>Verify your account email before turning on reports.</p>
+    <button type="button" disabled={busy} onclick={() => void verify()}>Send verification code</button>
+    <label>Verification code<input bind:value={code} inputmode="numeric" autocomplete="one-time-code" maxlength="6" /></label>
+    <button type="button" disabled={busy || !/^\d{6}$/.test(code)} onclick={() => void verify(code)}>Verify email</button>
+  {/if}
   {#if !emailAvailable && subscriptions.length}
     <p class="console-empty">Email delivery is not set up on this server, so reports cannot be turned on yet.</p>
   {/if}
@@ -120,7 +143,7 @@
           <input
             type="checkbox"
             checked={sub.enabled}
-            disabled={busy || (!emailAvailable && !sub.enabled)}
+            disabled={busy || ((!emailAvailable || !emailVerified) && !sub.enabled)}
             aria-label={CADENCE_LABEL[sub.cadence]}
             onchange={(event) => void save(sub, { enabled: checked(event) })}
           />

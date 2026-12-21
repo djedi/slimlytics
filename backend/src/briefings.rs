@@ -121,7 +121,7 @@ pub struct SeoItem {
     pub potential_clicks: f64,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SiteDigest {
     pub site_id: Uuid,
     pub name: String,
@@ -134,6 +134,27 @@ pub struct SiteDigest {
     pub seo: Vec<SeoItem>,
     pub ai_visitors: i64,
     pub previous_ai_visitors: i64,
+    /// Whether retained tracking history covers the entire preceding comparison period.
+    pub comparison_available: bool,
+}
+
+impl Default for SiteDigest {
+    fn default() -> Self {
+        Self {
+            site_id: Uuid::nil(),
+            name: String::new(),
+            page_views: 0,
+            previous_page_views: 0,
+            visitors: 0,
+            previous_visitors: 0,
+            record: None,
+            tracking_issue: None,
+            seo: vec![],
+            ai_visitors: 0,
+            previous_ai_visitors: 0,
+            comparison_available: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -228,7 +249,7 @@ pub fn top_action(b: &Briefing) -> String {
     let drop = b
         .sites
         .iter()
-        .filter(|s| s.previous_page_views >= 50)
+        .filter(|s| s.comparison_available && s.previous_page_views >= 50)
         .filter_map(|s| change_percent(s.page_views, s.previous_page_views).map(|p| (s, p)))
         .filter(|(_, p)| *p <= -20.0)
         .min_by(|a, b| a.1.total_cmp(&b.1));
@@ -263,6 +284,7 @@ pub fn compose(
     let previous_views: i64 = b.sites.iter().map(|s| s.previous_page_views).sum();
     let visitors: i64 = b.sites.iter().map(|s| s.visitors).sum();
     let previous_visitors: i64 = b.sites.iter().map(|s| s.previous_visitors).sum();
+    let comparisons_available = b.sites.iter().all(|s| s.comparison_available);
     let issues = b
         .sites
         .iter()
@@ -280,7 +302,11 @@ pub fn compose(
     let mut subject = format!(
         "{title}: {} page views ({}) across {} site{}",
         thousands(views),
-        change_label(views, previous_views),
+        if comparisons_available {
+            change_label(views, previous_views)
+        } else {
+            "comparison unavailable".into()
+        },
         b.sites.len(),
         if b.sites.len() == 1 { "" } else { "s" }
     );
@@ -306,12 +332,20 @@ pub fn compose(
     line(&format!(
         "  Page views: {} ({} vs {previous})",
         thousands(views),
-        change_label(views, previous_views)
+        if comparisons_available {
+            change_label(views, previous_views)
+        } else {
+            "comparison unavailable".into()
+        }
     ));
     line(&format!(
         "  Visitors: {} ({})",
         thousands(visitors),
-        change_label(visitors, previous_visitors)
+        if comparisons_available {
+            change_label(visitors, previous_visitors)
+        } else {
+            "comparison unavailable".into()
+        }
     ));
     for (i, s) in b.sites.iter().enumerate() {
         line(&format!(
@@ -319,7 +353,11 @@ pub fn compose(
             i + 1,
             clean(&s.name, 80),
             thousands(s.page_views),
-            change_label(s.page_views, s.previous_page_views),
+            if s.comparison_available {
+                change_label(s.page_views, s.previous_page_views)
+            } else {
+                "comparison unavailable".into()
+            },
             thousands(s.visitors)
         ));
     }
@@ -386,14 +424,22 @@ pub fn compose(
     line(&format!(
         "  {} visitors from AI assistants ({})",
         thousands(ai),
-        change_label(ai, ai_previous)
+        if comparisons_available {
+            change_label(ai, ai_previous)
+        } else {
+            "comparison unavailable".into()
+        }
     ));
     for s in b.sites.iter().filter(|s| s.ai_visitors > 0) {
         line(&format!(
             "  {}: {} ({})",
             clean(&s.name, 80),
             thousands(s.ai_visitors),
-            change_label(s.ai_visitors, s.previous_ai_visitors)
+            if s.comparison_available {
+                change_label(s.ai_visitors, s.previous_ai_visitors)
+            } else {
+                "comparison unavailable".into()
+            }
         ));
     }
     if let Some(summary) = ai_summary.map(clean_summary).filter(|s| !s.is_empty()) {
@@ -422,15 +468,16 @@ pub fn ai_input(b: &Briefing) -> Value {
         "sites": b.sites.iter().enumerate().map(|(i, s)| json!({
             "label": format!("Site {}", i + 1),
             "pageViews": s.page_views,
-            "previousPageViews": s.previous_page_views,
+            "comparisonAvailable": s.comparison_available,
+            "previousPageViews": s.comparison_available.then_some(s.previous_page_views),
             "visitors": s.visitors,
-            "previousVisitors": s.previous_visitors,
+            "previousVisitors": s.comparison_available.then_some(s.previous_visitors),
             "newRecord": s.record.is_some(),
             "trackingIssue": s.tracking_issue.is_some(),
             "seoOpportunities": s.seo.len(),
             "seoPotentialClicks": s.seo.iter().map(|i| i.potential_clicks.round()).sum::<f64>(),
             "aiAssistantVisitors": s.ai_visitors,
-            "previousAiAssistantVisitors": s.previous_ai_visitors,
+            "previousAiAssistantVisitors": s.comparison_available.then_some(s.previous_ai_visitors),
         })).collect::<Vec<_>>(),
     })
 }
@@ -589,6 +636,9 @@ pub fn render_message(from: &str, email: &OutgoingEmail, date: DateTime<Utc>) ->
         ("List-Unsubscribe", format!("<{}>", email.unsubscribe_url)),
         ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click".into()),
     ] {
+        if email.unsubscribe_url.is_empty() && name.starts_with("List-") {
+            continue;
+        }
         out.push_str(&format!("{name}: {}\r\n", clean(&value, 2000)));
     }
     // Leave room for the field name and RFC 2047 delimiters on the first line.
@@ -1001,6 +1051,62 @@ mod tests {
             .text
             .contains("2. Beta Bcc: evil@example.test: 100 views (-67%)"));
         assert!(!a.text.contains("AI SUMMARY"));
+    }
+
+    #[test]
+    fn unavailable_history_does_not_create_comparisons() {
+        let mut b = sample();
+        b.sites[0].comparison_available = false;
+        b.sites[0].previous_page_views = 0;
+        b.sites[0].previous_visitors = 0;
+        b.sites[0].previous_ai_visitors = 0;
+        b.sites[1].comparison_available = false;
+        b.sites[1].previous_page_views = 10_000;
+        b.sites[1].previous_visitors = 10_000;
+        b.sites[1].previous_ai_visitors = 10_000;
+        b.sites[0].seo.clear();
+
+        let content = compose(&b, None, "a", "u");
+        assert!(
+            content.subject.contains("comparison unavailable"),
+            "{}",
+            content.subject
+        );
+        assert!(
+            content
+                .text
+                .contains("Page views: 1,300 (comparison unavailable vs previous 7 days)"),
+            "{}",
+            content.text
+        );
+        assert!(
+            content
+                .text
+                .contains("Visitors: 450 (comparison unavailable)"),
+            "{}",
+            content.text
+        );
+        assert!(
+            content
+                .text
+                .contains("1. Alpha Shop: 1,200 views (comparison unavailable), 400 visitors"),
+            "{}",
+            content.text
+        );
+        assert!(
+            content
+                .text
+                .contains("12 visitors from AI assistants (comparison unavailable)"),
+            "{}",
+            content.text
+        );
+        assert_eq!(top_action(&b), "Nothing needs your attention right now.");
+
+        let input = ai_input(&b);
+        assert_eq!(input["sites"][0]["comparisonAvailable"], false);
+        assert!(input["sites"][0]["previousPageViews"].is_null());
+        assert!(input["sites"][0]["previousVisitors"].is_null());
+        assert!(input["sites"][0]["previousAiAssistantVisitors"].is_null());
     }
 
     #[test]

@@ -387,7 +387,7 @@ async fn main() -> Result<()> {
         ),
         None => None,
     };
-    state = state.with_briefing_features(smtp.is_some(), summarizer.is_some());
+    state = state.with_briefing_features(smtp.clone(), summarizer.is_some());
     if let Some(config) = smtp {
         let briefing_state = state.clone();
         tokio::spawn(async move {

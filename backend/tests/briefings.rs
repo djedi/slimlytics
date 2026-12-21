@@ -63,14 +63,73 @@ async fn briefings_schedule_preview_deliver_retry_and_unsubscribe() {
     let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
     let pool = PgPoolOptions::new().connect(&url).await.unwrap();
     sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+    let (verification_port, verification_sink) = mail_sink().await;
     let identity = random_secret().into_bytes();
     let jwt = random_secret();
     let state = AppState::new(pool.clone(), jwt.clone(), identity.clone())
         .with_public_url("https://slimlytics.example.test")
         .unwrap()
-        .with_briefing_features(true, true);
+        .with_briefing_features(
+            Some(
+                SmtpConfig::parse(
+                    &format!("smtp://127.0.0.1:{verification_port}"),
+                    "reports@example.test",
+                )
+                .unwrap(),
+            ),
+            true,
+        );
     let router = app(state.clone());
     let (alice, alice_id, alice_email) = register(&router).await;
+    let verify = "/api/account/briefings/verification";
+    assert_eq!(
+        call(
+            &router,
+            "PUT",
+            "/api/account/briefings/daily",
+            &alice,
+            Some(json!({"enabled":true}))
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        call(&router, "POST", verify, &alice, Some(json!({}))).await,
+        (StatusCode::OK, json!({"verified":false}))
+    );
+    let wire = tokio::time::timeout(std::time::Duration::from_secs(3), verification_sink)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!wire.contains("List-Unsubscribe"));
+    use base64::Engine;
+    let encoded = wire
+        .split_once("\r\n\r\n")
+        .unwrap()
+        .1
+        .split_once("\r\n.")
+        .unwrap()
+        .0
+        .replace("\r\n", "");
+    let text = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(encoded)
+            .unwrap(),
+    )
+    .unwrap();
+    let code = text
+        .split_whitespace()
+        .find(|s| s.len() == 6 && s.bytes().all(|v| v.is_ascii_digit()))
+        .unwrap();
+    for status in [StatusCode::OK, StatusCode::BAD_REQUEST] {
+        assert_eq!(
+            call(&router, "POST", verify, &alice, Some(json!({"code":code})))
+                .await
+                .0,
+            status
+        );
+    }
     let (bob, _, _) = register(&router).await;
     let (site, site_name) = create_site(&router, &alice).await;
     let (_, bob_site_name) = create_site(&router, &bob).await;
@@ -115,7 +174,10 @@ async fn briefings_schedule_preview_deliver_retry_and_unsubscribe() {
 
     // AI summaries cannot be chosen on a server without a summarizer.
     let plain = app(AppState::new(pool.clone(), jwt.clone(), identity.clone())
-        .with_briefing_features(true, false));
+        .with_briefing_features(
+            Some(SmtpConfig::parse("smtp://127.0.0.1:1", "reports@example.test").unwrap()),
+            false,
+        ));
     let (status, body) = call(
         &plain,
         "PUT",
@@ -195,6 +257,7 @@ async fn briefings_schedule_preview_deliver_retry_and_unsubscribe() {
     .await;
     assert_eq!(status, StatusCode::OK, "{preview}");
     let text = preview["text"].as_str().unwrap();
+    assert!(text.contains("comparison unavailable"), "{text}");
     assert!(text.contains(&site_name), "{text}");
     assert!(!text.contains(&bob_site_name), "{text}");
     assert!(text.contains("best day in a year"), "{text}");
@@ -483,9 +546,13 @@ async fn cross_zone_coverage() {
         .unwrap();
     sqlx::migrate!("../migrations").run(&pool).await.unwrap();
     let state = AppState::new(pool.clone(), random_secret(), random_secret().into_bytes())
-        .with_briefing_features(true, false);
+        .with_briefing_features(
+            Some(SmtpConfig::parse("smtp://127.0.0.1:1", "reports@example.test").unwrap()),
+            false,
+        );
     let router = app(state.clone());
-    let (token, user, _) = register(&router).await;
+    let (token, user, email) = register(&router).await;
+    confirm_email(&pool, user, &email).await;
     let (site, _) = create_site(&router, &token).await;
     let site = site.parse::<uuid::Uuid>().unwrap();
     sqlx::query("UPDATE sites SET timezone='America/Los_Angeles' WHERE id=$1")
@@ -598,6 +665,18 @@ async fn mail_sink() -> (u16, tokio::task::JoinHandle<String>) {
         log
     });
     (port, handle)
+}
+
+async fn confirm_email(pool: &PgPool, user: Uuid, email: &str) {
+    sqlx::query(
+        "INSERT INTO briefing_email_verifications(user_id,email,code_hash,expires_at,verified_at)
+         VALUES($1,$2,repeat('0',64),now(),now())",
+    )
+    .bind(user)
+    .bind(email)
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn seed_history(pool: &PgPool, site: &str, today: NaiveDate) {

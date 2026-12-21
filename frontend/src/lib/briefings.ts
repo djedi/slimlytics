@@ -32,6 +32,7 @@ export interface BriefingDelivery {
 export interface BriefingSettings {
   email: string;
   emailAvailable: boolean;
+  emailVerified: boolean;
   aiAvailable: boolean;
   subscriptions: BriefingSubscription[];
   deliveries: BriefingDelivery[];

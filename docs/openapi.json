@@ -141,6 +141,19 @@
         }
       }
     },
+    "/api/account/briefings/verification": {
+      "post": {
+        "tags": ["Account"],
+        "summary": "Request or confirm email report verification",
+        "description": "Session only. Send {} to request a code, or provide the six digits to verify the current account address.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "properties": {"code": {"type": "string", "pattern": "^[0-9]{6}$"}}}}}},
+        "responses": {
+          "200": {"description": "Verification state", "content": {"application/json": {"schema": {"type": "object", "properties": {"verified": {"type": "boolean"}}}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "429": {"description": "Too many requests"}
+        }
+      }
+    },
     "/api/account/briefings": {
       "get": {
         "tags": ["Account"],

@@ -667,7 +667,10 @@ export class ApiClient {
   readNotification(id: string) { return this.request<AlertNotification>(`/account/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }); }
   /** The caller's daily briefing and weekly report settings and recent deliveries. */
   briefings() {
-    return this.request<BriefingSettings>('/account/briefings', {}, () => ({ email: '', emailAvailable: false, aiAvailable: false, subscriptions: [], deliveries: [] }));
+    return this.request<BriefingSettings>('/account/briefings', {}, () => ({ email: '', emailAvailable: false, emailVerified: false, aiAvailable: false, subscriptions: [], deliveries: [] }));
+  }
+  verifyBriefingEmail(code?: string) {
+    return this.request<{ verified: boolean }>('/account/briefings/verification', { method: 'POST', body: JSON.stringify({ code }) });
   }
   saveBriefing(cadence: BriefingCadence, input: BriefingInput) {
     return this.request<BriefingSubscription>(`/account/briefings/${cadence}`, { method: 'PUT', body: JSON.stringify(input) });

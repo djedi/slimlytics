@@ -39,7 +39,7 @@ const delivery = (status: BriefingDelivery['status']): BriefingDelivery => ({
 function settings(extra: Partial<Settings> = {}): Settings {
   return {
     email: 'fixture@example.test',
-    emailAvailable: true,
+    emailAvailable: true, emailVerified: true,
     aiAvailable: false,
     subscriptions: [subscription('daily'), subscription('weekly')],
     deliveries: [],
@@ -53,6 +53,7 @@ function fakeApi(list: Settings) {
     const body = init.body && typeof init.body === 'string' && init.body.startsWith('{') ? JSON.parse(init.body) : undefined;
     calls.push({ url, method: init.method ?? 'GET', body });
     const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json' } });
+    if (url.endsWith('/verification')) return json({ verified: body.code === '012345' });
     if (url.endsWith('/preview')) {
       return json({ cadence: 'daily', subject: 'Daily briefing: 5 page views (new) across 1 site', text: 'TOP ACTION\n  Nothing needs your attention right now.', aiSummary: false, aiInput: { sites: [] }, period: { from: '2026-12-20', to: '2026-12-20', timezone: 'UTC' } });
     }
@@ -81,6 +82,17 @@ describe('briefing helpers', () => {
 });
 
 describe('BriefingSettings', () => {
+  it('requires mailbox confirmation without automatically enabling reports', async () => {
+    const { api } = fakeApi(settings({ emailVerified: false }));
+    render(BriefingSettings, { api, timeZone: 'UTC' });
+    const toggle = await screen.findByRole('checkbox', { name: 'Daily briefing' });
+    expect(toggle).toBeDisabled();
+    await fireEvent.click(screen.getByText('Send verification code'));
+    await fireEvent.input(await screen.findByLabelText('Verification code'), { target: { value: '012345' } });
+    await fireEvent.click(screen.getByText('Verify email'));
+    await waitFor(() => expect(toggle).toBeEnabled());
+    expect(toggle).not.toBeChecked();
+  });
   it('opts in with the browser time zone and a chosen hour', async () => {
     const { api, calls } = fakeApi(settings());
     render(BriefingSettings, { api, timeZone: 'Europe/Berlin' });

@@ -8,6 +8,7 @@ use crate::briefings::{
 };
 use chrono::Weekday;
 use chrono_tz::Tz;
+use sha2::{Digest, Sha256};
 
 /// Sites summarised per email; the rest are counted and linked.
 const MAX_SITES: usize = 25;
@@ -15,6 +16,7 @@ const MAX_SITES: usize = 25;
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/account/briefings", get(list))
+        .route("/api/account/briefings/verification", post(verify_email))
         .route("/api/account/briefings/{cadence}", put(save))
         .route("/api/account/briefings/{cadence}/preview", get(preview))
         .route(
@@ -32,6 +34,24 @@ struct SubscriptionInput {
     send_hour: Option<i16>,
     weekday: Option<i16>,
     ai_summary: Option<bool>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct VerificationInput {
+    code: Option<String>,
+}
+
+const VERIFICATION_TTL_MINUTES: i64 = 15;
+const VERIFICATION_REQUEST_LIMIT: i64 = 3;
+const VERIFICATION_REQUEST_WINDOW_MINUTES: i64 = 15;
+const VERIFICATION_ATTEMPT_LIMIT: i16 = 5;
+
+fn verification_hash(code: &str) -> String {
+    Sha256::digest(code.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 type SubscriptionRow = (
@@ -78,6 +98,120 @@ fn parse_tz(value: &str) -> Option<Tz> {
     value.parse::<Tz>().ok()
 }
 
+async fn verified_email(pool: &PgPool, user: Uuid, email: &str) -> Result<bool, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM briefing_email_verifications WHERE user_id=$1 AND email=$2
+         AND verified_at IS NOT NULL)",
+    )
+    .bind(user)
+    .bind(email)
+    .fetch_one(pool)
+    .await?)
+}
+
+/// Requests or consumes an address confirmation. Codes are never stored in clear text, and both
+/// paths run under an account lock so a confirmation cannot race an email-address change.
+async fn verify_email(
+    State(state): State<AppState>,
+    caller: Caller,
+    Json(input): Json<VerificationInput>,
+) -> Result<Json<Value>, ApiError> {
+    session_only(&caller)?;
+    let mut tx = state.pool.begin().await?;
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(caller.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    if let Some(code) = input.code {
+        let code = code.trim();
+        if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(ApiError::BadRequest("code must be six digits".into()));
+        }
+        let updated: Option<bool> = sqlx::query_scalar(
+            "UPDATE briefing_email_verifications SET verified_at=now()
+             WHERE id=(SELECT id FROM briefing_email_verifications WHERE user_id=$1 AND email=$2
+               AND verified_at IS NULL AND expires_at>now() AND attempts<$3
+               ORDER BY requested_at DESC LIMIT 1 FOR UPDATE)
+               AND code_hash=$4 RETURNING true",
+        )
+        .bind(caller.user_id)
+        .bind(&email)
+        .bind(VERIFICATION_ATTEMPT_LIMIT)
+        .bind(verification_hash(code))
+        .fetch_optional(&mut *tx)
+        .await?;
+        if updated.is_none() {
+            sqlx::query(
+                "UPDATE briefing_email_verifications SET attempts=attempts+1 WHERE id=(
+                   SELECT id FROM briefing_email_verifications WHERE user_id=$1 AND email=$2
+                   AND verified_at IS NULL AND expires_at>now() AND attempts<$3
+                   ORDER BY requested_at DESC LIMIT 1 FOR UPDATE)",
+            )
+            .bind(caller.user_id)
+            .bind(&email)
+            .bind(VERIFICATION_ATTEMPT_LIMIT)
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Err(ApiError::BadRequest(
+                "invalid or expired confirmation code".into(),
+            ));
+        }
+        tx.commit().await?;
+        return Ok(Json(json!({"verified": true})));
+    }
+    let verified: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT FROM briefing_email_verifications WHERE user_id=$1 AND email=$2
+         AND verified_at IS NOT NULL)",
+    )
+    .bind(caller.user_id)
+    .bind(&email)
+    .fetch_one(&mut *tx)
+    .await?;
+    if verified {
+        tx.commit().await?;
+        return Ok(Json(json!({"verified": true})));
+    }
+    let recent: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM briefing_email_verifications WHERE user_id=$1
+         AND requested_at>now()-make_interval(mins=>$2)",
+    )
+    .bind(caller.user_id)
+    .bind(VERIFICATION_REQUEST_WINDOW_MINUTES as i32)
+    .fetch_one(&mut *tx)
+    .await?;
+    if recent >= VERIFICATION_REQUEST_LIMIT {
+        return Err(ApiError::RateLimited);
+    }
+    let config = state
+        .briefing_email
+        .clone()
+        .ok_or_else(|| ApiError::BadRequest("Email delivery is not configured".into()))?;
+    sqlx::query("UPDATE briefing_email_verifications SET expires_at=now() WHERE user_id=$1 AND verified_at IS NULL AND expires_at>now()")
+        .bind(caller.user_id).execute(&mut *tx).await?;
+    let code = format!("{:06}", rand::random::<u32>() % 1_000_000);
+    sqlx::query(
+        "INSERT INTO briefing_email_verifications(user_id,email,code_hash,expires_at)
+                 VALUES($1,$2,$3,now()+make_interval(mins=>$4))",
+    )
+    .bind(caller.user_id)
+    .bind(&email)
+    .bind(verification_hash(&code))
+    .bind(VERIFICATION_TTL_MINUTES as i32)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    // Release the account lock before network I/O; failed sends count against the request limit.
+    b::SmtpMailer { config }.send(&OutgoingEmail {
+        to: email,
+        subject: "Verify your Slimlytics report address".into(),
+        text: format!("Verification code: {code} (valid for 15 minutes). If you did not request email reports, ignore this message. Do not share this code."),
+        unsubscribe_url: String::new(),
+        message_id: format!("{}@slimlytics", Uuid::new_v4()),
+    }).await.map_err(|_| ApiError::Internal)?;
+    Ok(Json(json!({"verified": false})))
+}
+
 async fn list(State(state): State<AppState>, caller: Caller) -> Result<Json<Value>, ApiError> {
     session_only(&caller)?;
     let user = caller.user_id;
@@ -117,7 +251,8 @@ async fn list(State(state): State<AppState>, caller: Caller) -> Result<Json<Valu
     .await?;
     Ok(Json(json!({
         "email": email,
-        "emailAvailable": state.briefing_email,
+        "emailVerified": verified_email(&state.pool, user, &email).await?,
+        "emailAvailable": state.briefing_email.is_some(),
         "aiAvailable": state.briefing_ai,
         "subscriptions": subscriptions,
         "deliveries": deliveries.into_iter().map(delivery_json).collect::<Vec<_>>(),
@@ -186,10 +321,24 @@ async fn save(
     }
     let day = b::weekday_from_iso(weekday)
         .ok_or_else(|| ApiError::BadRequest("weekday must be 1 (Monday) to 7 (Sunday)".into()))?;
-    if enabled && input.enabled == Some(true) && !state.briefing_email {
+    if enabled && state.briefing_email.is_none() {
         return Err(ApiError::BadRequest(
             "email delivery is not configured on this server".into(),
         ));
+    }
+    if enabled {
+        let confirmed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM briefing_email_verifications v JOIN users u ON u.id=v.user_id
+             WHERE v.user_id=$1 AND v.email=u.email AND v.verified_at IS NOT NULL)",
+        )
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !confirmed {
+            return Err(ApiError::BadRequest(
+                "confirm your account email before enabling briefings".into(),
+            ));
+        }
     }
     if ai_summary && input.ai_summary == Some(true) && !state.briefing_ai {
         return Err(ApiError::BadRequest(
@@ -384,8 +533,11 @@ async fn build_briefing(
     coverage_start: Option<NaiveDate>,
 ) -> Result<Briefing, ApiError> {
     let tz = parse_tz(timezone).unwrap_or(Tz::UTC);
-    let sites: Vec<(Uuid, String, String)> = sqlx::query_as(
-        "SELECT s.id,s.name,s.timezone FROM sites s
+    let sites: Vec<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
+        "SELECT s.id,s.name,s.timezone,
+           GREATEST(s.created_at,s.tracking_history_start,
+             now() - make_interval(days => s.retention_days))
+         FROM sites s
          JOIN site_memberships m ON m.site_id=s.id AND m.user_id=$1
          ORDER BY lower(s.name),s.id",
     )
@@ -415,10 +567,16 @@ async fn build_briefing(
     let previous_to = from - ChronoDuration::days(1);
     let previous_from = previous_to - ChronoDuration::days(days - 1);
     let mut digests = Vec::new();
-    for (site, name, site_tz) in sites.into_iter().take(MAX_SITES) {
+    for (site, name, site_tz, retained_since) in sites.into_iter().take(MAX_SITES) {
+        // As in portfolio attention, never compare against a period that retention may have
+        // removed. The dates are site-local because rollups and event bounds are site-local.
+        let comparison_available = date_bounds(previous_from, previous_to, &site_tz)
+            .map(|(start, _, _)| retained_since <= start)
+            .unwrap_or(false);
         let mut d = SiteDigest {
             site_id: site,
             name,
+            comparison_available,
             ..Default::default()
         };
         // Daily rollups are keyed by each site's local date; the period's dates are the
@@ -736,7 +894,9 @@ pub async fn deliver_briefings(
             "SELECT s.enabled,u.email,u.disabled_at IS NULL FROM briefing_subscriptions s
              JOIN users u ON u.id=s.user_id JOIN briefing_deliveries d ON d.subscription_id=s.id
              WHERE s.id=$1 AND d.id=$2 AND d.locked_until=$3 AND d.status='delivering'
-             AND d.site_ids <@ ARRAY(SELECT site_id FROM site_memberships WHERE user_id=s.user_id)",
+             AND d.site_ids <@ ARRAY(SELECT site_id FROM site_memberships WHERE user_id=s.user_id)
+             AND EXISTS(SELECT FROM briefing_email_verifications v WHERE v.user_id=s.user_id
+               AND v.email=u.email AND v.verified_at IS NOT NULL)",
         )
         .bind(subscription)
         .bind(id)

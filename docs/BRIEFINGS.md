@@ -2,7 +2,7 @@
 
 Slimlytics can email you a short summary of up to 25 sites you belong to (alphabetically): a **daily briefing** about
 yesterday, and/or a **weekly report** about the last seven days. Both are **opt-in and personal**:
-nothing is sent until you turn one on, and each goes only to your own account address.
+no report is sent until you turn one on, and each goes only to your own account address.
 
 Each email contains, in plain text:
 
@@ -17,7 +17,11 @@ Each email contains, in plain text:
 
 The text is **deterministic**: the same data always produces the same email.
 
+If any included site lacks a full prior period because tracking started recently or retention removed history, the portfolio comparison is unavailable. Affected sites cannot trigger a traffic-drop action. Missing prior metrics are null in AI input.
+
 ## Setting up
+
+In Account → Email reports, choose **Send verification code** and enter the six digits from your account inbox. Choose **Verify email** before opting in. Verification alone does not enable reports. Only the latest code works, for 15 minutes and up to five attempts. Requests are limited to three per account per 15 minutes, including SMTP failures. Request a new code if delivery fails.
 
 Open **Account → Email reports**:
 
@@ -106,7 +110,8 @@ For local testing, point `SMTP_URL` at a mail sink such as Mailpit (`smtp://127.
 
 Session only (API tokens receive `403`).
 
-* `GET /api/account/briefings` — `{ email, emailAvailable, aiAvailable, subscriptions[], deliveries[] }`.
+* `GET /api/account/briefings` — `{ email, emailVerified, emailAvailable, aiAvailable, subscriptions[], deliveries[] }`.
+* `POST /api/account/briefings/verification` — `{}` sends a code; `{"code":"012345"}` verifies it. Returns `{ verified }`.
 * `PUT /api/account/briefings/{daily|weekly}` — `{ enabled, timezone, sendHour, weekday, aiSummary }`;
   omitted fields keep their values. Returns the subscription with `nextRunAt`.
 * `GET /api/account/briefings/{daily|weekly}/preview` — `{ subject, text, aiInput, period }`.

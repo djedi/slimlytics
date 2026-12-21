@@ -167,7 +167,7 @@ pub struct AppState {
     /// Full git commit id of the running release, reported by `/health` for deployment smoke checks.
     revision: Option<Arc<String>>,
     /// Email briefings (#145): whether an SMTP mailer and an optional AI summarizer are configured.
-    briefing_email: bool,
+    briefing_email: Option<crate::briefings::SmtpConfig>,
     briefing_ai: bool,
 }
 impl AppState {
@@ -196,13 +196,17 @@ impl AppState {
             http: reqwest::Client::new(),
             previous_visitors: Arc::new(DashMap::new()),
             revision: None,
-            briefing_email: false,
+            briefing_email: None,
             briefing_ai: false,
         }
     }
     /// Records which briefing features this server can deliver; the API reports them so the UI
     /// never offers an option that cannot work.
-    pub fn with_briefing_features(mut self, email: bool, ai: bool) -> Self {
+    pub fn with_briefing_features(
+        mut self,
+        email: Option<crate::briefings::SmtpConfig>,
+        ai: bool,
+    ) -> Self {
         self.briefing_email = email;
         self.briefing_ai = ai;
         self
