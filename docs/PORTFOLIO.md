@@ -23,7 +23,8 @@ this browser; if that group is deleted elsewhere the view falls back to All site
 ## Lost access
 
 When you are removed from a site, or it is deleted, it disappears from your pins and groups
-automatically. Empty groups stay until you delete them. If pins and groups fail to load the
+automatically. You can still rename or delete empty groups even after losing your last site.
+If pins and groups fail to load the
 dashboard shows all sites with a short notice. Dashboard refreshes retry automatically. If a later
 refresh fails, the last loaded view and any open editor stay in place.
 

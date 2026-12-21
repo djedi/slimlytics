@@ -1,16 +1,21 @@
-/** Publish only the newest read that did not overlap any write. */
+/** A newer poll supersedes a read only on completion; writes invalidate immediately. */
 export class PortfolioRequests {
   private generation = 0;
+  private published = 0;
   private pending = 0;
 
   read() {
     if (this.pending) return;
     const generation = ++this.generation;
-    return () => generation === this.generation;
+    return () => {
+      if (generation < this.published) return false;
+      this.published = generation;
+      return true;
+    };
   }
 
   async write<T>(operation: () => Promise<T>): Promise<T> {
-    this.generation++;
+    this.published = ++this.generation;
     this.pending++;
     try {
       return await operation();

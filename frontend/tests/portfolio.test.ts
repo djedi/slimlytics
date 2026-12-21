@@ -26,8 +26,8 @@ describe('portfolio organization', () => {
     const requests = new PortfolioRequests();
     const first = requests.read()!;
     const latest = requests.read()!;
-    expect(first()).toBe(false);
     expect(latest()).toBe(true);
+    expect(first()).toBe(false);
     let finish!: () => void;
     const pin = requests.write(() => new Promise<void>(resolve => { finish = resolve; }));
     await expect(requests.write(async () => { throw new Error('duplicate'); })).rejects.toThrow('duplicate');
@@ -36,6 +36,24 @@ describe('portfolio organization', () => {
     await pin;
     expect(latest()).toBe(false);
     expect(requests.read()!()).toBe(true);
+  });
+  it('publishes slow reads even when another poll has started', () => {
+    const requests = new PortfolioRequests();
+    const slow = requests.read()!;
+    const poll = requests.read()!;
+    expect(slow()).toBe(true);
+    expect(poll()).toBe(true);
+    expect(slow()).toBe(false);
+  });
+  it('can rename a surviving group after the last membership disappears', async () => {
+    const onsave = vi.fn();
+    const ui = render(PortfolioControls, { sites: [], portfolio, filter: 'group:g2',
+      onfilter: vi.fn(), onsave, ondelete: vi.fn() });
+    expect(ui.getByRole('button', { name: 'Delete group Empty' })).toBeEnabled();
+    await fireEvent.click(ui.getByRole('button', { name: 'Edit group Empty' }));
+    await fireEvent.input(ui.getByRole('textbox'), { target: { value: 'Archive' } });
+    await fireEvent.click(ui.getByRole('button', { name: 'Save group' }));
+    expect(onsave).toHaveBeenCalledWith({ id: 'g2', name: 'Archive', siteIds: [] });
   });
   it('renders visible counts and keeps a failed edit without allowing conflicting actions', async () => {
     const onsave = vi.fn().mockRejectedValue(new Error('Duplicate name'));

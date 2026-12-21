@@ -1723,7 +1723,7 @@
           <div>
             <p class="eyebrow">Portfolio pulse</p>
             <h2>Your sites at a glance</h2>
-            <p class="muted">Traffic across all properties {periodText(range.period)}.</p>
+            <p class="muted">Traffic across {portfolioFilter === 'all' ? 'all' : 'selected'} properties {periodText(range.period)}.</p>
           </div>
           <button class="primary" onclick={() => (newSite = true)}><Plus size={16} /> Add site</button>
         </section>
@@ -1756,7 +1756,6 @@
               <small>with visits {periodText(range.period)}</small>
             </div>
           </section>
-          {#if portfolioError}<p class="rollup-note" role="status">{portfolioError}</p>{/if}
           {#if unavailableSites && !summariesPending}
             <p class="rollup-note" role="status">
               Totals exclude {unavailableSites}
@@ -1773,6 +1772,9 @@
               onadd={() => (newSite = true)}
             />
           {/if}
+        {/if}
+        {#if portfolioError}<p class="rollup-note" role="status">{portfolioError}</p>{/if}
+        {#if sites.length || portfolioReady}
           <div class="rollup-toolbar">
             <h3>Sites</h3>
             {#if portfolioReady}
@@ -1785,6 +1787,7 @@
               ondelete={deleteGroup}
             />
             {/if}
+            {#if sites.length}
             <label class="sort-picker"
               ><span>Sort by</span><select bind:value={siteSort}
                 ><option value="visitors">Most visitors</option><option value="change"
@@ -1792,7 +1795,10 @@
                 ><option value="name">Name</option></select
               ></label
             >
+            {/if}
           </div>
+        {/if}
+        {#if sites.length}
           <div class="site-grid rollup-grid">
             {#each sortedSites as item (item.id)}
               <div class="pinnable-card">
