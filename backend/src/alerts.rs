@@ -775,11 +775,11 @@ pub async fn measure(
     .bind(now)
     .fetch_one(pool)
     .await?;
-    // Whole days of history in the 7-day baseline window.
+    // Use elapsed days: the counts include partial days of tracking.
     let baseline_days = first_seen
         .map(|first| {
             let span = (now - Duration::days(1) - first).num_seconds() as f64 / 86_400.0;
-            span.ceil().clamp(0.0, 7.0)
+            span.clamp(0.0, 7.0)
         })
         .unwrap_or(0.0);
     if needs(&[
@@ -922,7 +922,8 @@ pub async fn measure(
                  WHERE s.id=$1 AND r.host<>lower(s.domain) AND r.host<>'www.'||lower(s.domain)
                    AND NOT r.host=ANY(SELECT lower(d) FROM unnest(s.internal_domains) d)
                    AND NOT EXISTS (
-                     SELECT 1 FROM events p WHERE p.site_id=$1 AND lower(p.referrer_host)=r.host
+                     SELECT 1 FROM events p WHERE p.site_id=$1 AND p.traffic_class='human'
+                       AND lower(p.referrer_host)=r.host
                        AND p.occurred_at>$2-interval '31 days' AND p.occurred_at<=$2-interval '1 day')
                  ORDER BY r.visitors DESC,r.host",
             )

@@ -516,6 +516,9 @@ async fn alert_rules_fire_recover_and_deliver_durably() {
     evaluate_alerts(&pool, at).await.unwrap();
     assert_eq!(count().await, 0, "short tracking history");
     pageview(&pool, &site, now - Duration::days(32), None).await;
+    pageview(&pool, &site, now - Duration::days(12), Some("b.test")).await;
+    sqlx::query("UPDATE events SET traffic_class='bot' WHERE site_id=$1::uuid AND referrer_host='b.test' AND occurred_at<$2")
+        .bind(&site).bind(now - Duration::days(10)).execute(&pool).await.unwrap();
     for (minute, days, expected) in [
         (1, 7, 0),
         (2, 90, 0),
@@ -705,8 +708,39 @@ async fn alert_rules_fire_recover_and_deliver_durably() {
         json!([[true, 75.0], ["triggered", "recovered"]])
     );
 
+    // Four views per hour: 296 baseline views in 73 hours, not four days.
+    let (owner, _) = register(&router).await;
+    let steady = create_site(&router, &owner).await;
+    let spike = format!("/api/sites/{steady}/alerts/trafficSpike");
+    assert_eq!(
+        call(
+            &router,
+            "PUT",
+            &spike,
+            &owner,
+            Some(json!({"enabled":true,"threshold":25}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    for hour in 0..=97 {
+        for _ in 0..4 {
+            pageview(&pool, &steady, now - Duration::hours(hour), None).await;
+        }
+    }
+    evaluate_alerts(&pool, now).await.unwrap();
+    assert!(notification_kinds(&router, &owner).await.is_empty());
+    for _ in 0..50 {
+        pageview(&pool, &steady, now, None).await;
+    }
+    evaluate_alerts(&pool, now + Duration::minutes(1))
+        .await
+        .unwrap();
+    assert_eq!(notification_kinds(&router, &owner).await.len(), 1);
+
     // Do not leave expired events or pending work for other worker tests.
-    for fixture in [&foreign, &site] {
+    for fixture in [&foreign, &site, &steady] {
         sqlx::query("DELETE FROM sites WHERE id=$1::uuid")
             .bind(fixture)
             .execute(&pool)
