@@ -40,10 +40,11 @@ use crate::{
         bind_all, conditions as filter_conditions, describe as describe_filters,
         find as find_dimension, is_session as is_session_dimension, names as dimension_names,
         parse_filters, sql_timezone, Bind as FilterBind, Dimension as ReportDimension,
-        Filter as ReportFilter, CHANNEL_SQL_AT_4, CHANNEL_SQL_AT_6, EVENT_DIMENSIONS, MAX_FILTERS,
-        MAX_TIME_ROWS, MAX_VALUES as MAX_FILTER_VALUES,
-        MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH, OPS as FILTER_OPS, REFERRER_SQL,
-        SEARCH_CONSOLE_DIMENSIONS, SOURCE_SQL,
+        Filter as ReportFilter, CHANNEL_SQL_AT_4, CHANNEL_SQL_AT_6, DAILY_CONVERSIONS_SQL,
+        EVENT_DIMENSIONS, MAX_FILTERS, MAX_TIME_ROWS, MAX_VALUES as MAX_FILTER_VALUES,
+        MAX_VALUE_LENGTH as MAX_FILTER_VALUE_LENGTH, OPS as FILTER_OPS, ORGANIC_LANDINGS_SQL,
+        REFERRER_SQL, SEARCH_CONSOLE_DIMENSIONS, SEARCH_PAGE_DAILY_CLICKS_SQL,
+        SEARCH_QUERY_PAGES_SQL, SOURCE_SQL,
     },
     reporting::{
         compare_bounds, compare_shift, date_bounds, hour_slots, DateBounds, HourSlot, TrafficView,
@@ -51,8 +52,9 @@ use crate::{
     search_console::{
         authorization_url, decrypt_token, domain_property, encrypt_token, forbidden_message,
         integration_status, missing_scopes, oauth_state, preferred_property, previous_period,
-        refresh_date_range, seo_opportunities, site_resource_url, state_hash, verification_request,
-        verified_property_urls, IntegrationStatus, SearchConsoleConfig, SeoKind, SeoMetric,
+        refresh_date_range, search_landings, seo_opportunities, site_resource_url, state_hash,
+        verification_request, verified_property_urls, IntegrationStatus, LandingInputs,
+        LandingThresholds, OrganicLanding, QueryPage, SearchConsoleConfig, SeoKind, SeoMetric,
         SeoSource, SeoThresholds,
     },
     server_ingest::{
@@ -686,6 +688,10 @@ pub fn app(state: AppState) -> Router {
         .route(
             "/api/sites/{site_id}/reports/seo-opportunities",
             get(seo_opportunities_report),
+        )
+        .route(
+            "/api/sites/{site_id}/reports/search-landings",
+            get(search_landings_report),
         )
         .route(
             "/api/sites/{site_id}/integrations/bing",
@@ -4796,6 +4802,124 @@ async fn search_console_report(
 /// Longest current period for SEO opportunities, the same year the other search reports allow.
 const SEO_MAX_DAYS: i64 = 366;
 type SeoRow = (String, NaiveDate, String, f64, f64, Option<f64>, f64);
+
+/// A cached Search Console page URL with sensitive query parameters redacted, or `None` when it
+/// is not a credential-free URL.
+fn clean_search_page(page: &str) -> Option<String> {
+    let clean = sanitize_url(page).ok()?;
+    let url = Url::parse(&clean).ok()?;
+    (url.username().is_empty() && url.password().is_none()).then_some(clean)
+}
+
+/// Competing pages, weak landing matches, valuable organic landing pages and aggregate
+/// correlations for a period, from cached Search Console rows and the site's own sessions.
+async fn search_landings_report(
+    State(s): State<AppState>,
+    CurrentUser(u): CurrentUser,
+    Path(site): Path<Uuid>,
+    Query(q): Query<RangeQuery>,
+) -> Result<Json<Value>, ApiError> {
+    require_site(&s.pool, u, site, false).await?;
+    if q.to < q.from || (q.to - q.from).num_days() > SEO_MAX_DAYS {
+        return Err(ApiError::BadRequest("invalid date range".into()));
+    }
+    let (range, _) = bounds(&s.pool, site, q.from, q.to).await?;
+    let hosts = internal_referrer_hosts(&s.pool, site).await?;
+
+    let connected: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM search_console_integrations
+                       WHERE site_id=$1 AND property_url IS NOT NULL)",
+    )
+    .bind(site)
+    .fetch_one(&s.pool)
+    .await?;
+    let pairs: Vec<(String, String, f64, f64, Option<f64>)> =
+        sqlx::query_as(SEARCH_QUERY_PAGES_SQL)
+            .bind(site)
+            .bind(q.from)
+            .bind(q.to)
+            .fetch_all(&s.pool)
+            .await?;
+    let pairs: Vec<QueryPage> = pairs
+        .into_iter()
+        .filter_map(|(query, page, clicks, impressions, position)| {
+            Some(QueryPage {
+                query,
+                page: clean_search_page(&page)?,
+                clicks,
+                impressions,
+                position,
+                ranked_impressions: if position.is_some() { impressions } else { 0.0 },
+            })
+        })
+        .collect();
+    let page_daily_clicks: Vec<(String, NaiveDate, f64)> =
+        sqlx::query_as(SEARCH_PAGE_DAILY_CLICKS_SQL)
+            .bind(site)
+            .bind(q.from)
+            .bind(q.to)
+            .fetch_all(&s.pool)
+            .await?;
+    let page_daily_clicks: Vec<_> = page_daily_clicks
+        .into_iter()
+        .filter_map(|(page, date, clicks)| Some((clean_search_page(&page)?, date, clicks)))
+        .collect();
+    let covered: BTreeSet<NaiveDate> = sqlx::query_scalar(
+        "SELECT DISTINCT metric_date FROM search_console_metrics
+         WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3",
+    )
+    .bind(site)
+    .bind(q.from)
+    .bind(q.to)
+    .fetch_all(&s.pool)
+    .await?
+    .into_iter()
+    .collect();
+
+    let landings: Vec<(String, f64, f64)> = sqlx::query_as(ORGANIC_LANDINGS_SQL)
+        .bind(site)
+        .bind(range.0)
+        .bind(range.1)
+        .bind(&hosts)
+        .fetch_all(&s.pool)
+        .await?;
+    let landings: Vec<OrganicLanding> = landings
+        .into_iter()
+        .map(|(path, sessions, converting_sessions)| OrganicLanding {
+            path,
+            sessions,
+            converting_sessions,
+        })
+        .collect();
+    // Google reports Pacific calendar dates, independent of the site's attribution range.
+    const SEARCH_ZONE: &str = "America/Los_Angeles";
+    let search_range = date_bounds(q.from, q.to, SEARCH_ZONE)
+        .map_err(|message| ApiError::BadRequest(message.into()))?;
+    let daily_conversions: std::collections::BTreeMap<NaiveDate, f64> =
+        sqlx::query_as::<_, (NaiveDate, f64)>(DAILY_CONVERSIONS_SQL)
+            .bind(site)
+            .bind(search_range.0)
+            .bind(search_range.1)
+            .bind(SEARCH_ZONE)
+            .fetch_all(&s.pool)
+            .await?
+            .into_iter()
+            .collect();
+
+    Ok(Json(search_landings(
+        &LandingInputs {
+            connected,
+            pairs: &pairs,
+            landings: &landings,
+            page_daily_clicks: &page_daily_clicks,
+            daily_conversions: &daily_conversions,
+            covered: &covered,
+        },
+        q.from,
+        q.to,
+        &LandingThresholds::default(),
+    )))
+}
 
 /// SEO quick wins, rising queries, sustained decay and inactive pages from the cached Search
 /// Console and Bing rows, per engine, with coverage for the period and its matched predecessor.

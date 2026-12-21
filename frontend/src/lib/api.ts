@@ -256,6 +256,40 @@ export interface SeoSourceReport {
 export interface SeoOpportunitiesReport {
   from: string; to: string; previousFrom: string; previousTo: string; thresholds: SeoThresholds; sources: SeoSourceReport[];
 }
+export interface LandingCheck {
+  evaluated: boolean;
+  reason?: 'notConnected' | 'noData' | 'noOrganicLandings' | 'insufficientDays' | 'insufficientConversions';
+}
+export interface ClickEstimate { incrementalClicks: number; assumedPosition: number; assumedCtr: number; method: string }
+export interface CompetingQuery {
+  query: string; impressions: number; clicks: number; primaryPage: string;
+  pages: { page: string; clicks: number; impressions: number; ctr: number; position: number | null; share: number }[];
+  estimate: ClickEstimate;
+}
+export interface WeakLanding {
+  query: string; page: string; clicks: number; impressions: number; ctr: number; position: number; expectedCtr: number;
+  queryTermsInPath: boolean; reasons: ('ctrBelowExpected' | 'queryTermsNotInPath')[]; estimate: ClickEstimate;
+}
+export interface ValuableLanding {
+  path: string; attribution: 'sameSessionGoalCompletion'; organicSessions: number; convertingSessions: number;
+  conversionRate: number; lift: number; searchClicks: number | null; searchImpressions: number | null;
+  topQueries: { query: string; clicks: number; impressions: number }[] | null;
+}
+export interface LandingCorrelation {
+  page: string; kind: 'aggregateCorrelation'; days: number; searchClicks: number; siteConversions: number; coefficient: number;
+}
+export interface SearchLandingsReport {
+  from: string; to: string; connected: boolean;
+  thresholds: {
+    minQueryImpressions: number; minCompetitorShare: number; weakCtrRatio: number; maxWeakPosition: number;
+    minSessions: number; minConversions: number; minPageClicks: number; minCorrelationDays: number; limit: number;
+  };
+  assumptions: { ctrCurve: number[]; ctrCurveNote: string; attribution: string; correlation: string };
+  baselineConversionRate: number | null;
+  checks: Record<'competingPages' | 'weakLandings' | 'valuableLandings' | 'correlations', LandingCheck>;
+  suppressed: { valuableLandings: number; correlations: number };
+  competingPages: CompetingQuery[]; weakLandings: WeakLanding[]; valuableLandings: ValuableLanding[]; correlations: LandingCorrelation[];
+}
 export interface ReportSubscription {
   id: string; siteId: string; name: string; webhookUrl: string; frequency: 'daily' | 'weekly';
   anomalyOnly: boolean; enabled: boolean; nextRunAt: string; lastSentAt?: string | null;
@@ -690,6 +724,7 @@ export class ApiClient {
   syncBing(id: string) { return this.request<{ status: string; rows: number }>(`/sites/${id}/integrations/bing/sync`, { method: 'POST' }); }
   bingReport(id: string, dimension: BingDimension = 'query', period: Period = 28) { return this.request<BingRow[]>(`/sites/${id}/reports/bing?${dateQuery(period, this.zone(id))}&dimension=${dimension}`, {}, () => demoSearchConsole(dimension, periodDays(period)).map((row) => { const impressions = Math.round(row.impressions / 6); return { ...row, clicks: Math.round(row.clicks / 6), impressions, rankedImpressions: dimension === 'date' ? 0 : impressions }; })); }
   seoOpportunities(id: string, period: Period = 28) { return this.request<SeoOpportunitiesReport>(`/sites/${id}/reports/seo-opportunities?${dateQuery(period, this.zone(id))}`); }
+  searchLandings(id: string, period: Period = 28) { return this.request<SearchLandingsReport>(`/sites/${id}/reports/search-landings?${dateQuery(period, this.zone(id))}`); }
   searchConsoleReport(id: string, dimension: SearchConsoleDimension = 'query', period: Period = 28) { return this.request<SearchConsoleRow[]>(`/sites/${id}/reports/search-console?${dateQuery(period, this.zone(id))}&dimension=${dimension}`, {}, () => demoSearchConsole(dimension, periodDays(period))); }
   reportSubscriptions(id: string) { return this.request<ReportSubscription[]>(`/sites/${id}/report-subscriptions`, {}, () => []); }
   createReportSubscription(id: string, subscription: Omit<ReportSubscription, 'id' | 'siteId' | 'nextRunAt' | 'createdAt' | 'lastSentAt' | 'lastStatus' | 'lastError' | 'signingSecret'>) { return this.request<ReportSubscription>(`/sites/${id}/report-subscriptions`, { method: 'POST', body: JSON.stringify(subscription) }); }

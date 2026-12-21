@@ -151,6 +151,52 @@ macro_rules! channel_sql {
 
 pub const CHANNEL_SQL: &str = channel_sql!("$5");
 
+/// Organic Search landing pages and their attributable conversions. Binds: $1 site, $2/$3 the
+/// UTC range, $4 internal hosts. Each human session's first page view in the range decides its
+/// landing path and channel; a session converts when one of its goal completions follows that
+/// landing within the range. Returns `(path, sessions, converting_sessions)`.
+pub const ORGANIC_LANDINGS_SQL: &str = concat!(
+    "WITH landing AS (
+       SELECT DISTINCT ON (session_id) session_id, path, occurred_at, ",
+    channel_sql!("$4"),
+    " AS channel
+       FROM events
+       WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
+         AND traffic_class='human' AND event_name='pageview'
+       ORDER BY session_id, occurred_at, id),
+     conversions AS (
+       SELECT e.session_id, max(gc.occurred_at) AS last_goal
+       FROM goal_completions gc JOIN events e ON e.id=gc.event_id
+       WHERE gc.site_id=$1 AND e.site_id=$1 AND e.traffic_class='human'
+         AND gc.occurred_at >= $2 AND gc.occurred_at < $3
+       GROUP BY e.session_id)
+     SELECT coalesce(nullif(rtrim(l.path, '/'), ''), '/'), count(*)::float8,
+       count(*) FILTER (WHERE c.last_goal >= l.occurred_at)::float8
+     FROM landing l LEFT JOIN conversions c USING (session_id)
+     WHERE l.channel='Organic Search' GROUP BY 1"
+);
+
+/// Goal completions per local day. Binds: $1 site, $2/$3 the UTC range, $4 the SQL timezone.
+pub const DAILY_CONVERSIONS_SQL: &str =
+    "SELECT (gc.occurred_at AT TIME ZONE $4)::date, count(*)::float8
+     FROM goal_completions gc JOIN events e ON e.id=gc.event_id
+     WHERE gc.site_id=$1 AND e.site_id=$1 AND e.traffic_class='human'
+       AND gc.occurred_at >= $2 AND gc.occurred_at < $3 GROUP BY 1";
+
+/// Search Console totals per query and page. Binds: $1 site, $2/$3 inclusive dates.
+pub const SEARCH_QUERY_PAGES_SQL: &str =
+    "SELECT query, split_part(split_part(page,'?',1),'#',1), sum(clicks)::float8, sum(impressions)::float8,
+            (sum(position*impressions)/NULLIF(sum(impressions),0))::float8
+     FROM search_console_metrics
+     WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3 AND query<>'' AND page<>''
+     GROUP BY 1, 2";
+
+/// Search Console clicks per page and day. Binds: $1 site, $2/$3 inclusive dates.
+pub const SEARCH_PAGE_DAILY_CLICKS_SQL: &str =
+    "SELECT split_part(split_part(page,'?',1),'#',1), metric_date, sum(clicks)::float8 FROM search_console_metrics
+     WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3 AND page<>''
+     GROUP BY 1, 2";
+
 /// [`CHANNEL_SQL`] with the internal hosts bound at another placeholder, for queries whose
 /// other parameters already use $5.
 pub const CHANNEL_SQL_AT_4: &str = channel_sql!("$4");
