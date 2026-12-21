@@ -178,8 +178,10 @@ pub const ORGANIC_LANDINGS_SQL: &str = concat!(
 
 /// Goal completions per local day. Binds: $1 site, $2/$3 the UTC range, $4 the SQL timezone.
 pub const DAILY_CONVERSIONS_SQL: &str =
-    "SELECT (occurred_at AT TIME ZONE $4)::date, count(*)::float8 FROM goal_completions
-     WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 GROUP BY 1";
+    "SELECT (gc.occurred_at AT TIME ZONE $4)::date, count(*)::float8
+     FROM goal_completions gc JOIN events e ON e.id=gc.event_id
+     WHERE gc.site_id=$1 AND e.site_id=$1 AND e.traffic_class='human'
+       AND gc.occurred_at >= $2 AND gc.occurred_at < $3 GROUP BY 1";
 
 /// Search Console totals per query and page. Binds: $1 site, $2/$3 inclusive dates.
 pub const SEARCH_QUERY_PAGES_SQL: &str =

@@ -436,7 +436,13 @@ mod database {
         for offset in 0..28 {
             let date = from + Duration::days(offset);
             for (query, page, clicks, impressions, position) in [
-                ("blue widgets", "https://x.test/buy", 1.0, 15.0, 6.0),
+                (
+                    "blue widgets",
+                    "https://x.test/buy",
+                    1.0 + (offset % 2) as f64,
+                    15.0,
+                    6.0,
+                ),
                 ("blue widgets", "https://x.test/buy?v=2", 1.0, 15.0, 6.0),
                 (
                     "blue widgets",
@@ -529,7 +535,27 @@ mod database {
         assert_eq!(buy["path"], "/buy");
         assert_eq!(buy["organicSessions"], 40.0);
         assert_eq!(buy["convertingSessions"], 8.0);
-        assert_eq!(buy["searchClicks"], 56.0);
+        assert_eq!(buy["searchClicks"], 70.0);
+        assert_eq!(body["correlations"][0]["siteConversions"], 9.0);
+        // Reclassifying five completions leaves fewer than five human goals.
+        sqlx::query(
+            "UPDATE events SET traffic_class=CASE WHEN occurred_at < $2 THEN 'bot'::traffic_class ELSE 'internal'::traffic_class END
+             WHERE site_id=$1 AND event_name='signup' AND occurred_at < $3",
+        )
+        .bind(site_id)
+        .bind(start + Duration::minutes(10))
+        .bind(start + Duration::minutes(21))
+        .execute(&pool)
+        .await
+        .unwrap();
+        let (status, filtered) =
+            send(&router, request("GET", &uri, Some(&owner), Value::Null)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            filtered["checks"]["correlations"]["reason"],
+            "insufficientConversions"
+        );
+        assert_eq!(filtered["correlations"], json!([]));
 
         let (status, _) = send(&router, request("GET", &uri, Some(&stranger), Value::Null)).await;
         assert!(

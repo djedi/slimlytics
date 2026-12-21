@@ -76,7 +76,8 @@ counts a conversion only when a human session's first page view in the period ca
 Search (the same channel rules as reports), landed on that path, and the same cookieless session
 completed a goal afterwards. `correlations` (`kind: "aggregateCorrelation"`) only describe
 co-movement across days and are never added to attributed conversions; the UI shows them in a
-separate table labelled as such.
+separate table labelled as such. Daily goals include human traffic from all channels, excluding
+bot and internal events before applying the conversion floor.
 
 **Sparse results are suppressed.** The organic baseline also requires 30 sessions and 5 converting
 sessions. Search totals per path and individual top queries each require 100 impressions. Query
