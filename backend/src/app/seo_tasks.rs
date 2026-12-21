@@ -233,9 +233,8 @@ async fn refresh_tasks(
             continue;
         }
         let new_period = q.to > last_to;
-        let recurred = new_period
-            && status == "completed"
-            && completed_at.is_some_and(|at| q.from > at.date_naive());
+        let recurred =
+            status == "completed" && completed_at.is_some_and(|at| q.from > at.date_naive());
         sqlx::query(
             "UPDATE seo_tasks SET subject=$2, potential_clicks=$3, supporting_queries=$4,
                  supporting_pages=$5, evidence=$6,
@@ -260,7 +259,7 @@ async fn refresh_tasks(
         .bind(recurred)
         .execute(&mut *tx)
         .await?;
-        if new_period {
+        if new_period || recurred {
             let action = if recurred { "recurred" } else { "detected" };
             let clicks = Some(task.potential_clicks);
             record(&mut tx, id, action, None, None, period, clicks).await?;
@@ -450,9 +449,8 @@ async fn subject_window(
             position: None,
         });
     }
-    let (covered, (clicks, impressions, position)): (i64, (f64, f64, Option<f64>)) = if task.source
-        == "bing"
-    {
+    type Totals = (Option<f64>, f64, Option<f64>);
+    let (covered, (clicks, impressions, position)): (i64, Totals) = if task.source == "bing" {
         let covered = sqlx::query_scalar(
             "SELECT count(DISTINCT metric_date) FROM bing_webmaster_metrics
                  WHERE site_id=$1 AND kind='total' AND metric_date BETWEEN $2 AND $3",
@@ -468,7 +466,7 @@ async fn subject_window(
             (None, None) => unreachable!(),
         };
         let totals = sqlx::query_as(
-                "SELECT COALESCE(sum(clicks),0)::float8, COALESCE(sum(impressions),0)::float8,
+                "SELECT sum(clicks)::float8, COALESCE(sum(impressions),0)::float8,
                         (sum(position*ranked_impressions)/NULLIF(sum(ranked_impressions),0))::float8
                  FROM bing_webmaster_metrics
                  WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3 AND kind=$4
@@ -493,7 +491,7 @@ async fn subject_window(
         .fetch_one(&mut *conn)
         .await?;
         let totals = sqlx::query_as(
-            "SELECT COALESCE(sum(clicks),0)::float8, COALESCE(sum(impressions),0)::float8,
+            "SELECT sum(clicks)::float8, COALESCE(sum(impressions),0)::float8,
                         (sum(position*impressions)/NULLIF(sum(impressions),0))::float8
                  FROM search_console_metrics
                  WHERE site_id=$1 AND metric_date BETWEEN $2 AND $3
@@ -513,8 +511,13 @@ async fn subject_window(
         from,
         to,
         days,
-        covered_days: covered.max(0) as usize,
-        clicks,
+        // Site coverage alone cannot establish that this subject was reported.
+        covered_days: if clicks.is_some() {
+            covered.max(0) as usize
+        } else {
+            0
+        },
+        clicks: clicks.unwrap_or_default(),
         impressions,
         position,
     })

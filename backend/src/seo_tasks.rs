@@ -236,16 +236,27 @@ pub fn task_candidates(opportunities: &Value, landings: Option<&Value>) -> Vec<T
     tasks
 }
 
-/// The identity of a recurring finding: engine, kind and a normalised subject (case-folded,
-/// whitespace collapsed, trailing slashes dropped), so the same finding in later periods updates
-/// one task instead of adding another.
+/// Fold query and host case, but never fold a URL path.
 pub fn dedupe_key(source: &str, kind: TaskKind, subject: &str) -> String {
-    let normal = subject
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase();
-    let normal = normal.trim_end_matches('/');
+    let query = |q: &str| {
+        q.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+    };
+    let page = |p: &str| {
+        url::Url::parse(p.trim())
+            .map(|url| url.as_str().trim_end_matches('/').to_owned())
+            .unwrap_or_else(|_| p.trim().to_owned())
+    };
+    let normal = match kind {
+        TaskKind::WeakLanding => subject
+            .rsplit_once(" → ")
+            .map(|(q, p)| format!("{} → {}", query(q), page(p)))
+            .unwrap_or_else(|| subject.to_owned()),
+        k if k.subject_is_page() => page(subject),
+        _ => query(subject),
+    };
     // Bound btree keys even for long URLs.
     use base64::{engine::general_purpose::STANDARD, Engine as _};
     use sha2::{Digest, Sha256};
@@ -299,8 +310,8 @@ impl SubjectWindow {
             "to": self.to,
             "days": self.days,
             "coveredDays": self.covered_days,
-            "clicks": self.clicks,
-            "impressions": self.impressions,
+            "clicks": (self.covered_days > 0).then_some(self.clicks),
+            "impressions": (self.covered_days > 0).then_some(self.impressions),
             "clicksPerDay": per_day(self.clicks),
             "impressionsPerDay": per_day(self.impressions),
             "ctr": (self.impressions > 0.0).then(|| self.clicks / self.impressions),
@@ -311,15 +322,16 @@ impl SubjectWindow {
 
 /// Compares a subject's per-covered-day search metrics in the window before completion with the
 /// window after it. `status` is `measured`, `pending` (the after window is not yet
-/// [`FOLLOW_UP_DAYS`] long and well covered) or `insufficientData` (no usable baseline).
+/// [`FOLLOW_UP_DAYS`] long and well covered) or `insufficientData` (missing observations).
 pub fn follow_up(before: &SubjectWindow, after: &SubjectWindow) -> Value {
-    let status = if !before.covered() {
-        "insufficientData"
-    } else if (after.days as i64) < FOLLOW_UP_DAYS || !after.covered() {
-        "pending"
-    } else {
-        "measured"
-    };
+    let status =
+        if !before.covered() || (after.days as i64 >= FOLLOW_UP_DAYS && after.covered_days == 0) {
+            "insufficientData"
+        } else if (after.days as i64) < FOLLOW_UP_DAYS || !after.covered() {
+            "pending"
+        } else {
+            "measured"
+        };
     let change = (status == "measured").then(|| {
         let b = before.clicks / before.covered_days as f64;
         let a = after.clicks / after.covered_days as f64;

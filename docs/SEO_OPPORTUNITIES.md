@@ -125,7 +125,7 @@ and weak landings their `estimate.incrementalClicks`. Negative values are floore
 rank work; they are not forecasts.
 
 **Deduplication and history.** A task is identified by engine, kind and its subject normalised
-(case, whitespace, trailing slash). The same finding in a later period updates the task's
+(query case and whitespace, URL host case and trailing slash; path case is preserved). The same finding in a later period updates the task's
 evidence and priority and counts another `occurrence` when the end date advances. Older periods
 cannot replace newer evidence; refreshing the same period again changes
 nothing in history. Every change is logged in `seo_task_events` (`created`, `detected`,
@@ -133,12 +133,14 @@ nothing in history. Every change is logged in `seo_task_events` (`created`, `det
 
 **Statuses.** Snoozed tasks return to *open* on their snooze date. Dismissed tasks stay dismissed
 when found again. A completed task stays completed unless the finding appears in a period that
-starts after its completion date, which reopens it with a `recurred` event.
+starts after its completion date, which reopens it with a `recurred` event even if the end date
+is unchanged. Only advancing the end date increments the occurrence count.
 
 **Follow-up comparison.** Completing a task stores the subject's clicks, impressions and position
 for the 28 days before completion. The detail view compares them, per covered day, with up to 28
 days after completion. It reads `pending` until the after window is 28 days long with ≥ 80% of days
-synced, and `insufficientData` if the before window lacked coverage. The comparison is
+synced, and `insufficientData` if the before window lacked coverage or either full window has
+no rows for this subject. Unreported totals are null, not zero, even with site-wide data. The comparison is
 `interpretation: "observational"`: the UI and API say explicitly that demand, seasonality and
 ranking updates also move these numbers and that it does not show the action caused a change.
 

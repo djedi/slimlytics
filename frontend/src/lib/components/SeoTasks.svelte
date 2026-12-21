@@ -183,7 +183,7 @@
                 {:else if f.status === 'pending'}
                   <p>Compared after {f.windowDays} days of synced data following completion ({f.after.coveredDays} so far).</p>
                 {:else}
-                  <p>Not enough synced data before completion to compare.</p>
+                  <p>Not enough reported data for this query or page to compare both periods.</p>
                 {/if}
                 <p class="muted">{f.note}</p>
               </div>

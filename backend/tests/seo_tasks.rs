@@ -139,6 +139,19 @@ fn dedupe_keys_collapse_case_whitespace_and_trailing_slashes_per_engine_and_kind
 }
 
 #[test]
+fn page_paths_preserve_case() {
+    for (kind, prefix) in [
+        (TaskKind::InactivePage, ""),
+        (TaskKind::DecayingPage, ""),
+        (TaskKind::WeakLanding, "Buy → "),
+    ] {
+        let key = |s: &str| dedupe_key("google", kind, &format!("{prefix}{s}"));
+        assert_ne!(key("https://x.test/Product"), key("https://x.test/product"));
+        assert_eq!(key("HTTPS://X.test/Product"), key("https://x.test/Product"));
+    }
+}
+
+#[test]
 fn tasks_require_analytics_scopes() {
     use slimlytics_backend::agent::{required_scope, ANALYTICS_READ, ANALYTICS_WRITE};
     assert_eq!(
@@ -528,6 +541,27 @@ mod database {
         assert_eq!(status, StatusCode::OK);
         assert_eq!(list["tasks"].as_array().unwrap().len(), 1);
         assert_eq!(list["canEdit"], false);
+        let id: Uuid = task["id"].as_str().unwrap().parse().unwrap();
+        sqlx::query("UPDATE seo_tasks SET completed_at=now()-interval '31 days', supporting_queries=ARRAY['unreported'] WHERE id=$1")
+            .bind(id).execute(&pool).await.unwrap();
+        let (_, missing) = send(
+            &router,
+            request("GET", &task_uri, Some(&owner), Value::Null),
+        )
+        .await;
+        // Same end date, but the selected range is now entirely after completion.
+        let _ = send(&router, request("POST", &later, Some(&owner), Value::Null)).await;
+        let (_, reopened) = send(
+            &router,
+            request("GET", &task_uri, Some(&owner), Value::Null),
+        )
+        .await;
+        assert_eq!(reopened["status"], "open");
+        assert_eq!(reopened["occurrences"], 2);
+        assert_eq!(reopened["history"][4]["action"], "recurred");
+        assert_eq!(missing["followUp"]["status"], "insufficientData");
+        assert!(missing["followUp"]["after"]["clicks"].is_null());
+        assert!(missing["followUp"]["change"].is_null());
         let (status, _) = send(
             &router,
             request(

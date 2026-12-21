@@ -267,7 +267,7 @@ export interface SeoTask {
   completedAt: string | null; createdAt: string; updatedAt: string;
 }
 export interface SeoTaskWindow {
-  from: string; to: string; days: number; coveredDays: number; clicks: number; impressions: number;
+  from: string; to: string; days: number; coveredDays: number; clicks: number | null; impressions: number | null;
   clicksPerDay: number | null; impressionsPerDay: number | null; ctr: number | null; position: number | null;
 }
 export interface SeoTaskFollowUp {
