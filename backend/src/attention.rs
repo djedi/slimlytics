@@ -237,7 +237,12 @@ pub fn ai_finding(current: f64, previous: f64, days: i64, t: &Thresholds) -> Opt
 }
 
 /// Organic Search visitors per landing page: `(path, current, previous)`.
-pub fn organic_findings(rows: &[(String, f64, f64)], days: i64, t: &Thresholds) -> Vec<Draft> {
+pub fn organic_findings(
+    rows: &[(String, f64, f64)],
+    days: i64,
+    t: &Thresholds,
+    sort: Sort,
+) -> Vec<Draft> {
     let mut found: Vec<Draft> = rows
         .iter()
         .filter_map(|(path, current, previous)| {
@@ -261,13 +266,17 @@ pub fn organic_findings(rows: &[(String, f64, f64)], days: i64, t: &Thresholds) 
             })
         })
         .collect();
-    keep_top(&mut found);
+    keep_top(&mut found, sort);
     found
 }
 
-/// Visitors per referring host: `(host, current, earlier)` where `earlier` covers several
-/// periods before the current one. A host is new when it sent nobody earlier.
-pub fn referral_findings(rows: &[(String, f64, f64)], days: i64, t: &Thresholds) -> Vec<Draft> {
+/// Visitors per referring host: `(host, current, previous)`.
+pub fn referral_findings(
+    rows: &[(String, f64, f64)],
+    days: i64,
+    t: &Thresholds,
+    sort: Sort,
+) -> Vec<Draft> {
     let mut found: Vec<Draft> = rows
         .iter()
         .filter(|(_, current, earlier)| *earlier == 0.0 && *current >= t.min_new_referral_visitors)
@@ -282,7 +291,7 @@ pub fn referral_findings(rows: &[(String, f64, f64)], days: i64, t: &Thresholds)
             link: Link { view: "referrers", days, filter: Some(("referrer".into(), host.clone())) },
         })
         .collect();
-    keep_top(&mut found);
+    keep_top(&mut found, sort);
     found
 }
 
@@ -290,7 +299,7 @@ pub fn referral_findings(rows: &[(String, f64, f64)], days: i64, t: &Thresholds)
 /// sessions, previously converted)`.
 pub type DeviceRow = (String, f64, f64, f64, f64);
 
-pub fn device_findings(rows: &[DeviceRow], days: i64, t: &Thresholds) -> Vec<Draft> {
+pub fn device_findings(rows: &[DeviceRow], days: i64, t: &Thresholds, sort: Sort) -> Vec<Draft> {
     let mut found: Vec<Draft> = rows
         .iter()
         .filter_map(|(device, sessions, converted, prev_sessions, prev_converted)| {
@@ -329,7 +338,7 @@ pub fn device_findings(rows: &[DeviceRow], days: i64, t: &Thresholds) -> Vec<Dra
             })
         })
         .collect();
-    keep_top(&mut found);
+    keep_top(&mut found, sort);
     found
 }
 
@@ -340,8 +349,8 @@ fn capitalize(value: &str) -> String {
     })
 }
 
-fn keep_top(found: &mut Vec<Draft>) {
-    found.sort_by(|a, b| b.opportunity.total_cmp(&a.opportunity));
+pub(crate) fn keep_top(found: &mut Vec<Draft>, sort: Sort) {
+    rank(found, sort, |d| d, |d| d.title.clone());
     found.truncate(MAX_PER_KIND);
 }
 
@@ -407,8 +416,10 @@ mod tests {
         // Without a baseline there is nothing to compare.
         assert!(traffic_finding(500.0, 0.0, 7, &T).is_none());
         assert!(ai_finding(9.0, 2.0, 7, &T).is_none());
-        assert!(organic_findings(&[("/a".into(), 2.0, 15.0)], 7, &T).is_empty());
-        assert!(referral_findings(&[("x.example".into(), 4.0, 0.0)], 7, &T).is_empty());
+        assert!(organic_findings(&[("/a".into(), 2.0, 15.0)], 7, &T, Sort::Priority).is_empty());
+        assert!(
+            referral_findings(&[("x.example".into(), 4.0, 0.0)], 7, &T, Sort::Priority).is_empty()
+        );
     }
 
     #[test]
@@ -436,12 +447,27 @@ mod tests {
     }
 
     #[test]
+    fn priority_keeps_steep_decline_before_larger_losses() {
+        let rows = vec![
+            ("/urgent".into(), 40., 100.),
+            ("/a".into(), 600., 1000.),
+            ("/b".into(), 600., 1000.),
+            ("/c".into(), 600., 1000.),
+        ];
+        let found = organic_findings(&rows, 7, &T, Sort::Priority);
+        assert_eq!(found[0].severity, Severity::High);
+        let by_loss = organic_findings(&rows, 7, &T, Sort::Opportunity);
+        assert_eq!(by_loss.len(), MAX_PER_KIND);
+        assert!(by_loss.iter().all(|item| item.opportunity == 400.));
+    }
+
+    #[test]
     fn organic_declines_only_and_capped() {
         let rows: Vec<_> = (0..6)
             .map(|n| (format!("/p{n}"), 10.0, 60.0 + n as f64))
             .chain([("/up".to_string(), 120.0, 40.0)])
             .collect();
-        let found = organic_findings(&rows, 28, &T);
+        let found = organic_findings(&rows, 28, &T, Sort::Opportunity);
         assert_eq!(found.len(), MAX_PER_KIND);
         assert_eq!(found[0].evidence["path"], "/p5", "largest loss first");
         assert_eq!(found[0].link.filter, Some(("page".into(), "/p5".into())));
@@ -454,7 +480,7 @@ mod tests {
             ("news.example".to_string(), 25.0, 0.0),
             ("old.example".to_string(), 80.0, 3.0),
         ];
-        let found = referral_findings(&rows, 7, &T);
+        let found = referral_findings(&rows, 7, &T, Sort::Priority);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "New referral from news.example");
     }
@@ -480,7 +506,7 @@ mod tests {
             // Desktop is steady.
             ("desktop".to_string(), 500.0, 50.0, 500.0, 52.0),
         ];
-        let found = device_findings(&rows, 7, &T);
+        let found = device_findings(&rows, 7, &T, Sort::Priority);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].title, "Mobile conversion rate fell -80%");
         assert_eq!(found[0].opportunity, 32.0);
@@ -500,7 +526,9 @@ mod tests {
             7,
         )
         .unwrap();
-        let referral = referral_findings(&[("big.example".into(), 900.0, 0.0)], 7, &T).remove(0);
+        let referral =
+            referral_findings(&[("big.example".into(), 900.0, 0.0)], 7, &T, Sort::Priority)
+                .remove(0);
         let mut items = vec![("b", referral.clone()), ("a", outage.clone())];
         rank(&mut items, Sort::Priority, |i| &i.1, |i| i.0.to_string());
         assert_eq!(items[0].1.kind, Kind::TrackingOutage);

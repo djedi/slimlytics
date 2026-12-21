@@ -42,7 +42,9 @@ afterEach(cleanup);
 describe('attention helpers', () => {
   it('builds a deep link with the period and focus', () => {
     const dated = { ...finding().link, from: '2026-03-04', to: '2026-03-10' };
-    expect(attentionHref(finding({ link: dated }))).toBe(`/app/${shop}/pages?from=2026-03-04&to=2026-03-10&focus=page%3A%2Fguide`);
+    expect(attentionHref(finding({ link: dated }))).toBe(`/app/${shop}/pages?from=2026-03-04&to=2026-03-10&traffic=human&focus=page%3A%2Fguide`);
+    const overview = attentionHref(finding({ link: { ...dated, view: 'overview', filter: null } }));
+    expect(new URL(overview, 'https://example.test').searchParams.get('traffic')).toBe('human');
     expect(attentionHref(finding({ link: { view: 'settings', days: 28, filter: null } }))).toBe(`/app/${shop}/settings`);
     expect(parseFocus(new URLSearchParams('focus=page%3A%2Fguide'))).toEqual({ dimension: 'page', value: '/guide' });
     expect(parseFocus(new URLSearchParams('focus=broken'))).toBeNull();

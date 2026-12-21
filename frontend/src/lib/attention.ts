@@ -62,8 +62,9 @@ export function attentionHref(finding: AttentionFinding): string {
   const { from, to, days } = finding.link;
   const base = appHref(finding.siteId, finding.link.view, { period: from && to ? customPeriod(from, to) : days, compare: 'previous' });
   const filter = finding.link.filter;
-  if (!filter) return base;
-  const params = new URLSearchParams({ focus: `${filter.dimension}:${filter.value}` });
+  if (finding.link.view === 'settings') return base;
+  const params = new URLSearchParams({ traffic: 'human' });
+  if (filter) params.set('focus', `${filter.dimension}:${filter.value}`);
   return `${base}${base.includes('?') ? '&' : '?'}${params}`;
 }
 

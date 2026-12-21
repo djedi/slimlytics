@@ -304,7 +304,7 @@ async fn get_attention(
             continue;
         };
         let full_history = *retained <= bounds.2;
-        match site_attention(&state.pool, *id, days, bounds, full_history).await {
+        match site_attention(&state.pool, *id, days, bounds, full_history, sort).await {
             Ok(drafts) => {
                 if !full_history {
                     partial.push(json!({"siteId": id, "siteName": name, "reason": "shortHistory"}));
@@ -380,6 +380,7 @@ async fn site_attention(
     days: i64,
     (split, end, start): (DateTime<Utc>, DateTime<Utc>, DateTime<Utc>),
     full_history: bool,
+    sort: crate::attention::Sort,
 ) -> Result<Vec<crate::attention::Draft>, ApiError> {
     use crate::attention as a;
     let t = a::DEFAULT_THRESHOLDS;
@@ -423,22 +424,30 @@ async fn site_attention(
     ));
     out.extend(a::ai_finding(ai as f64, ai_previous as f64, days, &t));
 
-    let pages: Vec<(String, f64, f64)> = sqlx::query_as(&format!(
+    // Stream candidates: limiting by prior volume can hide a steep decline on a smaller page.
+    let page_sql = format!(
         "{events} SELECT path, count(DISTINCT visitor_id) FILTER (WHERE cur)::float8, \
            count(DISTINCT visitor_id) FILTER (WHERE NOT cur)::float8 \
          FROM e WHERE channel='Organic Search' GROUP BY path \
-         HAVING count(DISTINCT visitor_id) FILTER (WHERE NOT cur) >= $6 \
-         ORDER BY 3 DESC LIMIT 500"
-    ))
-    .bind(site)
-    .bind(start)
-    .bind(split)
-    .bind(&hosts)
-    .bind(end)
-    .bind(t.min_segment_visitors as i64)
-    .fetch_all(pool)
-    .await?;
-    out.extend(a::organic_findings(&pages, days, &t));
+         HAVING count(DISTINCT visitor_id) FILTER (WHERE NOT cur) >= $6"
+    );
+    let mut pages = sqlx::query_as::<_, (String, f64, f64)>(&page_sql)
+        .bind(site)
+        .bind(start)
+        .bind(split)
+        .bind(&hosts)
+        .bind(end)
+        .bind(t.min_segment_visitors as i64)
+        .fetch(pool);
+    let mut organic = Vec::new();
+    while let Some(row) = tokio_stream::StreamExt::next(&mut pages).await {
+        organic.extend(a::organic_findings(&[row?], days, &t, sort));
+        if organic.len() > a::MAX_PER_KIND {
+            a::keep_top(&mut organic, sort);
+        }
+    }
+    drop(pages);
+    out.extend(organic);
 
     // Compare only the period for which we verified retained history.
     let referrers: Vec<(String, f64, f64)> = sqlx::query_as(&format!(
@@ -456,7 +465,7 @@ async fn site_attention(
     .bind(t.min_new_referral_visitors as i64)
     .fetch_all(pool)
     .await?;
-    out.extend(a::referral_findings(&referrers, days, &t));
+    out.extend(a::referral_findings(&referrers, days, &t, sort));
 
     // derive_ids limits a session to one 30-minute bucket. Include that lookback
     // before selecting the first page view, then exclude carry-in sessions.
@@ -480,6 +489,6 @@ async fn site_attention(
     .bind(end)
     .fetch_all(pool)
     .await?;
-    out.extend(a::device_findings(&devices, days, &t));
+    out.extend(a::device_findings(&devices, days, &t, sort));
     Ok(out)
 }

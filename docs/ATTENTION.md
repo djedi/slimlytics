@@ -16,7 +16,7 @@ a member of and lists the problems and opportunities worth your time, ranked.
 
 Visitor comparisons use human page views. Outages use collection health. Periods are
 the last 7, 14 or 28 complete site-local calendar days compared with the same length just before.
-Links pin inclusive dates so opening them later still shows the measured period. Outages are live.
+Links pin inclusive dates and `traffic=human` without changing your saved traffic preference. Outages are live.
 
 Each finding shows the site, the evidence (before → after), a recommendation and a link to
 the site's relevant panel for the same number of days. When the finding is about one page,
@@ -33,7 +33,7 @@ A change is only reported when it is large **and** unlikely to be chance:
 - New referrals: at least 10 visitors and none in the previous period.
 - Conversion rates: at least 50 sessions in both periods, 5 earlier conversions, a 40% relative
   drop and a two-proportion z-score beyond 2.5.
-- At most three findings of one kind per site.
+- At most three findings of one kind per site, selected using the requested sort order.
 
 Thresholds live in `backend/src/attention.rs` (`DEFAULT_THRESHOLDS`).
 

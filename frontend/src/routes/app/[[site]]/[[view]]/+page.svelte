@@ -385,7 +385,8 @@
   let source: EventSource | null = null;
   let theme = $state<Theme>('system');
   // Which traffic the overview, all-sites cards, and dimension reports count, for every site.
-  let traffic = $state<TrafficView>('human');
+  let preferredTraffic = $state<TrafficView>('human');
+  let traffic = $derived(page.url.searchParams.get('traffic') === 'human' ? 'human' : preferredTraffic);
   // Events bot detection left out of the open site's range, by reason.
   let excluded = $state<ExcludedTraffic | null>(null);
   let newGoal = $state(false);
@@ -403,7 +404,7 @@
 
   onMount(() => {
     theme = (localStorage.getItem('slimlytics_theme') ?? 'system') as Theme;
-    traffic = loadTrafficView();
+    preferredTraffic = loadTrafficView();
     api.useSession(browserSession);
     if (!api.accessToken && !demo) {
       void goto('/login');
@@ -565,10 +566,16 @@
   /** Views whose numbers follow the traffic switch; goals, insights, visitors and the rest count people only. */
   const followsTraffic = $derived(!site || view === 'overview' || DIMENSION_VIEWS.includes(view));
   function changeTraffic(next: TrafficView) {
-    traffic = next;
+    preferredTraffic = next;
     saveTrafficView(next);
     // Every site's cards and the open view were counted under the old view.
     sitesRange = null;
+    if (page.url.searchParams.get('traffic') === 'human') {
+      const url = new URL(page.url.href);
+      url.searchParams.delete('traffic');
+      void goto(url, { replaceState: true });
+      return;
+    }
     if (site) void loadView();
     else void loadSites();
   }
