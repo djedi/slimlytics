@@ -138,6 +138,7 @@
   import SeoOpportunities from '#lib/components/SeoOpportunities.svelte';
   import SearchLandings from '#lib/components/SearchLandings.svelte';
   import SeoTasks from '#lib/components/SeoTasks.svelte';
+  import { SeoTaskLoadGenerations } from '#lib/seo-task-loads.ts';
   import type { IconDimension } from '#lib/components/DimensionIcon.svelte';
   import SiteIcon from '#lib/components/SiteIcon.svelte';
   import SiteIconSettingsCard from '#lib/components/SiteIconSettings.svelte';
@@ -311,18 +312,22 @@
   // Persisted SEO tasks per site (both engines); null when they could not be loaded.
   let seoTasksBySite = $state<Record<string, SeoTask[] | null>>({});
   let seoEditable = $state<Record<string, boolean>>({});
-  async function loadSeoTasks(id: string) {
+  // A background SEO load can overlap an explicit refresh or task action. Per-site generations
+  // ensure only the newest request may replace the list that controls just changed.
+  const seoTaskLoads = new SeoTaskLoadGenerations();
+  async function loadSeoTasks(id: string, generation = seoTaskLoads.begin(id)) {
     const list = await api.seoTasks(id).catch(() => null);
-    seoEditable[id] = list?.canEdit === true;
+    if (!seoTaskLoads.isCurrent(id, generation)) return;
+    seoEditable = { ...seoEditable, [id]: list?.canEdit === true };
     seoTasksBySite = { ...seoTasksBySite, [id]: list?.tasks ?? null };
   }
   async function refreshSeoTasks(id: string) {
-    const list = await api.refreshSeoTasks(id, range.period);
-    seoTasksBySite = { ...seoTasksBySite, [id]: list.tasks };
+    const generation = await seoTaskLoads.mutate(id, () => api.refreshSeoTasks(id, range.period));
+    await loadSeoTasks(id, generation);
   }
   async function updateSeoTask(id: string, task: SeoTask, update: { action: SeoTaskAction; days?: number; note?: string }) {
-    await api.updateSeoTask(id, task.id, update);
-    await loadSeoTasks(id);
+    const generation = await seoTaskLoads.mutate(id, () => api.updateSeoTask(id, task.id, update));
+    await loadSeoTasks(id, generation);
   }
   let landingsResult = $state<{ key: string; report: SearchLandingsReport | null }>();
   const landingsReport = $derived(landingsResult?.key === seoKey ? landingsResult.report : undefined);

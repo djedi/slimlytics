@@ -99,7 +99,7 @@ match by path, ignoring host, so multi-host properties merge identical paths.
 
 The Search Console and Bing views show an **SEO tasks** panel under the reports. Tasks turn the
 findings above into a tracked, prioritised list. Logic: `backend/src/seo_tasks.rs`; routes:
-`backend/src/app/seo_tasks.rs`; storage: `migrations/0036_seo_tasks.sql`; UI:
+`backend/src/app/seo_tasks.rs`; storage: migrations 0036 and 0037; UI:
 `frontend/src/lib/components/SeoTasks.svelte`.
 
 | Endpoint | Who |
@@ -155,7 +155,9 @@ user identifiers. Notes are visible to site members; do not enter sensitive info
 Disconnecting an engine or switching properties clears its tasks and history. Reconnecting Bing
 also clears its tasks because it creates a new connection identity.
 
-Limitations: the follow-up uses whatever search rows are still cached (the scheduled sync keeps a
-rolling 28 days, so sync the after window before it expires); snooze dates and "today" use UTC;
+Open Follow-up once the 28-day window has synced. The first measured comparison is saved for
+that completion, so later cache pruning cannot change it. Reopening resets the comparison.
+Until that first measurement, the after window depends on cached rows (scheduled sync covers
+a rolling 28 days). Snooze dates and "today" use UTC;
 query subjects match exactly, so a query with different casing on the engine side is a separate
 row in the comparison.

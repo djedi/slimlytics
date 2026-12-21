@@ -684,4 +684,93 @@ mod database {
             .await
             .unwrap();
     }
+
+    #[tokio::test]
+    #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+    async fn first_measured_follow_up_survives_metric_pruning_and_resets_on_reopen() {
+        let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
+        let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+        sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+        let router = app(AppState::new(
+            pool.clone(),
+            random_secret(),
+            random_secret().into_bytes(),
+        ));
+        let (owner, _) = register(&router).await;
+        let domain = format!("{}.example.test", Uuid::new_v4().simple());
+        let (_, site) = send(
+            &router,
+            request(
+                "POST",
+                "/api/sites",
+                Some(&owner),
+                json!({"name": domain, "domain": domain, "timezone": "UTC"}),
+            ),
+        )
+        .await;
+        let site_id: Uuid = site["id"].as_str().unwrap().parse().unwrap();
+        let completed = Utc::now().date_naive() - Duration::days(29);
+        let baseline = json!({
+            "from": completed - Duration::days(28), "to": completed - Duration::days(1),
+            "days": 28, "coveredDays": 28, "clicks": 28.0, "impressions": 280.0,
+            "position": 5.0
+        });
+        let task: Uuid = sqlx::query_scalar(
+            "INSERT INTO seo_tasks(site_id,source,kind,dedupe_key,subject,supporting_queries,
+                 recommended_action,first_period_to,last_period_from,last_period_to,status,
+                 completed_at,baseline)
+             VALUES ($1,'google','quickWin','retained-follow-up','retained',ARRAY['retained'],
+                 'review',$2,$2,$2,'completed',now()-interval '29 days',$3) RETURNING id",
+        )
+        .bind(site_id)
+        .bind(completed)
+        .bind(baseline)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO search_console_metrics(site_id,metric_date,query,page,country,device,
+                 clicks,impressions,ctr,position)
+             SELECT $1,$2::date-n,'retained','https://x.test/retained','usa','DESKTOP',2,20,.1,4
+             FROM generate_series(1,28) n",
+        )
+        .bind(site_id)
+        .bind(Utc::now().date_naive())
+        .execute(&pool)
+        .await
+        .unwrap();
+        let uri = format!("/api/sites/{site_id}/seo-tasks/{task}");
+        let first_request = send(&router, request("GET", &uri, Some(&owner), Value::Null));
+        let second_request = send(&router, request("GET", &uri, Some(&owner), Value::Null));
+        let ((status, first), (other_status, other)) = tokio::join!(first_request, second_request);
+        assert_eq!(status, StatusCode::OK, "{first}");
+        assert_eq!(other_status, StatusCode::OK, "{other}");
+        assert_eq!(first["followUp"]["status"], "measured");
+        assert_eq!(other["followUp"], first["followUp"]);
+
+        sqlx::query("DELETE FROM search_console_metrics WHERE site_id=$1")
+            .bind(site_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (_, retained) = send(&router, request("GET", &uri, Some(&owner), Value::Null)).await;
+        assert_eq!(retained["followUp"], first["followUp"]);
+
+        let (_, reopened) = send(
+            &router,
+            request("PATCH", &uri, Some(&owner), json!({"action":"reopen"})),
+        )
+        .await;
+        assert_eq!(reopened["status"], "open");
+        let stored: Option<Value> =
+            sqlx::query_scalar("SELECT measured_follow_up FROM seo_tasks WHERE id=$1")
+                .bind(task)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert!(
+            stored.is_none(),
+            "reopen must discard the prior completion's result"
+        );
+    }
 }

@@ -45,6 +45,7 @@ struct TaskRow {
     last_period_to: NaiveDate,
     completed_at: Option<DateTime<Utc>>,
     baseline: Option<Value>,
+    measured_follow_up: Option<Value>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
 }
@@ -61,7 +62,7 @@ type HistoryRow = (
 
 const TASK_COLUMNS: &str = "id,source,kind,subject,status,snoozed_until,potential_clicks,
     recommended_action,supporting_queries,supporting_pages,evidence,occurrences,first_period_to,
-    last_period_from,last_period_to,completed_at,baseline,created_at,updated_at";
+    last_period_from,last_period_to,completed_at,baseline,measured_follow_up,created_at,updated_at";
 
 fn today() -> NaiveDate {
     Utc::now().date_naive()
@@ -248,6 +249,7 @@ async fn refresh_tasks(
                  status=CASE WHEN $10 THEN 'open' ELSE status END,
                  completed_at=CASE WHEN $10 THEN NULL ELSE completed_at END,
                  baseline=CASE WHEN $10 THEN NULL ELSE baseline END,
+                 measured_follow_up=CASE WHEN $10 THEN NULL ELSE measured_follow_up END,
                  updated_at=now()
              WHERE id=$1",
         )
@@ -364,7 +366,7 @@ async fn update_task(
                 .ok_or_else(|| ApiError::BadRequest("snooze needs 1–365 days".into()))?;
             sqlx::query(
                 "UPDATE seo_tasks SET status='snoozed', snoozed_until=$2, completed_at=NULL,
-                     baseline=NULL, updated_at=now() WHERE id=$1",
+                     baseline=NULL, measured_follow_up=NULL, updated_at=now() WHERE id=$1",
             )
             .bind(task.id)
             .bind(today + ChronoDuration::days(days))
@@ -375,7 +377,7 @@ async fn update_task(
         TaskAction::Dismiss => {
             sqlx::query(
                 "UPDATE seo_tasks SET status='dismissed', snoozed_until=NULL, completed_at=NULL,
-                     baseline=NULL, updated_at=now() WHERE id=$1",
+                     baseline=NULL, measured_follow_up=NULL, updated_at=now() WHERE id=$1",
             )
             .bind(task.id)
             .execute(&mut *tx)
@@ -393,7 +395,7 @@ async fn update_task(
             .await?;
             sqlx::query(
                 "UPDATE seo_tasks SET status='completed', snoozed_until=NULL, completed_at=now(),
-                     baseline=$2, updated_at=now() WHERE id=$1",
+                     baseline=$2, measured_follow_up=NULL, updated_at=now() WHERE id=$1",
             )
             .bind(task.id)
             .bind(serde_json::to_value(&baseline).map_err(|_| ApiError::Internal)?)
@@ -404,7 +406,7 @@ async fn update_task(
         TaskAction::Reopen => {
             sqlx::query(
                 "UPDATE seo_tasks SET status='open', snoozed_until=NULL, completed_at=NULL,
-                     baseline=NULL, updated_at=now() WHERE id=$1",
+                     baseline=NULL, measured_follow_up=NULL, updated_at=now() WHERE id=$1",
             )
             .bind(task.id)
             .execute(&mut *tx)
@@ -535,15 +537,36 @@ async fn task_detail(
     .bind(task.id)
     .fetch_all(&s.pool)
     .await?;
-    let follow = match (&task.completed_at, &task.baseline) {
-        (Some(at), Some(baseline)) if task.status == "completed" => {
+    let follow = match (&task.completed_at, &task.baseline, &task.measured_follow_up) {
+        (Some(_), Some(_), Some(measured)) if task.status == "completed" => measured.clone(),
+        (Some(at), Some(baseline), None) if task.status == "completed" => {
             let before: SubjectWindow =
                 serde_json::from_value(baseline.clone()).map_err(|_| ApiError::Internal)?;
             let start = at.date_naive() + ChronoDuration::days(1);
             let end = (start + ChronoDuration::days(FOLLOW_UP_DAYS - 1)).min(today);
             let mut conn = s.pool.acquire().await?;
             let after = subject_window(&mut conn, site, &task, start, end).await?;
-            follow_up(&before, &after)
+            let follow = follow_up(&before, &after);
+            if follow["status"] == "measured" {
+                // A later reader may race us, or the task may have transitioned meanwhile. The
+                // conditional write makes the first measured observation authoritative for this
+                // completion and never revives a result after a reset.
+                let stored: Option<Value> = sqlx::query_scalar(
+                    "UPDATE seo_tasks
+                     SET measured_follow_up=COALESCE(measured_follow_up,$2), updated_at=now()
+                     WHERE id=$1 AND status='completed' AND completed_at IS NOT DISTINCT FROM $3
+                     RETURNING measured_follow_up",
+                )
+                .bind(task.id)
+                .bind(&follow)
+                .bind(at)
+                .fetch_optional(&mut *conn)
+                .await?
+                .flatten();
+                stored.unwrap_or(follow)
+            } else {
+                follow
+            }
         }
         _ => Value::Null,
     };
