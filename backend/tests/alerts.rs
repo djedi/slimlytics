@@ -653,6 +653,58 @@ async fn alert_rules_fire_recover_and_deliver_durably() {
         json!(["webhook", "pending", "pending"])
     );
 
+    // A recovery must not overtake its trigger during backoff.
+    sender.fail.store(true, Ordering::SeqCst);
+    let tick = now + Duration::days(12);
+    deliver_due(&pool, &identity, &sender, tick).await.unwrap();
+    set_last_accepted(&pool, &foreign, tick).await;
+    evaluate_alerts(&pool, tick + Duration::seconds(5))
+        .await
+        .unwrap();
+    sender.fail.store(false, Ordering::SeqCst);
+    deliver_due(&pool, &identity, &sender, tick + Duration::seconds(10))
+        .await
+        .unwrap();
+    deliver_due(&pool, &identity, &sender, tick + Duration::minutes(2))
+        .await
+        .unwrap();
+    let transitions = sender
+        .sent
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, p, _)| p["kind"] == "staleTracking")
+        .map(|(_, p, _)| p["transition"].clone())
+        .collect::<Vec<_>>();
+
+    // Hold inserts until both partial PUTs have started against a missing rule.
+    let mut gate = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE alert_rules IN SHARE MODE")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let route = format!("/api/sites/{foreign}/alerts/trafficSpike");
+    let (a, b, _) = tokio::join!(
+        call(&router, "PUT", &route, &bob, Some(json!({"enabled":true}))),
+        call(&router, "PUT", &route, &bob, Some(json!({"threshold":75}))),
+        async {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            gate.commit().await.unwrap();
+        }
+    );
+    assert_eq!((a.0, b.0), (StatusCode::OK, StatusCode::OK));
+    let settings: (bool, f64) = sqlx::query_as(
+        "SELECT enabled, threshold FROM alert_rules WHERE site_id=$1::uuid AND kind='trafficSpike'",
+    )
+    .bind(&foreign)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        json!([settings, transitions]),
+        json!([[true, 75.0], ["triggered", "recovered"]])
+    );
+
     // Do not leave expired events or pending work for other worker tests.
     for fixture in [&foreign, &site] {
         sqlx::query("DELETE FROM sites WHERE id=$1::uuid")

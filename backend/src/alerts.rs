@@ -997,9 +997,13 @@ pub async fn deliver_due(
         let claimed: Option<ClaimRow> = sqlx::query_as(
             "UPDATE alert_notifications SET status='delivering',locked_until=$2
              WHERE id=(
-               SELECT id FROM alert_notifications
-               WHERE (status='pending' AND next_attempt_at<=$1)
-                  OR (status='delivering' AND locked_until<=$1)
+               SELECT n.id FROM alert_notifications n
+               WHERE ((n.status='pending' AND n.next_attempt_at<=$1)
+                  OR (n.status='delivering' AND n.locked_until<=$1))
+                 AND NOT EXISTS (
+                   SELECT 1 FROM alert_notifications prior
+                   WHERE prior.rule_id=n.rule_id AND prior.enqueue_order<n.enqueue_order
+                     AND prior.status IN ('pending','delivering','failed'))
                ORDER BY next_attempt_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
              RETURNING id,rule_id,channel,payload,attempts",
         )

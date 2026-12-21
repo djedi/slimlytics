@@ -44,6 +44,7 @@ CREATE TABLE alert_states (
 
 CREATE TABLE alert_notifications (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  enqueue_order bigint GENERATED ALWAYS AS IDENTITY,
   rule_id uuid NOT NULL REFERENCES alert_rules(id) ON DELETE CASCADE,
   user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   site_id uuid NOT NULL REFERENCES sites(id) ON DELETE CASCADE,
@@ -66,3 +67,5 @@ CREATE INDEX alert_notifications_due_idx
   ON alert_notifications(next_attempt_at) WHERE status IN ('pending','delivering');
 CREATE INDEX alert_notifications_user_idx ON alert_notifications(user_id, created_at DESC);
 CREATE INDEX alert_notifications_rule_idx ON alert_notifications(rule_id);
+CREATE INDEX alert_notifications_outstanding_idx ON alert_notifications(rule_id, enqueue_order)
+  WHERE status IN ('pending','delivering','failed');

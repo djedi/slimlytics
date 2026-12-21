@@ -60,6 +60,9 @@ fires an alert.
   LOCKED`), so a crashed worker's claim is picked up again. Failed webhooks are retried after 1,
   4, 16, 64 and 256 minutes (capped at 6 h); after 6 attempts the notification is marked
   `failed`, and you can press **Retry** (or `POST /api/account/notifications/{id}/retry`).
+  Delivery is ordered within each rule. A recovery waits for its trigger even during backoff.
+  An exhausted delivery pauses later deliveries for that rule until you retry, correct the
+  destination or turn off the rule. Other rules continue independently.
 * **Tenant isolation.** Rules reference the membership that allows them; removing someone from a
   site deletes their rules, state and queued notifications. Evaluation and delivery re-check
   membership, the API only ever returns the caller's rules and notifications, and other users'

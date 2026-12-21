@@ -122,9 +122,18 @@ async fn put_rule(
     Json(input): Json<RuleInput>,
 ) -> Result<Json<Value>, ApiError> {
     let user = caller.user_id;
-    let role = site_role(&state.pool, user, site).await?;
-    let kind = Kind::parse(&kind).ok_or(ApiError::NotFound)?;
     let mut tx = state.pool.begin().await?;
+    // The membership exists even on first PUT. Lock before reading defaults, and
+    // keep the permission decision stable until the rule change commits.
+    let role: String = sqlx::query_scalar(
+        "SELECT role::text FROM site_memberships WHERE site_id=$1 AND user_id=$2 FOR UPDATE",
+    )
+    .bind(site)
+    .bind(user)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    let kind = Kind::parse(&kind).ok_or(ApiError::NotFound)?;
     let existing: Option<RuleRow> = sqlx::query_as(&format!(
         "{RULE_SELECT} WHERE r.user_id=$1 AND r.site_id=$2 AND r.kind=$3 FOR UPDATE OF r"
     ))
