@@ -73,3 +73,26 @@ it('ignores a late failure after navigating 28 → 7 → 28 days', async () => {
   await new Promise((resolve) => setTimeout(resolve, 0));
   expect(screen.queryByText(/obsolete range/)).toBeNull();
 });
+
+it('compares sites in a table with revenue per currency, remembering the layout', async () => {
+  localStorage.setItem('slimlytics_token', `fixture.${btoa(JSON.stringify({ sub: crypto.randomUUID() }))}.test`);
+  const ids = [crypto.randomUUID(), crypto.randomUUID()];
+  const siteRow = (id: string, name: string) => ({ id, name, domain: `${name.toLowerCase()}.example.test`, writeKey: crypto.randomUUID(), timezone: 'UTC', antiAdblockServer: 'caddy', antiAdblockJsPath: '/a.js', antiAdblockBeaconPath: '/b' });
+  const summary = (siteId: string, current: number, previous: number, revenue: unknown[]) => ({ siteId, views: current * 2, visitors: { current, previous, change_percent: 0 }, currentOnline: 0, bounceRate: 0, avgDurationSeconds: 0, trend: [{ date: '2026-12-01', visitors: current, pageViews: current * 2 }], revenue });
+  vi.stubGlobal('fetch', async (url: string) => {
+    if (url.endsWith('/portfolio')) return Response.json({ favorites: [], groups: [] });
+    if (url.includes('/sites/summary?'))
+      return Response.json([summary(ids[0], 40, 50, [{ currency: 'EUR', current: 12, previous: 4 }]), summary(ids[1], 20, 10, [])]);
+    if (url.endsWith('/sites')) return Response.json([siteRow(ids[0], 'Shop'), siteRow(ids[1], 'Blog')]);
+    return Response.json(url.endsWith('/me') ? { email: 'fixture@example.test' } : []);
+  });
+  render(Dashboard);
+  await fireEvent.click(await screen.findByRole('button', { name: 'Table' }));
+  const table = await screen.findByRole('table', { name: /Site comparison/ });
+  expect(table).toHaveTextContent('€12.00');
+  expect(screen.getByRole('img', { name: /Visitors by day for Shop, Blog/ })).toBeInTheDocument();
+  expect(localStorage.getItem('slimlytics_portfolio_layout')).toBe('table');
+  await fireEvent.click(screen.getByRole('button', { name: 'Hide revenue' }));
+  expect(screen.getByRole('table', { name: /Site comparison/ })).not.toHaveTextContent('€12.00');
+  expect(localStorage.getItem('slimlytics_portfolio_revenue')).toBe('hidden');
+});

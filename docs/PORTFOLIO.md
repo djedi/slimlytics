@@ -20,6 +20,39 @@ Use the pencil to rename a group or change its sites, and the bin to delete it (
 affected). **Ungrouped** lists sites that are in no group. Your last choice is remembered in
 this browser; if that group is deleted elsewhere the view falls back to All sites.
 
+## Compare sites (table view)
+
+Use the **Cards / Table** switch in the Sites toolbar. The choice is remembered in this browser.
+
+The table shows one row per site in the current view (pins first):
+
+- **Trend**: a sparkline of daily visitors. Days a site has no data for are gaps, not zeros.
+- **Visitors**, **Δ Visitors** (visitors gained or lost since the comparison period),
+  **Change** (percent), **Page views**.
+- **Revenue**, one line per currency. Amounts in different currencies are never converted or
+  added together; revenue sent without a currency appears separately as "(no currency)".
+  Sorting by revenue uses the currency most sites report in.
+- **Opportunity**: visitors lost since the comparison period. The column (and the cards' "Most
+  visitors lost" sort) appears only when at least one site has visitors in the comparison
+  period.
+
+Click a column heading to sort; click again to reverse. Sites with no value for a column
+(no comparison period, or stats that failed to load) always sort last. A site with no prior
+visitors shows **No prior data** instead of a misleading 0% or infinite change, and a site
+whose stats failed shows **Stats unavailable** and is left out of the totals.
+
+The **Total** row adds up the same rows, so it matches the headline totals above it and each
+site's own dashboard; revenue totals are per currency.
+
+Above the table, **Visitors over time** overlays daily visitors for up to six sites on one
+shared axis (the five busiest are selected at first). Each line has its own color and dash
+pattern. Days a site lacks — for example when sites' timezones shift their calendars — are
+drawn as gaps and listed below the chart.
+
+**Show / Hide revenue** (shown only when some site has revenue) hides revenue on both cards
+and the table, for example while sharing your screen. It is remembered in this browser.
+Revenue is visible to everyone who can see the site, as on the site's own dashboard.
+
 ## Lost access
 
 When you are removed from a site, or it is deleted, it disappears from your pins and groups
@@ -37,6 +70,7 @@ See the "Portfolio" section of [API.md](API.md).
 ```sh
 # Backend (disposable database only)
 TEST_DATABASE_URL=postgres://… cargo test --manifest-path backend/Cargo.toml --test portfolio -- --ignored
+TEST_DATABASE_URL=postgres://… cargo test --manifest-path backend/Cargo.toml --test portfolio_comparison -- --ignored
 # Frontend
-cd frontend && npx vitest run tests/portfolio.test.ts
+cd frontend && npx vitest run tests/portfolio.test.ts tests/portfolio-comparison.test.ts tests/workspace-route.test.ts
 ```

@@ -38,6 +38,8 @@
 .pin-toggle:hover,.pin-toggle:focus-visible,.pin-toggle.pinned{opacity:1;color:var(--text)}
 .sort-picker select{height:34px;border:1px solid var(--line);border-radius:8px;background:var(--surface);color:var(--text);padding:0 8px}
 .rollup-grid{gap:18px}
+.comparison-view{display:grid;grid-template-columns:minmax(0,1fr);gap:14px;min-width:0}
+.revenue-toggle{height:34px}
 .add-site-card{display:grid;place-content:center;justify-items:center;gap:6px;min-height:260px;border:1.5px dashed var(--line);border-radius:16px;background:transparent;color:var(--muted);cursor:pointer;transition:border-color .2s ease,color .2s ease,background-color .2s ease}
 .add-site-card span{display:grid;place-items:center;width:44px;height:44px;border-radius:12px;background:color-mix(in srgb,var(--accent) 12%,transparent);color:var(--accent);margin-bottom:6px}
 .add-site-card strong{color:var(--text);font-size:15px}

@@ -8206,9 +8206,23 @@
           "currentOnline",
           "bounceRate",
           "avgDurationSeconds",
-          "trend"
+          "trend",
+          "revenue"
         ],
         "properties": {
+          "revenue": {
+            "type": "array",
+            "description": "Revenue in the range and its comparison window, one entry per currency (never converted or summed across currencies), ordered by currency code with revenue sent without a currency last. Uses the same traffic view as the other fields. Empty when the site recorded no revenue in either window.",
+            "items": {
+              "type": "object",
+              "required": ["currency", "current", "previous"],
+              "properties": {
+                "currency": { "type": ["string", "null"], "description": "ISO 4217 code, or null when events sent no currency" },
+                "current": { "type": "number", "minimum": 0 },
+                "previous": { "type": "number", "minimum": 0 }
+              }
+            }
+          },
           "siteId": {
             "type": "string",
             "format": "uuid"

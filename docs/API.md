@@ -107,7 +107,7 @@ Returns the complete JavaScript tracker plus a site initializer targeting the ex
 
 ## Reporting
 
-- `GET /api/sites/summary?from=2026-07-01&to=2026-07-28` (overview cards for every site in one request; a single-day range adds `hourly`, each hour's visitors and page views in the site's timezone)
+- `GET /api/sites/summary?from=2026-07-01&to=2026-07-28` (overview cards for every site in one request; a single-day range adds `hourly`, each hour's visitors and page views in the site's timezone; `revenue` lists `{currency, current, previous}` per currency for the range and its comparison window — amounts in different currencies are never added together, and revenue sent without a currency has `currency: null`)
 - `GET /api/sites/{siteId}/overview?from=2026-07-01&to=2026-07-28`
 - `GET /api/sites/{siteId}/reports/pages`
 - `GET /api/sites/{siteId}/reports/referrers`

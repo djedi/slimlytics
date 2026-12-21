@@ -3165,8 +3165,40 @@ async fn site_summaries(
             .fetch_all(&s.pool)
             .await
     };
-    let (visitors, sessions, trend, online, hourly) =
-        tokio::try_join!(visitors, sessions, trend, online, hourly)?;
+    // Revenue per currency over the full comparison window (not the visitor cache's
+    // shortened one), with a missing currency last.
+    let full_prior_starts: Vec<_> = prior_keys.iter().map(|&(pa, _)| pa).collect();
+    let revenue_sql = view.apply(
+        "SELECT r.site_id, e.revenue_currency::text, \
+           COALESCE(sum(e.revenue_amount) FILTER (WHERE e.occurred_at >= r.a AND e.occurred_at < r.b),0)::float8, \
+           COALESCE(sum(e.revenue_amount) FILTER (WHERE e.occurred_at >= r.pa AND e.occurred_at < r.pb),0)::float8 \
+         FROM unnest($1::uuid[],$2::timestamptz[],$3::timestamptz[],$4::timestamptz[],$5::timestamptz[]) \
+           r(site_id,a,b,pa,pb) \
+         JOIN events e ON e.site_id=r.site_id AND traffic_class='human' \
+           AND e.revenue_amount IS NOT NULL \
+           AND ((e.occurred_at >= r.a AND e.occurred_at < r.b) \
+             OR (e.occurred_at >= r.pa AND e.occurred_at < r.pb)) \
+         GROUP BY r.site_id, e.revenue_currency \
+         ORDER BY r.site_id, e.revenue_currency NULLS LAST",
+    );
+    let revenue = sqlx::query_as::<_, (Uuid, Option<String>, f64, f64)>(&revenue_sql)
+        .bind(&ids)
+        .bind(&starts)
+        .bind(&ends)
+        .bind(&full_prior_starts)
+        .bind(&prior_ends)
+        .fetch_all(&s.pool);
+    let (visitors, sessions, trend, online, hourly, revenue) =
+        tokio::try_join!(visitors, sessions, trend, online, hourly, revenue)?;
+    let mut revenues: std::collections::HashMap<Uuid, Vec<CurrencyRevenue>> =
+        std::collections::HashMap::new();
+    for (id, currency, current, previous) in revenue {
+        revenues.entry(id).or_default().push(CurrencyRevenue {
+            currency,
+            current,
+            previous,
+        });
+    }
 
     let mut visitors: std::collections::HashMap<_, _> = visitors
         .into_iter()
@@ -3247,6 +3279,7 @@ async fn site_summaries(
                 avg_duration_seconds,
                 trend,
                 hourly,
+                revenue: revenues.remove(&id).unwrap_or_default(),
             }
         })
         .collect();
