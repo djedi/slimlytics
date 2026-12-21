@@ -78,6 +78,32 @@ describe('attention helpers', () => {
 });
 
 describe('AttentionPanel', () => {
+  it('refreshes outages and recovery without overlapping requests or polling after unmount', async () => {
+    vi.useFakeTimers();
+    try {
+      let finish!: (value: AttentionReport) => void;
+      const load = vi.fn().mockResolvedValueOnce(report())
+        .mockImplementationOnce(() => new Promise<AttentionReport>((resolve) => { finish = resolve; }))
+        .mockResolvedValue(report());
+      const panel = render(AttentionPanel, { load });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(screen.getByText(/All quiet/)).toBeTruthy();
+      await vi.advanceTimersByTimeAsync(600_000);
+      expect(load).toHaveBeenCalledTimes(2);
+      finish(report({ findings: [finding({ kind: 'trackingOutage', title: 'Tracking appears to be down',
+        evidence: { summary: 'Silent for six hours' }, link: { view: 'settings', days: 7, filter: null } })] }));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(screen.getByText('Silent for six hours')).toBeTruthy();
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(screen.getByText(/All quiet/)).toBeTruthy();
+      panel.unmount();
+      await vi.advanceTimersByTimeAsync(300_000);
+      expect(load).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('reloads on membership change and rejects stale findings', async () => {
     const load = vi.fn(async () => report({ findings: [finding()] }));
     const panel = render(AttentionPanel, { load, siteIds: [shop, blog], membershipKey: `${shop},${blog}` });

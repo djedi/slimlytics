@@ -35,18 +35,24 @@
     let stale = false;
     failed = false;
     report = null;
-    load(request.days, request.sort)
-      .then((value) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function refresh() {
+      try {
+        const value = await load(request.days, request.sort);
         if (stale) return;
-        // A malformed response (for example from a proxy) is shown as a failure, not a crash.
-        if (!Array.isArray(value?.findings) || !Array.isArray(value?.partial)) failed = true;
-        else report = value;
-      })
-      .catch(() => {
+        failed = !Array.isArray(value?.findings) || !Array.isArray(value?.partial);
+        if (!failed) report = value;
+      } catch {
         if (!stale) failed = true;
-      });
+      } finally {
+        // Schedule after settlement so slow portfolios never stack up polls.
+        if (!stale) timer = setTimeout(refresh, 300_000);
+      }
+    }
+    void refresh();
     return () => {
       stale = true;
+      clearTimeout(timer);
     };
   });
 

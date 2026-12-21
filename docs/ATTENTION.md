@@ -49,7 +49,8 @@ Thresholds live in `backend/src/attention.rs` (`DEFAULT_THRESHOLDS`).
   the others' findings.
 
 The panel follows the portfolio **Show** filter (pins and groups) so it describes the same
-sites as the cards.
+sites as the cards. While open, it checks again five minutes after each request finishes,
+so outages, recoveries and completed days update without reloading the dashboard.
 
 ## API
 
