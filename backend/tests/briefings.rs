@@ -91,6 +91,18 @@ async fn briefings_schedule_preview_deliver_retry_and_unsubscribe() {
     .await
     .unwrap();
 
+    // Concurrent first saves must merge independent fields, even without a row to lock.
+    let path = "/api/account/briefings/weekly";
+    let (first, second) = tokio::join!(
+        call(&router, "PUT", path, &bob, Some(json!({"sendHour": 17}))),
+        call(&router, "PUT", path, &bob, Some(json!({"weekday": 4}))),
+    );
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(second.0, StatusCode::OK);
+    let (_, saved) = call(&router, "PUT", path, &bob, Some(json!({}))).await;
+    assert_eq!(saved["weekday"], 4);
+    assert_eq!(saved["sendHour"], 17);
+
     // Both cadences are listed and off until the user opts in.
     let (status, body) = call(&router, "GET", "/api/account/briefings", &alice, None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -161,6 +173,7 @@ async fn briefings_schedule_preview_deliver_retry_and_unsubscribe() {
     assert_eq!(body["enabled"], true);
     assert_eq!(body["aiSummary"], false);
     let next: DateTime<Utc> = body["nextRunAt"].as_str().unwrap().parse().unwrap();
+
     assert!(
         next > Utc::now() && next <= Utc::now() + Duration::hours(25),
         "{body}"
@@ -211,6 +224,22 @@ async fn briefings_schedule_preview_deliver_retry_and_unsubscribe() {
 
     // Due: one email for the period, even when the worker runs twice or overlaps.
     make_due(&pool, alice_id).await;
+    let (_, saved) = call(
+        &router,
+        "PUT",
+        "/api/account/briefings/daily",
+        &alice,
+        Some(json!({"aiSummary": false})),
+    )
+    .await;
+    assert!(
+        saved["nextRunAt"]
+            .as_str()
+            .unwrap()
+            .parse::<DateTime<Utc>>()
+            .unwrap()
+            < Utc::now()
+    );
     assert_eq!(
         enqueue_briefings(&state, &summarizer, now).await.unwrap(),
         1

@@ -156,6 +156,12 @@ async fn save(
     let cadence = parse_cadence(&cadence)?;
     let user = caller.user_id;
     let mut tx = state.pool.begin().await?;
+    // First saves have no subscription row to lock. Serialize on the owner before
+    // reading defaults so concurrent partial updates see the prior commit.
+    sqlx::query("SELECT id FROM users WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await?;
     let existing: Option<SubscriptionRow> = sqlx::query_as(&format!(
         "{SUBSCRIPTION_SELECT} WHERE user_id=$1 AND cadence=$2 FOR UPDATE"
     ))
@@ -190,7 +196,15 @@ async fn save(
             "AI summaries are not configured on this server".into(),
         ));
     }
-    let next = enabled.then(|| b::next_run(Utc::now(), tz, cadence, send_hour as u32, day));
+    let next = enabled.then(|| {
+        e.filter(|r| {
+            r.2 && r.3 == timezone
+                && r.4 == send_hour
+                && (cadence == Cadence::Daily || r.5 == weekday)
+        })
+        .and_then(|r| r.7)
+        .unwrap_or_else(|| b::next_run(Utc::now(), tz, cadence, send_hour as u32, day))
+    });
     let row: SubscriptionRow = sqlx::query_as(
         "INSERT INTO briefing_subscriptions(user_id,cadence,enabled,timezone,send_hour,weekday,
            ai_summary,next_run_at)
