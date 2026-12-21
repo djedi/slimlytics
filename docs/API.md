@@ -79,6 +79,7 @@ Each user organizes the All sites view for themselves; pins and groups are never
 - `POST /api/portfolios` — `{ "name": "Clients", "siteIds": [] }` → `201` with the group
 - `PATCH /api/portfolios/{groupId}` — `{ "name"?, "siteIds"? }`; `siteIds` replaces the membership
 - `DELETE /api/portfolios/{groupId}` → `204`; the sites themselves are untouched
+- `GET /api/portfolio/attention?days=7|14|28&sort=priority|opportunity` — ranked findings (tracking outages, unusual traffic, new referrals, declining organic pages, device conversion drops, AI referral changes) across the caller's sites, each with evidence, a recommendation and a deep link, plus `partial` sites that could not be fully checked. See [ATTENTION.md](ATTENTION.md).
 
 Names are trimmed, 1–80 characters and unique per user ignoring case (`400` otherwise); a user may keep 100 groups. Pinning or grouping a site the caller is not a member of returns `404`, as does touching another user's group. When a membership is removed or a site deleted, it drops out of that user's pins and groups automatically; groups themselves remain, possibly empty. API tokens need `sites:read` to read and `sites:write` to change.
 

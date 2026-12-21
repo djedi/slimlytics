@@ -10,6 +10,7 @@ const MAX_GROUPS: i64 = 100;
 pub(super) fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/portfolio", get(get_portfolio))
+        .route("/api/portfolio/attention", get(get_attention))
         .route("/api/portfolios", post(create_group))
         .route(
             "/api/portfolios/{group_id}",
@@ -240,4 +241,229 @@ async fn unpin(
         .execute(&state.pool)
         .await?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Sites examined per request; larger portfolios report the rest as partial.
+const MAX_ATTENTION_SITES: usize = 200;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct AttentionQuery {
+    days: Option<i64>,
+    sort: Option<String>,
+}
+
+type AttentionSite = (Uuid, String, bool);
+type SiteFinding = (Uuid, String, crate::attention::Draft);
+
+/// What needs attention across every site the caller can see, ranked. Each site's checks run
+/// independently: a site whose data cannot be read, or whose history does not yet cover the
+/// comparison period, is listed under `partial` rather than failing the whole response.
+async fn get_attention(
+    State(state): State<AppState>,
+    CurrentUser(user): CurrentUser,
+    Query(q): Query<AttentionQuery>,
+) -> Result<Json<Value>, ApiError> {
+    use crate::attention::{rank, Sort};
+    let days = q.days.unwrap_or(7);
+    if ![7, 14, 28].contains(&days) {
+        return Err(ApiError::BadRequest("days must be 7, 14 or 28".into()));
+    }
+    let sort = Sort::parse(q.sort.as_deref())
+        .ok_or_else(|| ApiError::BadRequest("sort must be priority or opportunity".into()))?;
+    let now = Utc::now();
+    let split = now - chrono::Duration::days(days);
+    let start = split - chrono::Duration::days(days);
+    // Whether retained history reaches back to the start of the comparison period.
+    let sites: Vec<AttentionSite> = sqlx::query_as(
+        "SELECT s.id, s.name, \
+           GREATEST(s.created_at, s.tracking_history_start, \
+             now() - make_interval(days => s.retention_days)) <= $2 \
+         FROM sites s JOIN site_memberships m ON m.site_id=s.id \
+         WHERE m.user_id=$1 ORDER BY lower(s.name), s.id",
+    )
+    .bind(user)
+    .bind(start)
+    .fetch_all(&state.pool)
+    .await?;
+    let mut findings: Vec<SiteFinding> = vec![];
+    let mut partial = vec![];
+    for (index, (id, name, full_history)) in sites.iter().enumerate() {
+        if index >= MAX_ATTENTION_SITES {
+            partial.push(json!({"siteId": id, "siteName": name, "reason": "notChecked"}));
+            continue;
+        }
+        match site_attention(&state.pool, *id, days, now, *full_history).await {
+            Ok(drafts) => {
+                if !full_history {
+                    partial.push(json!({"siteId": id, "siteName": name, "reason": "shortHistory"}));
+                }
+                findings.extend(drafts.into_iter().map(|draft| (*id, name.clone(), draft)));
+            }
+            Err(error) => {
+                tracing::warn!(site = %id, ?error, "attention checks failed");
+                partial.push(json!({"siteId": id, "siteName": name, "reason": "unavailable"}));
+            }
+        }
+    }
+    rank(
+        &mut findings,
+        sort,
+        |item| &item.2,
+        |item| {
+            format!(
+                "{}\u{0}{}\u{0}{}",
+                item.1.to_lowercase(),
+                item.0,
+                item.2.title
+            )
+        },
+    );
+    let findings: Vec<Value> = findings
+        .into_iter()
+        .map(|(site_id, site_name, draft)| {
+            let filter = draft
+                .link
+                .filter
+                .as_ref()
+                .map(|(dimension, value)| json!({"dimension": dimension, "value": value}));
+            let mut value = serde_json::to_value(&draft).unwrap_or(Value::Null);
+            value["siteId"] = json!(site_id);
+            value["siteName"] = json!(site_name);
+            value["link"]["filter"] = filter.unwrap_or(Value::Null);
+            value
+        })
+        .collect();
+    Ok(Json(json!({
+        "days": days,
+        "sort": if sort == Sort::Priority { "priority" } else { "opportunity" },
+        "currentFrom": split,
+        "previousFrom": start,
+        "to": now,
+        "sitesChecked": sites.len().min(MAX_ATTENTION_SITES),
+        "findings": findings,
+        "partial": partial,
+    })))
+}
+
+/// Human page views from $2 to $5, split at $3, with each one's channel (internal hosts at $4).
+fn attention_events() -> String {
+    format!(
+        "WITH e AS (SELECT visitor_id, occurred_at >= $3 AS cur, \
+           coalesce(nullif(rtrim(path,'/'),''),'/') AS path, \
+           rtrim(lower(referrer_host),'.') AS host, {CHANNEL_SQL_AT_4} AS channel \
+         FROM events WHERE site_id=$1 AND traffic_class='human' AND event_name='pageview' \
+           AND occurred_at >= $2 AND occurred_at < $5)"
+    )
+}
+
+async fn site_attention(
+    pool: &PgPool,
+    site: Uuid,
+    days: i64,
+    now: DateTime<Utc>,
+    full_history: bool,
+) -> Result<Vec<crate::attention::Draft>, ApiError> {
+    use crate::attention as a;
+    let t = a::DEFAULT_THRESHOLDS;
+    let mut out = vec![];
+    // Tracking health uses the same cadence assessment as the site's own health panel.
+    let health = collection_health(pool, site).await?;
+    if let Some(cadence) = &health.cadence {
+        let input = a::OutageInput {
+            state: cadence["state"].as_str().unwrap_or_default(),
+            silent_minutes: cadence["silentMinutes"].as_i64(),
+            expected_events: cadence["expectedEvents"].as_f64(),
+            summary: cadence["summary"].as_str().unwrap_or_default(),
+            remedy: cadence["remedies"][0].as_str(),
+        };
+        out.extend(a::outage_finding(&input, days));
+    }
+    // Comparing against a period the site has no complete history for would look like growth.
+    if !full_history {
+        return Ok(out);
+    }
+    let hosts = internal_referrer_hosts(pool, site).await?;
+    let split = now - chrono::Duration::days(days);
+    let start = split - chrono::Duration::days(days);
+    let events = attention_events();
+    let (visitors, previous, ai, ai_previous): (i64, i64, i64, i64) = sqlx::query_as(&format!(
+        "{events} SELECT count(DISTINCT visitor_id) FILTER (WHERE cur), \
+           count(DISTINCT visitor_id) FILTER (WHERE NOT cur), \
+           count(DISTINCT visitor_id) FILTER (WHERE cur AND channel='AI Assistants'), \
+           count(DISTINCT visitor_id) FILTER (WHERE NOT cur AND channel='AI Assistants') FROM e"
+    ))
+    .bind(site)
+    .bind(start)
+    .bind(split)
+    .bind(&hosts)
+    .bind(now)
+    .fetch_one(pool)
+    .await?;
+    out.extend(a::traffic_finding(
+        visitors as f64,
+        previous as f64,
+        days,
+        &t,
+    ));
+    out.extend(a::ai_finding(ai as f64, ai_previous as f64, days, &t));
+
+    let pages: Vec<(String, f64, f64)> = sqlx::query_as(&format!(
+        "{events} SELECT path, count(DISTINCT visitor_id) FILTER (WHERE cur)::float8, \
+           count(DISTINCT visitor_id) FILTER (WHERE NOT cur)::float8 \
+         FROM e WHERE channel='Organic Search' GROUP BY path \
+         HAVING count(DISTINCT visitor_id) FILTER (WHERE NOT cur) >= $6 \
+         ORDER BY 3 DESC LIMIT 500"
+    ))
+    .bind(site)
+    .bind(start)
+    .bind(split)
+    .bind(&hosts)
+    .bind(now)
+    .bind(t.min_segment_visitors as i64)
+    .fetch_all(pool)
+    .await?;
+    out.extend(a::organic_findings(&pages, days, &t));
+
+    // Compare only the period for which we verified retained history.
+    let referrers: Vec<(String, f64, f64)> = sqlx::query_as(&format!(
+        "{events} SELECT host, count(DISTINCT visitor_id) FILTER (WHERE cur)::float8, \
+           count(*) FILTER (WHERE NOT cur)::float8 \
+         FROM e WHERE host IS NOT NULL AND host<>'' AND channel NOT IN ('Internal','Direct') \
+         GROUP BY host HAVING count(DISTINCT visitor_id) FILTER (WHERE cur) >= $6 \
+           AND count(*) FILTER (WHERE NOT cur) = 0 ORDER BY 2 DESC, host LIMIT 200"
+    ))
+    .bind(site)
+    .bind(start)
+    .bind(split)
+    .bind(&hosts)
+    .bind(now)
+    .bind(t.min_new_referral_visitors as i64)
+    .fetch_all(pool)
+    .await?;
+    out.extend(a::referral_findings(&referrers, days, &t));
+
+    // Sessions start on their first page view; one converts when it completes any goal.
+    let devices: Vec<a::DeviceRow> = sqlx::query_as(
+        "WITH s AS (SELECT DISTINCT ON (session_id) session_id, occurred_at >= $3 AS cur, \
+             lower(COALESCE(device_type,'unknown')) device \
+           FROM events WHERE site_id=$1 AND traffic_class='human' AND event_name='pageview' \
+             AND occurred_at >= $2 AND occurred_at < $4 ORDER BY session_id, occurred_at, id), \
+         c AS (SELECT DISTINCT e.session_id FROM goal_completions gc JOIN events e ON e.id=gc.event_id \
+           WHERE gc.site_id=$1 AND e.site_id=$1 AND e.traffic_class='human' \
+             AND gc.occurred_at >= $2 AND gc.occurred_at < $4) \
+         SELECT device, count(*) FILTER (WHERE cur)::float8, \
+           count(c.session_id) FILTER (WHERE cur)::float8, \
+           count(*) FILTER (WHERE NOT cur)::float8, \
+           count(c.session_id) FILTER (WHERE NOT cur)::float8 \
+         FROM s LEFT JOIN c USING (session_id) GROUP BY device",
+    )
+    .bind(site)
+    .bind(start)
+    .bind(split)
+    .bind(now)
+    .fetch_all(pool)
+    .await?;
+    out.extend(a::device_findings(&devices, days, &t));
+    Ok(out)
 }
