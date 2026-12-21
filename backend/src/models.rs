@@ -407,6 +407,19 @@ pub struct SiteSummary {
     /// than a single point.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hourly: Option<Vec<HourTotal>>,
+    /// Revenue recorded in the period and its comparison window, one entry per currency
+    /// (amounts in different currencies are never added together). Empty without revenue.
+    pub revenue: Vec<CurrencyRevenue>,
+}
+
+/// One currency's revenue on an all-sites card. `currency` is null for revenue sent
+/// without a currency code.
+#[derive(Debug, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct CurrencyRevenue {
+    pub currency: Option<String>,
+    pub current: f64,
+    pub previous: f64,
 }
 
 /// One hour of a single-day range on an all-sites card, without the comparison day: see

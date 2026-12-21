@@ -5,13 +5,15 @@
   import { avatarHue, compactNumber, duration, trendPaths } from '#lib/ui.ts';
   import SiteIcon from '../SiteIcon.svelte';
   import ChangeBadge from './ChangeBadge.svelte';
+  import { formatMoney } from '#lib/comparison.ts';
 
   let {
     site,
     range,
     apiBase,
-    pending = false
-  }: { site: Site; range: DateRange; apiBase?: string; pending?: boolean } = $props();
+    pending = false,
+    showRevenue = false
+  }: { site: Site; range: DateRange; apiBase?: string; pending?: boolean; showRevenue?: boolean } = $props();
 
   const overview = $derived(site.overview);
   const trend = $derived(overview?.trend ?? []);
@@ -104,6 +106,13 @@
     <div><dt>Bounce rate</dt><dd>{muted ? '—' : `${Math.round(overview?.bounceRate ?? 0)}%`}</dd></div>
     <div><dt>Avg. visit</dt><dd>{muted ? '—' : duration(overview?.avgDuration ?? 0)}</dd></div>
   </dl>
+
+  {#if showRevenue && overview?.revenue?.length}
+    <p class="revenue">
+      <span>Revenue</span>
+      {#each overview.revenue as item (item.currency ?? '')}<strong>{formatMoney(item.current, item.currency)}</strong>{/each}
+    </p>
+  {/if}
 
   <span class="open" aria-hidden="true">{quiet ? 'Set up tracking' : 'Open dashboard'} <ArrowRight size={14} /></span>
 </a>
@@ -293,6 +302,19 @@
     margin: 0;
     font: 700 15px var(--display);
     font-variant-numeric: tabular-nums;
+  }
+  .revenue {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 4px 10px;
+    margin: 0;
+    font-size: 13px;
+    font-variant-numeric: tabular-nums;
+  }
+  .revenue span {
+    color: var(--muted);
+    font-size: 11px;
   }
   .open {
     display: inline-flex;

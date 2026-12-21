@@ -82,6 +82,10 @@
     workspaceStatus
   } from '#lib/workspace-state.ts';
   import WorkspaceState from '#lib/components/WorkspaceState.svelte';
+  import ComparisonTable from '#lib/components/rollup/ComparisonTable.svelte';
+  import OverlayChart from '#lib/components/rollup/OverlayChart.svelte';
+  import ViewToggle from '#lib/components/rollup/ViewToggle.svelte';
+  import { comparisonRows, opportunityAvailable, sortRows, type PortfolioLayout } from '#lib/comparison.ts';
   import { applyTheme, compactNumber, duration, flagEmoji, formatRate, ignoreVisitsLinks, portfolioTotals, sparklinePoints, type Theme } from '#lib/ui.ts';
   import {
     DEFAULT_RANGE,
@@ -477,7 +481,13 @@
       // A site load still in flight no longer owns the spinner or the error banner.
       viewLoads++;
       latestViewWindow = '';
-      if (sitesRange !== dataKey(range) && !sessionExpired) await loadSites();
+      const rolledOver = sites.some((item) => {
+        const cached = item.overview?.summaryDates;
+        if (!cached) return false;
+        const span = dates(range.period, item.timezone);
+        return cached.from !== span.from || cached.to !== span.to;
+      });
+      if ((sitesRange !== dataKey(range) || rolledOver) && !sessionExpired) await loadSites();
       else loading = false;
       return;
     }
@@ -860,12 +870,14 @@
       excluded = nextExcluded;
       topPages = (demo ? demoReport('pages') : pages).slice(0, 5);
       topReferrers = (demo ? demoReport('referrers') : referrers).slice(0, 5);
-      // Keep sidebar "online now" in sync.
-      sites = sites.map((item) =>
-        item.id === site?.id ? { ...item, overview: nextOverview } : item
-      );
-      // That entry now holds this range; the workspace cache no longer has one consistent range.
-      if (dataKey(range) !== sitesRange) sitesRange = null;
+      // A rolling preset can keep its key across local midnight. Never mix two windows.
+      const cached = sites.find((item) => item.id === id)?.overview;
+      const summaryDates = cached?.summaryDates;
+      if (loaded.range !== sitesRange || summaryDates?.from !== span.from || summaryDates.to !== span.to) {
+        sitesRange = null;
+      }
+      const updated = sitesRange === null ? nextOverview : { ...nextOverview, summaryDates, revenue: cached?.revenue };
+      sites = sites.map((item) => item.id === id ? { ...item, overview: updated } : item);
     } else if (view === 'insights') {
       // Load sections independently so one failing query cannot blank the whole page.
       const id = site.id;
@@ -1584,7 +1596,22 @@
       error = reason instanceof Error ? reason.message : 'Could not export events.';
     }
   }
-  let siteSort = $state<'visitors' | 'change' | 'name'>('visitors');
+  let siteSort = $state<'visitors' | 'change' | 'name' | 'opportunity'>('visitors');
+  // Layout and revenue visibility are display preferences, remembered in this browser only.
+  let portfolioLayout = $state<PortfolioLayout>('cards');
+  let showRevenue = $state(true);
+  $effect(() => {
+    portfolioLayout = localStorage.getItem('slimlytics_portfolio_layout') === 'table' ? 'table' : 'cards';
+    showRevenue = localStorage.getItem('slimlytics_portfolio_revenue') !== 'hidden';
+  });
+  function chooseLayout(next: PortfolioLayout) {
+    portfolioLayout = next;
+    localStorage.setItem('slimlytics_portfolio_layout', next);
+  }
+  function toggleRevenue() {
+    showRevenue = !showRevenue;
+    localStorage.setItem('slimlytics_portfolio_revenue', showRevenue ? 'shown' : 'hidden');
+  }
   // Where the measured site lives, for "open page in a new tab" links on path reports.
   const iconDimensions: IconDimension[] = ['countries', 'devices', 'browsers', 'operating-systems'];
   const siteOrigin = $derived(site ? (site.allowedOrigins?.[0] ?? `https://${site.domain}`) : undefined);
@@ -1593,8 +1620,13 @@
   const totals = $derived(portfolioTotals(shownSites.map((item) => item.overview)));
   const activeSites = $derived(shownSites.filter((item) => (item.overview?.visitors ?? 0) > 0).length);
   const unavailableSites = $derived(shownSites.filter((item) => !item.overview).length);
+  const shownRows = $derived(comparisonRows(shownSites));
+  const canOpportunity = $derived(opportunityAvailable(shownRows));
+  const anyRevenue = $derived(shownRows.some((row) => row.revenue.length > 0));
   const sortedSites = $derived(
-    pinFirst([...shownSites].sort((a, b) => {
+    siteSort === 'opportunity' && canOpportunity
+      ? pinFirst(sortRows(shownRows, 'opportunity', 'desc').map((row) => row.site), portfolio.favorites)
+      : pinFirst([...shownSites].sort((a, b) => {
       if (siteSort === 'name') return a.name.localeCompare(b.name);
       if (siteSort === 'change')
         return Math.abs(b.overview?.change ?? 0) - Math.abs(a.overview?.change ?? 0);
@@ -1788,21 +1820,40 @@
             />
             {/if}
             {#if sites.length}
+            <ViewToggle value={portfolioLayout} onchange={chooseLayout} />
+            {#if anyRevenue}
+              <button type="button" class="secondary revenue-toggle" aria-pressed={showRevenue} onclick={toggleRevenue}
+                >{showRevenue ? 'Hide revenue' : 'Show revenue'}</button
+              >
+            {/if}
+            {#if portfolioLayout === 'cards'}
             <label class="sort-picker"
               ><span>Sort by</span><select bind:value={siteSort}
                 ><option value="visitors">Most visitors</option><option value="change"
                   >Biggest change</option
-                ><option value="name">Name</option></select
+                >{#if canOpportunity}<option value="opportunity">Most visitors lost</option>{/if}<option value="name">Name</option></select
               ></label
             >
             {/if}
+            {/if}
           </div>
         {/if}
-        {#if sites.length}
+        {#if sites.length && portfolioLayout === 'table'}
+          {#if summariesPending}
+            <p class="rollup-note" role="status">Loading site stats…</p>
+          {:else if shownSites.length}
+            <div class="comparison-view">
+              <OverlayChart sites={shownSites} />
+              <ComparisonTable sites={shownSites} {range} showRevenue={showRevenue} pinned={portfolio.favorites} />
+            </div>
+          {:else}
+            <p class="rollup-note">No sites in this view yet.</p>
+          {/if}
+        {:else if sites.length}
           <div class="site-grid rollup-grid">
             {#each sortedSites as item (item.id)}
               <div class="pinnable-card">
-                <SiteCard site={item} {range} {apiBase} pending={summariesPending && !item.overview} />
+                <SiteCard site={item} {range} {apiBase} {showRevenue} pending={summariesPending && !item.overview} />
                 {#if portfolioReady}
                 <PinToggle
                   disabled={pendingPins.includes(item.id)}

@@ -9,7 +9,9 @@ export interface HourTotal { hour: number; visitors: number | null; pageViews: n
 export interface HourPoint extends HourTotal { previousVisitors: number; previousPageViews: number }
 export interface Overview { visitors: number; previousVisitors?: number; sessions: number; pageViews: number; bounceRate: number; avgDuration: number; change: number; currentOnline: number; trend: TrendPoint[]; hourly?: HourPoint[] }
 /** A site card's overview: all-sites summaries carry a single day's hours without the comparison day. */
-export type SiteOverview = Omit<Overview, 'hourly'> & { hourly?: HourTotal[] };
+/** Revenue in one currency for a period and its comparison window; `currency` is null when events sent none. */
+export interface SiteRevenue { currency: string | null; current: number; previous: number }
+export type SiteOverview = Omit<Overview, 'hourly'> & { hourly?: HourTotal[]; revenue?: SiteRevenue[]; summaryDates?: { from: string; to: string } };
 export type AntiAdblockServer = 'caddy' | 'nginx' | 'apache';
 export interface AntiAdblockSettings { serverType: AntiAdblockServer; jsPath: string; beaconPath: string }
 export interface BillingPlan { id: string; name: string; sites: number | null; dailyPageViews: number | null; monthlyPriceCents: number; annualPriceCents: number; currency: string; intervals?: ('month' | 'year')[] }
@@ -253,6 +255,7 @@ interface WireSiteSummary {
   avgDurationSeconds: number;
   trend: TrendPoint[];
   hourly?: HourTotal[];
+  revenue?: SiteRevenue[];
 }
 interface WireReportRow { value: string; views: number; visitors: number }
 interface WireGoal { id: string; name: string; eventName?: string; event_name?: string; pathPattern?: string; path_pattern?: string; conversions?: number; conversionRate?: number; conversion_rate?: number }
@@ -582,7 +585,13 @@ export class ApiClient {
     // The API reads one date range in every site's own zone, so sites whose calendars differ
     // (e.g. a UTC site after 6 PM in Denver) each need the range ending on their own today.
     const queries = new Map<string, Set<string>>();
-    for (const site of await sites) { const query = `${dateQuery(range.period, site.timezone)}&compare=${range.compare}${trafficQuery(traffic)}`; queries.set(query, (queries.get(query) ?? new Set()).add(site.id)); }
+    const windows = new Map<string, { from: string; to: string }>();
+    for (const site of await sites) {
+      const span = dates(range.period, site.timezone);
+      windows.set(site.id, span);
+      const query = `from=${span.from}&to=${span.to}&compare=${range.compare}${trafficQuery(traffic)}`;
+      queries.set(query, (queries.get(query) ?? new Set()).add(site.id));
+    }
     if (queries.size === 0) queries.set(`${dateQuery(range.period)}&compare=${range.compare}${trafficQuery(traffic)}`, new Set());
     const all = queries.size === 1;
     const responses = await Promise.all([...queries].map(async ([query, ids]) => ({ ids, rows: await this.summaryRows(query) })));
@@ -597,7 +606,9 @@ export class ApiClient {
       change: row.visitors.change_percent ?? 0,
       currentOnline: row.currentOnline,
       trend: row.trend,
-      hourly: row.hourly
+      hourly: row.hourly,
+      revenue: row.revenue ?? [],
+      summaryDates: windows.get(row.siteId)
     }]));
   }
   private summaryRows(query: string) {
