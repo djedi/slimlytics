@@ -562,6 +562,16 @@ async fn cross_zone_coverage() {
         .unwrap();
     sqlx::query("INSERT INTO events(site_id,occurred_at,visitor_id,session_id,event_name,url,path,traffic_class) SELECT $1, '2026-03-07 08:00Z'::timestamptz + n * interval '1 minute','same','session','pageview','https://example.test/','/','human' FROM unnest(ARRAY[-1,1]) n").bind(site).execute(&pool).await.unwrap();
     seed_history(&pool, &site.to_string(), "2026-03-09".parse().unwrap()).await;
+    sqlx::query(
+        "INSERT INTO seo_tasks(site_id,source,kind,dedupe_key,subject,recommended_action,
+           potential_clicks,first_period_to,last_period_from,last_period_to,status,snoozed_until)
+         VALUES($1,'google','quickWin','expiry','/expiry-guide','Improve the title',37,
+                '2026-03-01','2026-03-01','2026-03-01','snoozed','2026-03-08')",
+    )
+    .bind(site)
+    .execute(&pool)
+    .await
+    .unwrap();
     sqlx::query("INSERT INTO briefing_subscriptions(user_id,cadence,enabled,send_hour,next_run_at) VALUES ($1,'daily',true,7,'2026-03-08 07:00Z'),($1,'weekly',true,7,'2026-03-09 07:00Z')").bind(user).execute(&pool).await.unwrap();
     sqlx::query("UPDATE briefing_subscriptions SET next_run_at='2026-03-02 07:00Z' WHERE user_id=$1 AND cadence='weekly'").bind(user).execute(&pool).await.unwrap();
     for date in [
@@ -604,6 +614,10 @@ async fn cross_zone_coverage() {
         ]
     );
     assert!(rows.last().unwrap().1.contains("Visitors: 1 ("));
+    // March 8 at 07:00 UTC is still March 7 in LA. The next run catches up
+    // March 7 analytics, but its recommendations must reflect the expired snooze.
+    assert!(!rows[0].1.contains("/expiry-guide"));
+    assert!(rows[1].1.contains("/expiry-guide"));
     assert!(rows
         .last()
         .unwrap()

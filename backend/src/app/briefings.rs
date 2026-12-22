@@ -637,13 +637,17 @@ async fn build_briefing(
             };
             d.tracking_issue = crate::attention::outage_finding(&input, days).map(|f| f.title);
         }
+        // Recommendations are current even when analytics cover a catch-up period.
+        let site_today = now
+            .with_timezone(&parse_tz(&site_tz).unwrap_or(Tz::UTC))
+            .date_naive();
         let seo: Vec<(String, String, f64)> = sqlx::query_as(
             "SELECT subject,recommended_action,potential_clicks FROM seo_tasks
              WHERE site_id=$1 AND (status='open' OR (status='snoozed' AND snoozed_until<=$2))
              ORDER BY potential_clicks DESC,id LIMIT 3",
         )
         .bind(site)
-        .bind(to)
+        .bind(site_today)
         .fetch_all(pool)
         .await?;
         d.seo = seo
