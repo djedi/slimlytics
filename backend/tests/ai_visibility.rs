@@ -115,6 +115,30 @@ async fn ai_visibility_separates_referrals_crawlers_and_search() {
         None,
     )
     .await;
+    human(
+        &pool,
+        &site,
+        "carry",
+        Some("grok.com"),
+        None,
+        "/entry",
+        "7 days 1 minute",
+        "pageview",
+        None,
+    )
+    .await;
+    human(
+        &pool,
+        &site,
+        "carry",
+        None,
+        None,
+        "/done",
+        "5 minutes",
+        "signup",
+        Some(12.0),
+    )
+    .await;
     sqlx::query(
         "WITH goal AS (INSERT INTO goals(site_id,name,event_name) VALUES($1::uuid,'Signup','signup') RETURNING id)
          INSERT INTO goal_completions(goal_id,event_id,site_id,visitor_id,occurred_at)
@@ -243,9 +267,13 @@ async fn ai_visibility_separates_referrals_crawlers_and_search() {
             .unwrap()
             .clone()
     };
-    assert_eq!(kind("ai")["sessions"], 4);
-    assert_eq!(kind("ai")["revenue"], 99.0);
-    assert_eq!(kind("ai")["conversionRate"], 0.25);
+    let carry = platform("Grok");
+    assert_eq!(carry["referrals"]["conversions"], 1);
+    assert_eq!(carry["referrals"]["pageViews"], 0);
+    assert_eq!(carry["topPages"][0]["path"], "/entry");
+    assert_eq!(kind("ai")["sessions"], 5);
+    assert_eq!(kind("ai")["revenue"], 111.0);
+    assert_eq!(kind("ai")["conversionRate"], 0.4);
     assert_eq!(kind("search")["sessions"], 3);
     assert_eq!(kind("direct")["sessions"], 2);
 

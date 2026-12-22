@@ -18,6 +18,14 @@
       : value.toLocaleString(undefined, { maximumFractionDigits: 2 });
   const growthNote = (row: AiSourceTotals) => (row.sessions || row.priorSessions ? growth(row.growth) : '—');
 
+  const engines = $derived([
+    ...report.search,
+    ...Object.keys(report.searchCrawls)
+      .filter((name) => !report.search.some((row) => row.name === name))
+      .map((name) => ({ name, sessions: 0, priorSessions: 0, growth: null, pageViews: 0,
+        conversions: 0, conversionRate: null, revenue: 0, taggedWithoutReferrer: 0, topPages: [] }))
+  ]);
+
   const observed = $derived(
     report.platforms.some((p) => p.referrals.sessions > 0 || p.crawls.total > 0) ||
       report.unknowns.unattributedAiCrawls.length > 0
@@ -137,7 +145,7 @@
     </div>
     <div>
       <h3><Search size={15} aria-hidden="true" /> Search engines</h3>
-      {#if report.search.length}
+      {#if engines.length}
         <div class="table-wrap">
           <table aria-label="Traditional search engines">
             <thead>
@@ -152,7 +160,7 @@
               </tr>
             </thead>
             <tbody>
-              {#each report.search as row (row.name)}
+              {#each engines as row (row.name)}
                 <tr>
                   <th scope="row">{row.name}</th>
                   <td class="numeric">{row.sessions.toLocaleString()}</td>

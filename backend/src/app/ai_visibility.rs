@@ -116,7 +116,8 @@ async fn ai_visibility(
     let ((start, end, prior), _) = bounds(&s.pool, site, q.from, q.to).await?;
 
     // One row per (period, referrer host, utm_source, landing path) over human sessions,
-    // keyed by the first page view within each period. Only current outcomes are needed.
+    // Prefer the period's first page view. A goal or sale without a current view can
+    // carry forward the preceding period's landing, never its revenue or page views.
     let sessions_fut = sqlx::query_as::<_, SessionRow>(
         "WITH first AS (
            SELECT DISTINCT ON (session_id, (occurred_at >= $2)) session_id, occurred_at >= $2 cur,
@@ -132,11 +133,15 @@ async fn ai_visibility(
            SELECT e.session_id, count(*) n FROM goal_completions gc JOIN events e ON e.id=gc.event_id
            WHERE gc.site_id=$1 AND e.site_id=$1 AND gc.occurred_at >= $2 AND gc.occurred_at < $3
              AND e.traffic_class='human' GROUP BY 1)
-         SELECT f.cur, f.host, f.src, f.path, count(*)::bigint,
+         SELECT period.cur, f.host, f.src, f.path, count(*)::bigint,
            COALESCE(sum(pv.n),0)::bigint, COALESCE(sum(conv.n),0)::bigint,
            count(conv.n), COALESCE(sum(pv.r),0)::float8
          FROM first f LEFT JOIN pv USING(session_id) LEFT JOIN conv USING(session_id)
-
+         CROSS JOIN LATERAL (
+           SELECT f.cur AS cur
+           UNION ALL SELECT true WHERE NOT f.cur AND pv.n=0
+             AND (pv.r IS NOT NULL OR conv.n IS NOT NULL)
+         ) period
          GROUP BY 1,2,3,4",
     )
     .bind(site)

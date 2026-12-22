@@ -102,6 +102,13 @@ describe('AI visibility', () => {
     expect(screen.getByText('Copilot').closest('tr')).toHaveTextContent('Unknown');
   });
 
+  it('shows crawl-only search engines without inventing referrals', () => {
+    render(AiVisibility, { report: report({ search: [] }) });
+    const cells = within(screen.getByText('Google').closest('tr')!).getAllByRole('cell');
+    expect(cells[0]).toHaveTextContent(/^0$/);
+    expect(cells[4]).toHaveTextContent(/^7$/);
+  });
+
   it('labels unknowns, lost referrers and inference limits', () => {
     render(AiVisibility, { report: report() });
     expect(document.body).toHaveTextContent('CCBot');

@@ -21,7 +21,7 @@ Crawlers are never counted as visitors. They are already classified as bots at c
 - **Per assistant and per search engine:** the top landing pages by sessions, plus conversions and revenue. For search engines you also see Googlebot, Bingbot and similar crawl counts.
 - **Crawled often, few visits:** an assistant is flagged when it made at least 50 crawls in the range but sent fewer than one human session per 50 crawls. Its most-crawled pages are listed so you can see what it reads without sending people back.
 
-Each period uses the session's first human page view within that period. Only current-period outcomes are credited. Revenue uses the recorded currency. If several currencies appear, they are added without conversion and the report says so. The UI shows the leading page; the API returns up to five. Only recorded crawler page views count, so crawlers that never trigger collection are invisible.
+Each period uses the session's first human page view within that period. If a goal or revenue event occurs without a current page view, the session counts once in the current period using its landing from the preceding comparison period. Without a landing in either period, the outcome cannot be attributed. Only current-period outcomes are credited. Revenue uses the recorded currency. If several currencies appear, they are added without conversion and the report says so. The UI shows the leading page; the API returns up to five. Only recorded crawler page views count, so crawlers that never trigger collection are invisible.
 
 ## Unknowns and limits (also returned in `limits`)
 
