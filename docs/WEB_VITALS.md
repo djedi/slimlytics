@@ -47,7 +47,9 @@ modified tracker cannot store extra data.
 ### How each metric is measured
 
 - **LCP**: the last `largest-contentful-paint` entry before the first key press or pointer
-  down. It is not reported for pages loaded in a background tab.
+  down or first hide. Even with an async script, the browser's `visibility-state` timeline
+  must confirm the document was visible at navigation start. Background loads and browsers
+  without that history omit LCP; INP and CLS remain independently eligible.
 - **INP**: group `event` entries (16 ms threshold) and `first-input` by `interactionId` and
   skip one slowest interaction per 50 document interactions (≈ p98). We use the browser's
   `performance.interactionCount` and omit INP when unavailable, since fast interactions can be invisible.
@@ -85,8 +87,8 @@ supports, so unsupported browsers degrade quietly:
 | Browser | LCP | INP | CLS |
 | --- | --- | --- | --- |
 | Chromium (Chrome, Edge, Opera) | ✓ | ✓ | ✓ |
-| Firefox | ✓ | Requires interactionCount and Event Timing | — |
-| Safari | ✓ (recent versions) | Requires interactionCount and Event Timing | — |
+| Firefox | Requires LCP and visibility history | Requires interactionCount and Event Timing | — |
+| Safari | Requires LCP and visibility history | Requires interactionCount and Event Timing | — |
 | No `PerformanceObserver` | — | — | — |
 
 Coverage in the dashboard is therefore lower than your sample rate on sites with many Safari

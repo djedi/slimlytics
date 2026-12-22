@@ -63,7 +63,7 @@ beforeEach(() => {
   FakeObserver.instances = [];
   FakeObserver.supportedEntryTypes = ['largest-contentful-paint', 'layout-shift', 'event', 'first-input'];
   vi.stubGlobal('PerformanceObserver', FakeObserver);
-  vi.stubGlobal('performance', { interactionCount: 2 });
+  vi.stubGlobal('performance', { interactionCount: 2, getEntriesByType: () => [{ name: 'visible', startTime: 0 }] });
   Object.defineProperty(navigator, 'doNotTrack', { value: '0', configurable: true });
   Object.defineProperty(navigator, 'globalPrivacyControl', { value: false, configurable: true });
   setVisibility('visible');
@@ -218,6 +218,19 @@ describe('web vitals collection', () => {
     await tick();
     await tracker!.flush();
     expect(byMetric().LCP).toBeUndefined();
+  });
+
+  it.each([
+    { history: [{ name: 'hidden', startTime: 0 }, { name: 'visible', startTime: 500 }], expected: { CLS: 0 } },
+    { history: [{ name: 'visible', startTime: 500 }], expected: { CLS: 0 } },
+    { history: [], expected: { CLS: 0 } },
+    { history: [{ name: 'visible', startTime: 0 }, { name: 'hidden', startTime: 500 }, { name: 'visible', startTime: 900 }], expected: { CLS: 0, LCP: 400 } }
+  ])('checks visibility history before accepting buffered LCP: $history', ({ history, expected }) => {
+    vi.stubGlobal('performance', { getEntriesByType: (type: string) => type === 'visibility-state' ? history : [] });
+    start({ webVitals: true });
+    emit('largest-contentful-paint', [{ startTime: 400 }, { startTime: 500 }, { startTime: 1200 }]);
+    hide();
+    expect(byMetric()).toEqual(expected);
   });
 
   it('samples page loads before observing anything', async () => {

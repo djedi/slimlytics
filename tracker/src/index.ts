@@ -717,8 +717,16 @@ export function createTracker(options: TrackerOptions): Tracker {
       let cls = 0;
       const interactions = new Map<number, number>();
 
-      // LCP is meaningless for a page that loaded in the background, and final after input.
-      let lcpOpen = document.visibilityState !== 'hidden';
+      // Async initialization can follow a tab switch. Require evidence of a foreground
+      // navigation and accept buffered paints only before the first hide.
+      let firstHidden = 0;
+      try {
+        const states = performance.getEntriesByType('visibility-state');
+        if (states[0]?.name === 'visible' && states[0].startTime === 0) {
+          firstHidden = states.find((state) => state.name === 'hidden')?.startTime ?? Infinity;
+        }
+      } catch { /* No visibility history: omit LCP, not the other metrics. */ }
+      let lcpOpen = firstHidden > 0 && document.visibilityState === 'visible';
       let lcp: number | undefined;
       let reported = false;
       const observe = (type: string, handle: (entry: PerformanceEntry & Record<string, unknown>) => void, extra: Record<string, unknown> = {}) => {
@@ -746,7 +754,9 @@ export function createTracker(options: TrackerOptions): Tracker {
       };
       cancelVitals = stop;
       disposers.push(stop);
-      observe('largest-contentful-paint', (entry) => { if (lcpOpen) lcp = entry.startTime; });
+      if (lcpOpen) observe('largest-contentful-paint', (entry) => {
+        if (lcpOpen && entry.startTime < firstHidden) lcp = entry.startTime;
+      });
       const clsObserved = observe('layout-shift', (entry) => {
         if (!entry.hadRecentInput && typeof entry.value === 'number') cls = addShift({ startTime: entry.startTime, value: entry.value });
       });
