@@ -155,6 +155,7 @@
   import InternalDomainsSettingsCard from '#lib/components/InternalDomainsSettings.svelte';
   import ExcludedPathsSettingsCard from '#lib/components/ExcludedPathsSettings.svelte';
   import ShareLinksSettingsCard from '#lib/components/ShareLinksSettings.svelte';
+  import MilestoneReport from '#lib/components/MilestoneReport.svelte';
   import SpyView, { type StreamState } from '#lib/components/spy/SpyView.svelte';
   import VisitorDrawer from '#lib/components/spy/VisitorDrawer.svelte';
 
@@ -222,6 +223,7 @@
   );
   let menuOpen = $state(false);
   let overview = $state<Overview | null>(null);
+  let reportWindow = $state<{ id: string; range: string; from: string; to: string; traffic: TrafficView }>();
   let report = $state<ReportRow[]>([]);
   let topPages = $state<ReportRow[]>([]);
   let topReferrers = $state<ReportRow[]>([]);
@@ -960,6 +962,7 @@
       // A newer selection (another site, range, comparison, or day) owns the page now.
       if (!current()) return;
       overview = nextOverview;
+      reportWindow = { ...loaded, ...span, traffic: shown };
       excluded = nextExcluded;
       topPages = (demo ? demoReport('pages') : pages).slice(0, 5);
       topReferrers = (demo ? demoReport('referrers') : referrers).slice(0, 5);
@@ -2048,6 +2051,9 @@
           >
         {/if}
       {:else if view === 'overview' && overview}
+        {#if site && reportWindow && reportWindow.id === site.id && reportWindow.range === dataKey(range) && reportWindow.traffic === traffic}
+          {#key site.id}<MilestoneReport {site} {overview} period={reportWindow} />{/key}
+        {/if}
         {#if excluded && excluded.total > 0}
           <p class="excluded-note muted">
             {traffic === 'human' ? 'Not counted' : 'Included here'}: {excluded.total.toLocaleString()} automated
