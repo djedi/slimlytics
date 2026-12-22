@@ -263,6 +263,30 @@ describe('SPA navigation', () => {
 });
 
 describe('sanitized JavaScript errors', () => {
+  it.each(['html', 'body'])('respects %s opt-out without consuming errors or 404s', async (tag) => {
+    const root = document.querySelector(tag)!;
+    element('meta', { name: 'slimlytics-status', content: '404' });
+    const fire = () => {
+      window.dispatchEvent(new ErrorEvent('error', { message: 'TypeError' }));
+      window.dispatchEvent(new Event('unhandledrejection'));
+      tracker!.notFound();
+    };
+    root.setAttribute('data-slimlytics-ignore', '');
+    try {
+      start({ autoEvents: { errors: true, notFound: true } });
+      fire();
+      await drain();
+      expect(sent.filter(e => e.type === 'event')).toEqual([]);
+    } finally {
+      root.removeAttribute('data-slimlytics-ignore');
+    }
+    fire();
+    fire();
+    await drain();
+    expect(named('js_error').map(e => e.properties?.kind)).toEqual(['error', 'unhandledrejection']);
+    expect(named('404')).toHaveLength(1);
+  });
+
   it('removes URLs, emails and long tokens and caps the length', () => {
     const token = 'a'.repeat(20) + secret();
     const message = `Failed https://api.test/x?token=${token} for person@example.test ${token} ${'x'.repeat(500)}`;

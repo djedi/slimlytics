@@ -365,6 +365,8 @@ export function createTracker(options: TrackerOptions): Tracker {
   };
 
   const on = (key: AutoEventKey) => options.autoEvents?.[key] === true;
+  const ignored = (element: Element) => element.closest('[data-slimlytics-ignore]') !== null;
+  const documentIgnored = () => typeof document !== 'undefined' && ignored(document.body ?? document.documentElement);
   // Per-page dedupe state, reset whenever the (redacted, fragment-free) URL changes, so SPA
   // navigations start fresh while repeated signals on one page are reported once.
   let pageState = { key: '', scroll: new Set<number>(), errors: new Set<string>(), notFound: false };
@@ -374,7 +376,7 @@ export function createTracker(options: TrackerOptions): Tracker {
     return pageState;
   };
   const notFound = () => {
-    if (!on('notFound') || typeof location === 'undefined') return undefined;
+    if (!on('notFound') || typeof location === 'undefined' || documentIgnored()) return undefined;
     const state = currentPage();
     if (state.notFound) return undefined;
     const sent = event('404', { path: clip(safePath(location.pathname)) });
@@ -493,7 +495,7 @@ export function createTracker(options: TrackerOptions): Tracker {
       target.addEventListener(type, handler, { capture, passive: true });
       disposers.push(() => target.removeEventListener(type, handler, capture));
     };
-    const ignored = (element: Element) => element.closest('[data-slimlytics-ignore]') !== null;
+
 
     if (on('outbound') || on('downloads') || on('cta')) {
       listen(document, 'click', (click) => {
@@ -547,7 +549,7 @@ export function createTracker(options: TrackerOptions): Tracker {
         .filter((n) => Number.isInteger(n) && n > 0 && n <= 100)
         .sort((a, b) => a - b);
       listen(window, 'scroll', () => {
-        if (ignored(document.body ?? document.documentElement)) return;
+        if (documentIgnored()) return;
         const height = document.documentElement.scrollHeight;
         if (!height) return;
         const depth = Math.min(100, ((window.scrollY + window.innerHeight) / height) * 100);
@@ -561,6 +563,7 @@ export function createTracker(options: TrackerOptions): Tracker {
 
     if (on('errors')) {
       const report = (properties: EventProperties) => {
+        if (documentIgnored()) return;
         const state = currentPage();
         const signature = `${properties.kind}|${properties.message}|${properties.source ?? ''}|${properties.line ?? ''}`;
         if (state.errors.size >= MAX_ERRORS_PER_PAGE || state.errors.has(signature)) return;
