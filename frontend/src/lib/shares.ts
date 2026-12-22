@@ -121,7 +121,7 @@ export class SharedError extends Error {
 const unavailable = 'This shared dashboard is no longer available. It may have been revoked or expired.';
 
 export async function fetchShared(base: string, token: string, access: string | null, fetcher: typeof fetch = fetch): Promise<SharedView> {
-  const response = await fetcher(`${base}/shared/${encodeURIComponent(token)}`, {
+  const response = await fetcher(`${base.replace(/\/+$/, '')}/shared/${encodeURIComponent(token)}`, {
     credentials: 'omit',
     referrerPolicy: 'no-referrer',
     headers: { accept: 'application/json', ...(access ? { 'x-share-access': access } : {}) }
@@ -132,7 +132,7 @@ export async function fetchShared(base: string, token: string, access: string | 
 }
 
 export async function unlockShared(base: string, token: string, password: string, fetcher: typeof fetch = fetch) {
-  const response = await fetcher(`${base}/shared/${encodeURIComponent(token)}/unlock`, {
+  const response = await fetcher(`${base.replace(/\/+$/, '')}/shared/${encodeURIComponent(token)}/unlock`, {
     method: 'POST',
     credentials: 'omit',
     referrerPolicy: 'no-referrer',

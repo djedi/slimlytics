@@ -64,7 +64,7 @@ describe('share helpers', () => {
   it('does not send capability URLs to first-party analytics', () => {
     const html = readFileSync('src/app.html', 'utf8');
     const script = html.split('<!-- Slimlytics first-party tracker (dogfood) -->')[1].split('</script>')[0];
-    for (const path of ['/share/test', '/embed/test', '/app']) {
+    for (const path of ['/share/test', '/embed/test', '/%73hare/test', '/app']) {
       const appendChild = vi.fn();
       Function('location', 'document', script.split('<script>')[1])({ pathname: path }, { createElement: () => ({}), head: { appendChild } });
       expect(appendChild).toHaveBeenCalledTimes(path === '/app' ? 1 : 0);
@@ -78,6 +78,16 @@ describe('share helpers', () => {
     expect(snippet).toContain(`src="https://stats.example.test/embed/${token}"`);
     expect(snippet).toContain('title="A &quot;quoted&quot; &lt;label&gt;"');
     expect(snippet).toContain('referrerpolicy="no-referrer"');
+  });
+
+  it('normalizes trailing slashes for both anonymous endpoints', async () => {
+    const token = randomToken();
+    const fetcher = vi.fn(async (_url: RequestInfo | URL) => json({}, 200));
+    await fetchShared('/api/', token, null, fetcher);
+    await unlockShared('https://example.test/api/', token, randomToken(), fetcher);
+    expect(fetcher.mock.calls.map(([url]) => url)).toEqual([
+      `/api/shared/${token}`, `https://example.test/api/shared/${token}/unlock`
+    ]);
   });
 
   it('only offers aggregate metrics', () => {

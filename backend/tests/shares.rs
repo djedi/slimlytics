@@ -24,6 +24,15 @@ async fn share_links_publish_only_chosen_aggregates_and_revoke_immediately() {
         random_secret().into_bytes(),
     ));
 
+    let reader = |addr: &str| {
+        router
+            .clone()
+            .layer(axum::extract::connect_info::MockConnectInfo(
+                addr.parse::<std::net::SocketAddr>().unwrap(),
+            ))
+    };
+    let other_reader = reader("192.0.2.2:8000");
+    let router = reader("192.0.2.1:8000");
     let owner = register(&router).await;
     let stranger = register(&router).await;
     let (viewer, viewer_id) = register_with_id(&router, &pool).await;
@@ -196,8 +205,28 @@ async fn share_links_publish_only_chosen_aggregates_and_revoke_immediately() {
     )
     .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
+    for _ in 1..10 {
+        assert_eq!(
+            call(
+                &router,
+                "POST",
+                &unlock,
+                None,
+                json!({"password":random_secret()})
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    assert_eq!(
+        call(&router, "POST", &unlock, None, json!({"password":password}))
+            .await
+            .0,
+        StatusCode::TOO_MANY_REQUESTS
+    );
     let (status, unlocked) = call(
-        &router,
+        &other_reader,
         "POST",
         &unlock,
         None,

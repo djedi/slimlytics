@@ -102,7 +102,9 @@
     <!-- Slimlytics first-party tracker (dogfood) -->
     <script>
       // A share URL is a bearer credential, not a page view.
-      if (!/^\/(share|embed)\//.test(location.pathname)) {
+      let trackPage = false;
+      try { trackPage = !/^\/(share|embed)\//.test(decodeURIComponent(location.pathname)); } catch {}
+      if (trackPage) {
         const tracker = document.createElement('script');
         tracker.async = true;
         tracker.src = '/5186630f9a8b.js';

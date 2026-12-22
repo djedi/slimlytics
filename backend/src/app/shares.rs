@@ -346,11 +346,13 @@ fn shared_response(body: Value) -> Response {
 
 async fn view_shared(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
     Path(token): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let link = live_link(&state, &token).await?;
-    if !state.limiter.check(&format!("share:{}", link.id)) {
+    let source = client_ip(&headers, peer.ip(), state.trust_proxy);
+    if !state.limiter.check(&format!("share:{}:{source}", link.id)) {
         return Err(ApiError::RateLimited);
     }
     if let Some(hash) = &link.password_hash {
@@ -385,12 +387,14 @@ async fn view_shared(
         Some(body) => body,
         None => {
             let body = compute(&state, &link).await?;
-            if state.share_cache.len() > 10_000 {
+            if state.share_cache.len() >= 10_000 {
                 state
                     .share_cache
                     .retain(|_, (at, _)| now.duration_since(*at) < ttl);
             }
-            state.share_cache.insert(key, (now, body.clone()));
+            if state.share_cache.len() < 10_000 {
+                state.share_cache.insert(key, (now, body.clone()));
+            }
             let _ = sqlx::query("UPDATE share_links SET last_viewed_at=now() WHERE id=$1")
                 .bind(link.id)
                 .execute(&state.pool)
@@ -474,6 +478,8 @@ async fn compute(state: &AppState, link: &LinkRow) -> Result<Value, ApiError> {
 
 async fn unlock_shared(
     State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Path(token): Path<String>,
     Json(input): Json<UnlockInput>,
 ) -> Result<Response, ApiError> {
@@ -481,8 +487,14 @@ async fn unlock_shared(
     let Some(hash) = link.password_hash.clone() else {
         return Err(bad("this link has no password".into()));
     };
-    // Per-link guessing limit, shared with sign-in's budget of attempts per minute.
-    if input.password.len() > 1024 || !state.login_limiter.check(&format!("share:{}", link.id)) {
+    // One reader exhausting their budget must not lock out the entire client link.
+    let source = client_ip(&headers, peer.ip(), state.trust_proxy);
+    if input.password.len() > 1024
+        || !state
+            .login_limiter
+            .check(&format!("share:{}:{source}", link.id))
+        || !state.limiter.check(&format!("unlock:{}", link.id))
+    {
         return Err(ApiError::RateLimited);
     }
     if !verify_password_async(input.password, hash.clone())

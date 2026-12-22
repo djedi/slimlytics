@@ -54,7 +54,7 @@ dashboard later can't leak through a link. Links never expose:
 - **Passwords**: until the reader unlocks the link, a password-protected link returns only `{"locked": true, "kind", "attribution"}`. It reveals no site name, label or numbers.
   - Unlocking issues a 12-hour access token. It is HMAC-signed and bound to that link and its current password hash, and it's kept in the tab's `sessionStorage`.
   - Changing the password invalidates every existing unlock.
-  - Wrong guesses are rate-limited per link (10 per minute).
+  - Unlock attempts are limited to 10 per minute per source IP per link and 120 per minute across the link.
 - Unknown, malformed, revoked and expired tokens all return the same `404`.
 
 ## Caching and isolation
@@ -64,7 +64,7 @@ dashboard later can't leak through a link. Links never expose:
   - an edit takes effect on the next request.
 - Responses carry `Cache-Control: no-store`, `Referrer-Policy: no-referrer` and
   `X-Robots-Tag: noindex, nofollow`. The pages also set `<meta name="referrer" content="no-referrer">`, so the token in the URL never leaks through the `Referer` header.
-- Anonymous reads are limited to 120 requests per minute per link. The shared pages call the API
+- Anonymous reads are limited to 120 requests per minute per source IP per link. The shared pages call the API
   with `credentials: "omit"` and never send a signed-in reader's session.
 
 ## Embedding
