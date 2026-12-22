@@ -803,13 +803,19 @@ export function createTracker(options: TrackerOptions): Tracker {
         }
         if (!events.length) return;
         // Start keepalive requests synchronously, even if a pageview is still in flight.
-        const deliver = async () => {
+        // Each collector POST succeeds independently. Keep retries separate from the
+        // ordinary queue so they retain the original consent epoch and stricter GPC gate.
+        const deliver = async (event: TrackerEvent, attempt = 0) => {
+          applyIgnoreToggle();
+          if (!valid()) return;
           try {
-            if (await transport(endpoint, { sentAt: new Date().toISOString(), events }, valid)) return;
-          } catch { /* retry through the normal bounded queue if still permitted */ }
-          if (valid()) events.forEach(enqueue);
+            if (await transport(endpoint, { sentAt: new Date().toISOString(), events: [event] }, valid)) return;
+          } catch { /* same retry policy as a failed response */ }
+          if (attempt >= MAX_RETRIES || !valid()) return;
+          const timer = window.setTimeout(() => void deliver(event, attempt + 1), batchInterval * 2 ** attempt);
+          disposers.push(() => window.clearTimeout(timer));
         };
-        void deliver();
+        for (const event of events) void deliver(event);
       };
       listen(document, 'visibilitychange', () => { if (document.visibilityState === 'hidden') report(); });
       listen(window, 'pagehide', () => { report(); void flush(); });

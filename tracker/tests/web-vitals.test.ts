@@ -131,6 +131,37 @@ describe('web vitals collection', () => {
     expect(vitals()).toHaveLength(3);
   });
 
+  it('retries only failed measurements, including after another partial failure', async () => {
+    vi.useFakeTimers();
+    try {
+      const attempts: string[] = [];
+      vi.stubGlobal('fetch', async (_: string, init: RequestInit) => {
+        const metric = JSON.parse(String(init.body)).properties.metric;
+        attempts.push(metric);
+        return { ok: metric === 'LCP' || attempts.length > 5 || (metric === 'INP' && attempts.length > 3), status: 503 };
+      });
+      start({ webVitals: true, transport: undefined, batchInterval: 50 });
+      emit('largest-contentful-paint', [{ startTime: 900 }]);
+      emit('event', [{ interactionId: 7, duration: 88 }]);
+      hide();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(attempts).toEqual(['LCP', 'INP', 'CLS', 'INP', 'CLS', 'CLS']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('discards pending retries when GPC is enabled', async () => {
+    vi.useFakeTimers();
+    try {
+      const transport = vi.fn(async () => false);
+      start({ webVitals: true, transport, batchInterval: 50 });
+      hide();
+      await vi.advanceTimersByTimeAsync(1);
+      Object.defineProperty(navigator, 'globalPrivacyControl', { value: true, configurable: true });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(transport).toHaveBeenCalledTimes(1);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('does not retry failed lifecycle delivery across consent revocation', async () => {
     const transport = vi.fn(async () => false);
     start({ webVitals: true, transport });
