@@ -67,7 +67,7 @@ claude -p "Summarize last week's traffic for shop.example.com with the Slimlytic
   --disallowedTools "mcp__slimlytics__setup_site"
 ```
 
-For unattended jobs that must never change sites, connect with a personal API token limited to `sites:read analytics:read` (static bearer token below). Slimlytics then rejects site setup regardless of client permissions.
+For unattended jobs that must never change sites, connect with a personal API token limited to `sites:read analytics:read` (static bearer token below). New keys are read-only and limited to the sites you choose by default (see [AGENT_INTEGRATION.md](AGENT_INTEGRATION.md#agent-keys-read-only-and-site-limited-by-default)). Slimlytics then rejects site setup regardless of client permissions.
 
 Static bearer token fallback: `claude mcp add --transport http slimlytics https://analytics.example.com/api/mcp --header "Authorization: Bearer $SLIMLYTICS_TOKEN"`.
 

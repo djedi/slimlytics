@@ -97,7 +97,7 @@ async fn token(router: &Router, session: &str, scopes: Value) -> String {
             "POST",
             "/api/account/tokens",
             Some(session),
-            Some(json!({"name": "intel", "expiresInDays": 1, "scopes": scopes})),
+            Some(json!({"name": "intel", "expiresInDays": 1, "allSites": true, "scopes": scopes})),
         ),
     )
     .await;

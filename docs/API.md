@@ -50,8 +50,9 @@ Admin routes need an admin account **and** a session that verified a passkey wit
 - `GET /api/account/tokens` — list active token metadata
 - `DELETE /api/account/tokens/{tokenId}` — immediately revoke a token
 - `DELETE /api/account/tokens/current` — revoke the personal token authenticating this request
+- `GET /api/account/tokens/{tokenId}/activity` — the key's 200 most recent calls, redacted (session JWT only; works for revoked keys)
 
-Creation accepts `{ "name": "slimlytics-cli", "expiresInDays": 365 }`. The response contains the `slyt_...` secret exactly once. Slimlytics stores only a SHA-256 digest of the 256-bit random secret, and list responses expose only a short prefix and timestamps. Tokens expire after 365 days by default; accepted bounds are 1–3650 days. A personal token can use account and site APIs but cannot mint another token—creating one requires a password-authenticated session JWT.
+Creation accepts `{ "name": "reporting agent", "expiresInDays": 365, "siteIds": ["…"] }` or, for account-wide access, `"allSites": true` instead of `siteIds`. One of the two is required. Scopes default to read-only `["sites:read","analytics:read"]`. List and create responses include `siteIds` (`null` for account-wide keys) and `allSites`. Site-limited keys get `404` for other sites and `403` for cross-site routes; see [AGENT_INTEGRATION.md](AGENT_INTEGRATION.md#agent-keys-read-only-and-site-limited-by-default). The response contains the `slyt_...` secret exactly once. Slimlytics stores only a SHA-256 digest of the 256-bit random secret, and list responses expose only a short prefix and timestamps. Tokens expire after 365 days by default; accepted bounds are 1–3650 days. A personal token can use account and site APIs but cannot mint another token—creating one requires a password-authenticated session JWT.
 
 API tokens and JWTs use the same Bearer header. Revoked or expired tokens return `401`. See `CLI.md` for the supported client and agent workflow.
 

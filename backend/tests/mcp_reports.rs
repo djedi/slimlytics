@@ -72,7 +72,7 @@ async fn harness_with(state: impl FnOnce(PgPool) -> AppState, timezone: &str) ->
             "POST",
             "/api/account/tokens",
             Some(&session),
-            json!({"name":"reports agent","expiresInDays":1,
+            json!({"name":"reports agent","expiresInDays":1,"allSites":true,
                    "scopes":["sites:read","sites:write","analytics:read","analytics:write","integrations:read","integrations:write"]}),
         ))
         .await
@@ -133,7 +133,7 @@ impl Harness {
                 "POST",
                 "/api/account/tokens",
                 Some(&self.session),
-                json!({"name":"scoped","expiresInDays":1,"scopes":scopes}),
+                json!({"name":"scoped","expiresInDays":1,"allSites":true,"scopes":scopes}),
             ))
             .await
             .unwrap();
@@ -1216,17 +1216,17 @@ async fn reports_take_filters_and_a_secondary_dimension() {
         "{unmatched}"
     );
 
-    // The refused NUL filter was still audited.
+    // Refused filters are audited by argument name, never by value.
     let audited: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM agent_audit_log
          WHERE user_id=$1 AND action='dimension_report' AND outcome='error'
-           AND input::text LIKE '%nul' || chr(65533) || '%'",
+           AND input ? 'filters' AND input->'filters' = 'null'::jsonb",
     )
     .bind(h.user)
     .fetch_one(&h.pool)
     .await
     .unwrap();
-    assert_eq!(audited, 1);
+    assert!(audited > 0);
 
     // The schema ties the value's type to the operator.
     let listed = h

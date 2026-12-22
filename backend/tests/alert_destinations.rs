@@ -247,7 +247,7 @@ async fn destinations_validate_filter_deliver_retry_and_revoke() {
     assert_eq!(bobs["destinations"], json!([]));
     let hook_id = hook["id"].as_str().unwrap().to_owned();
     // Even integration tokens must not distinguish owned IDs from missing IDs.
-    let (status, issued) = call(&router,"POST","/api/account/tokens",&alice,Some(json!({"name":"fixture","expiresInDays":1,"scopes":["integrations:read","integrations:write"]}))).await;
+    let (status, issued) = call(&router,"POST","/api/account/tokens",&alice,Some(json!({"name":"fixture","expiresInDays":1,"allSites":true,"scopes":["integrations:read","integrations:write"]}))).await;
     assert_eq!(status, StatusCode::CREATED);
     for id in [hook_id.clone(), Uuid::new_v4().to_string()] {
         let (status, _) = call(

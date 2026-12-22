@@ -153,7 +153,7 @@ async fn token(router: &Router, session: &str, scopes: &[&str]) -> String {
         "POST",
         "/api/account/tokens",
         session,
-        json!({"name":"keys test","expiresInDays":1,"scopes":scopes}),
+        json!({"name":"keys test","expiresInDays":1,"allSites":true,"scopes":scopes}),
     )
     .await;
     assert_eq!(status, StatusCode::CREATED, "{body}");

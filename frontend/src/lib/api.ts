@@ -4,6 +4,7 @@ import { EMPTY_PORTFOLIO, type Portfolio, type PortfolioGroup } from './portfoli
 import type { BriefingCadence, BriefingDelivery, BriefingInput, BriefingPreview, BriefingSettings, BriefingSubscription } from './briefings';
 import type { AlertKind, AlertNotification, AlertRule, AlertRuleInput, AlertRuleList, NotificationList } from './alerts';
 import type { AlertDestination, DestinationInput, DestinationList } from './alertDestinations';
+import type { AgentKey, AgentKeyActivity, AgentKeyCreated, AgentKeyInput } from './agentKeys';
 import type { ShareInput, ShareLink, ShareList } from './shares';
 import { EMPTY_ATTENTION, type AttentionDays, type AttentionReport, type AttentionSort } from './attention';
 
@@ -739,6 +740,14 @@ export class ApiClient {
   notifications(limit = 50) { return this.request<NotificationList>(`/account/notifications?limit=${limit}`, {}, () => ({ notifications: [], unread: 0 })); }
   retryNotification(id: string) { return this.request<AlertNotification>(`/account/notifications/${encodeURIComponent(id)}/retry`, { method: 'POST' }); }
   readNotification(id: string) { return this.request<AlertNotification>(`/account/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }); }
+  /** Personal API keys for agents. Secrets are returned only by createAgentKey, once. */
+  agentKeys() { return this.request<AgentKey[]>('/account/tokens', {}, () => []); }
+  createAgentKey(input: AgentKeyInput) {
+    return this.request<AgentKeyCreated>('/account/tokens', { method: 'POST', body: JSON.stringify(input) });
+  }
+  async revokeAgentKey(id: string) { await this.request<unknown>(`/account/tokens/${encodeURIComponent(id)}`, { method: 'DELETE' }); }
+  /** A key's recent calls: actions, sites and outcomes. Argument values are never returned. */
+  agentKeyActivity(id: string) { return this.request<AgentKeyActivity>(`/account/tokens/${encodeURIComponent(id)}/activity`); }
   /** The caller's Slack, Discord, Telegram and webhook alert destinations. Credentials are write-only. */
   alertDestinations() { return this.request<DestinationList>('/account/alert-destinations', {}, () => ({ destinations: [], limit: 20 })); }
   createAlertDestination(input: DestinationInput) {

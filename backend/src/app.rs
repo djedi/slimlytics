@@ -29,8 +29,9 @@ mod share_routes;
 mod tracking_setup;
 use crate::{
     agent::{
-        required_scope, validate_idempotency_key, validate_scopes, ANALYTICS_READ, ANALYTICS_WRITE,
-        SITES_READ, SITES_WRITE,
+        argument_keys, audit_action, path_target, required_scope, site_limited_path_allowed,
+        validate_idempotency_key, validate_scopes, validate_site_selection, PathTarget,
+        ANALYTICS_READ, ANALYTICS_WRITE, SITES_READ, SITES_WRITE,
     },
     auth::{
         generate_api_token, generate_refresh_token, hash_api_token, hash_password_async,
@@ -374,11 +375,15 @@ impl FromRequestParts<AppState> for CurrentUser {
     }
 }
 
+type TokenAccessRow = (Uuid, Uuid, Vec<String>, Option<Vec<Uuid>>, bool);
+
 /// The signed-in user plus, for API tokens, the token's scopes (`None` for a dashboard session).
 #[derive(Clone)]
 struct Caller {
     user_id: Uuid,
     token_scopes: Option<Vec<String>>,
+    /// For a site-limited API key, the only sites it may reach (`None`: every site).
+    site_ids: Option<Vec<Uuid>>,
 }
 
 impl Caller {
@@ -404,34 +409,74 @@ impl FromRequestParts<AppState> for Caller {
             .and_then(|v| v.strip_prefix("Bearer "))
             .ok_or(ApiError::Unauthorized)?;
         if value.starts_with("slyt_") {
-            let token: Option<(Uuid, Uuid, Vec<String>, bool)> = sqlx::query_as(
-                "SELECT id,user_id,scopes,
+            let token: Option<TokenAccessRow> =
+                sqlx::query_as(
+                    "SELECT id,user_id,scopes,site_ids,
                    (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
                  FROM api_tokens
                  WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND oauth_resource IS NULL",
-            )
-            .bind(hash_api_token(value))
-            .fetch_optional(&state.pool)
-            .await?;
-            let (token_id, user, scopes, touch) = token.ok_or(ApiError::Unauthorized)?;
+                )
+                .bind(hash_api_token(value))
+                .fetch_optional(&state.pool)
+                .await?;
+            let (token_id, user, scopes, site_ids, touch) = token.ok_or(ApiError::Unauthorized)?;
             if touch {
                 let _ = sqlx::query("UPDATE api_tokens SET last_used_at=now() WHERE id=$1")
                     .bind(token_id)
                     .execute(&state.pool)
                     .await;
             }
-            let required = required_scope(parts.method.as_str(), parts.uri.path());
-            if !scopes.iter().any(|scope| scope == required) {
-                return Err(ApiError::Forbidden);
-            }
+            let (method, path) = (parts.method.as_str(), parts.uri.path());
+            let target = path_target(path);
+            let required = required_scope(method, path);
+            // Scope first, then the key's site list: another site answers like a missing one.
+            let verdict = if !scopes.iter().any(|scope| scope == required) {
+                Err(ApiError::Forbidden)
+            } else {
+                match (&site_ids, &target) {
+                    (None, _) => Ok(()),
+                    (Some(ids), PathTarget::Site(site)) if ids.contains(site) => Ok(()),
+                    (Some(_), PathTarget::Site(_)) => Err(ApiError::NotFound),
+                    (Some(_), PathTarget::Other) if site_limited_path_allowed(method, path) => {
+                        Ok(())
+                    }
+                    (Some(_), PathTarget::Other) => Err(ApiError::Forbidden),
+                }
+            };
+            let site = match target {
+                PathTarget::Site(site) => Some(site),
+                PathTarget::Other => None,
+            };
+            write_agent_audit(
+                &state.pool,
+                AgentAudit {
+                    user_id: user,
+                    api_token_id: Some(token_id),
+                    site,
+                    action: &audit_action(
+                        method,
+                        parts
+                            .extensions
+                            .get::<axum::extract::MatchedPath>()
+                            .map_or("/unknown", |route| route.as_str()),
+                    ),
+                    request_id: request_id(&parts.headers),
+                    input: &json!({}),
+                    outcome: if verdict.is_ok() { "allowed" } else { "denied" },
+                },
+            )
+            .await;
+            verdict?;
             return Ok(Self {
                 user_id: user,
                 token_scopes: Some(scopes),
+                site_ids,
             });
         }
         Ok(Self {
             user_id: authenticate_jwt(state, value).await?.user_id,
             token_scopes: None,
+            site_ids: None,
         })
     }
 }
@@ -511,9 +556,15 @@ struct AgentUser {
     user_id: Uuid,
     api_token_id: Option<Uuid>,
     scopes: Vec<String>,
+    /// For a site-limited API key, the only sites it may reach (`None`: every site).
+    site_ids: Option<Vec<Uuid>>,
 }
 
 impl AgentUser {
+    fn permits_site(&self, site: Uuid) -> bool {
+        self.site_ids.as_ref().is_none_or(|ids| ids.contains(&site))
+    }
+
     fn require(&self, scope: &str) -> Result<(), ApiError> {
         self.scopes
             .iter()
@@ -537,8 +588,8 @@ impl FromRequestParts<AppState> for AgentUser {
             .and_then(|value| value.strip_prefix("Bearer "))
             .ok_or(ApiError::Unauthorized)?;
         if value.starts_with("slyt_") {
-            let row: Option<(Uuid, Uuid, Vec<String>, bool)> = sqlx::query_as(
-                "SELECT user_id,id,scopes,
+            let row: Option<TokenAccessRow> = sqlx::query_as(
+                "SELECT id,user_id,scopes,site_ids,
                    (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
                  FROM api_tokens
                  WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND (oauth_resource IS NULL OR oauth_resource=$2)
@@ -548,7 +599,8 @@ impl FromRequestParts<AppState> for AgentUser {
             .bind(format!("{}/api/mcp", state.public_url))
             .fetch_optional(&state.pool)
             .await?;
-            let (user_id, api_token_id, scopes, touch) = row.ok_or(ApiError::Unauthorized)?;
+            let (api_token_id, user_id, scopes, site_ids, touch) =
+                row.ok_or(ApiError::Unauthorized)?;
             if touch {
                 let _ = sqlx::query("UPDATE api_tokens SET last_used_at=now() WHERE id=$1")
                     .bind(api_token_id)
@@ -559,12 +611,14 @@ impl FromRequestParts<AppState> for AgentUser {
                 user_id,
                 api_token_id: Some(api_token_id),
                 scopes,
+                site_ids,
             });
         }
         let user_id = authenticate_jwt(state, value).await?.user_id;
         Ok(Self {
             user_id,
             api_token_id: None,
+            site_ids: None,
             scopes: vec![
                 SITES_READ.into(),
                 "sites:write".into(),
@@ -610,6 +664,10 @@ pub fn app(state: AppState) -> Router {
             delete(revoke_current_api_token),
         )
         .route("/api/account/tokens/{token_id}", delete(revoke_api_token))
+        .route(
+            "/api/account/tokens/{token_id}/activity",
+            get(api_token_activity),
+        )
         .route(
             "/api/account/integrations/porkbun",
             get(porkbun_status).put(save_porkbun).delete(delete_porkbun),
@@ -1179,12 +1237,29 @@ async fn create_api_token(
     }
     let scopes =
         validate_scopes(&input.scopes).map_err(|message| ApiError::BadRequest(message.into()))?;
+    let site_ids = validate_site_selection(input.site_ids.as_deref(), input.all_sites)
+        .map_err(|message| ApiError::BadRequest(message.into()))?;
+    if let Some(ids) = &site_ids {
+        // Only sites the account can access now; an unknown ID is refused rather than kept.
+        let accessible: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM site_memberships WHERE user_id=$1 AND site_id=ANY($2)",
+        )
+        .bind(user)
+        .bind(ids)
+        .fetch_one(&state.pool)
+        .await?;
+        if accessible != ids.len() as i64 {
+            return Err(ApiError::BadRequest(
+                "siteIds may only list sites you can access".into(),
+            ));
+        }
+    }
     let token = generate_api_token();
     let token_prefix: String = token.chars().take(12).collect();
     let expires_at = Utc::now() + ChronoDuration::days(days);
     let row: (Uuid, DateTime<Utc>) = sqlx::query_as(
-        "INSERT INTO api_tokens(user_id,name,token_hash,token_prefix,expires_at,scopes)
-         VALUES($1,$2,$3,$4,$5,$6) RETURNING id,created_at",
+        "INSERT INTO api_tokens(user_id,name,token_hash,token_prefix,expires_at,scopes,site_ids)
+         VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING id,created_at",
     )
     .bind(user)
     .bind(name)
@@ -1192,6 +1267,7 @@ async fn create_api_token(
     .bind(&token_prefix)
     .bind(expires_at)
     .bind(&scopes)
+    .bind(&site_ids)
     .fetch_one(&state.pool)
     .await?;
     Ok((
@@ -1201,6 +1277,8 @@ async fn create_api_token(
             name: name.to_owned(),
             token_prefix,
             scopes,
+            all_sites: site_ids.is_none(),
+            site_ids,
             token,
             expires_at,
             created_at: row.1,
@@ -1208,12 +1286,54 @@ async fn create_api_token(
     ))
 }
 
+/// A key's recent activity, newest first. Argument values are never returned, only their names.
+async fn api_token_activity(
+    State(state): State<AppState>,
+    SessionUser(user): SessionUser,
+    Path(token): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    let key: Option<(String, Option<DateTime<Utc>>)> =
+        sqlx::query_as("SELECT name,revoked_at FROM api_tokens WHERE id=$1 AND user_id=$2")
+            .bind(token)
+            .bind(user)
+            .fetch_optional(&state.pool)
+            .await?;
+    let (name, revoked_at) = key.ok_or(ApiError::NotFound)?;
+    type ActivityRow = (DateTime<Utc>, String, Option<Uuid>, String, Value);
+    let rows: Vec<ActivityRow> = sqlx::query_as(
+        "SELECT created_at,action,site_id,outcome,input FROM agent_audit_log
+         WHERE api_token_id=$1 AND user_id=$2 ORDER BY created_at DESC, id DESC LIMIT 200",
+    )
+    .bind(token)
+    .bind(user)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(json!({
+        "tokenId": token,
+        "name": name,
+        "revoked": revoked_at.is_some(),
+        "revokedAt": revoked_at,
+        "events": rows.into_iter().map(|(at, action, site, outcome, input)| {
+            let (action, input) = if matches!(outcome.as_str(), "allowed" | "denied") && action.contains(" /api/") {
+                (action.as_str(), json!({}))
+            } else {
+                redacted_tool(&action, &input)
+            };
+            json!({
+                "at": at, "action": action, "siteId": site, "outcome": outcome,
+                "argumentKeys": argument_keys(&input),
+            })
+        }).collect::<Vec<_>>(),
+    })))
+}
+
 async fn list_api_tokens(
     State(state): State<AppState>,
     CurrentUser(user): CurrentUser,
 ) -> Result<Json<Vec<ApiTokenSummary>>, ApiError> {
     let tokens = sqlx::query_as(
-        "SELECT id,name,token_prefix,scopes,last_used_at,expires_at,created_at
+        "SELECT id,name,token_prefix,scopes,site_ids,site_ids IS NULL AS all_sites,
+           last_used_at,expires_at,created_at
          FROM api_tokens WHERE user_id=$1 AND revoked_at IS NULL AND expires_at>now()
          ORDER BY created_at DESC",
     )
@@ -1305,7 +1425,7 @@ async fn list_sites(
     caller: Caller,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let user = caller.user_id;
-    let sites: Vec<Site> = sqlx::query_as("SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.excluded_paths,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 ORDER BY s.created_at").bind(user).fetch_all(&state.pool).await?;
+    let sites: Vec<Site> = sqlx::query_as("SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.excluded_paths,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 AND ($2::uuid[] IS NULL OR s.id=ANY($2)) ORDER BY s.created_at").bind(user).bind(&caller.site_ids).fetch_all(&state.pool).await?;
     let roles: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT site_id,role::text FROM site_memberships WHERE user_id=$1",
     )
@@ -7689,6 +7809,25 @@ async fn search_report_status(
     }))
 }
 
+// Only schema-defined names are safe, including when reading pre-redaction rows.
+fn redacted_tool(action: &str, input: &Value) -> (&'static str, Value) {
+    static TOOLS: std::sync::LazyLock<Vec<Value>> = std::sync::LazyLock::new(|| {
+        let mut tools = mcp_tools().as_array().unwrap().clone();
+        tools.extend(intelligence::mcp_tools());
+        tools
+    });
+    let Some(tool) = TOOLS.iter().find(|tool| tool["name"] == action) else {
+        return ("unknown_tool", json!({}));
+    };
+    let mut names = json!({});
+    if let Some(properties) = tool["inputSchema"]["properties"].as_object() {
+        for key in properties.keys().filter(|key| input.get(key).is_some()) {
+            names[key] = Value::Null;
+        }
+    }
+    (tool["name"].as_str().unwrap(), names)
+}
+
 async fn record_agent_audit(
     state: &AppState,
     principal: &AgentUser,
@@ -7698,31 +7837,103 @@ async fn record_agent_audit(
     input: &Value,
     outcome: &str,
 ) {
-    // jsonb rejects NUL characters, which a refused argument can contain: keep the record
-    // with them replaced.
-    let text = input.to_string();
-    let sanitized = text
-        .contains("\\u0000")
-        .then(|| serde_json::from_str::<Value>(&text.replace("\\u0000", "\\ufffd")).ok())
-        .flatten();
-    let input = sanitized.as_ref().unwrap_or(input);
+    let (action, names) = redacted_tool(action, input);
+    write_agent_audit(
+        &state.pool,
+        AgentAudit {
+            user_id: principal.user_id,
+            api_token_id: principal.api_token_id,
+            site,
+            action,
+            request_id,
+            input: &names,
+            outcome,
+        },
+    )
+    .await;
+}
+
+/// Keeps a site-limited key's tool call inside its sites. Cross-site tools without an explicit
+/// `siteIds` are narrowed to the key's sites; any other site answers like a missing one.
+/// Malformed IDs are left for the tool to reject.
+fn mcp_site_boundary(
+    principal: &AgentUser,
+    name: &str,
+    arguments: &mut Value,
+) -> Result<(), (Option<Uuid>, ApiError)> {
+    let Some(allowed) = &principal.site_ids else {
+        return Ok(());
+    };
+    if name == "setup_site" {
+        return Err((None, ApiError::Forbidden));
+    }
+    if let Some(site) = arguments
+        .get("siteId")
+        .and_then(Value::as_str)
+        .and_then(|value| Uuid::parse_str(value).ok())
+    {
+        if !principal.permits_site(site) {
+            return Err((Some(site), ApiError::NotFound));
+        }
+    }
+    if intelligence::is_tool(name) {
+        match arguments.get("siteIds") {
+            None => {
+                if let Some(object) = arguments.as_object_mut() {
+                    object.insert("siteIds".into(), json!(allowed));
+                }
+            }
+            Some(Value::Array(ids)) => {
+                let outside = ids
+                    .iter()
+                    .filter_map(|id| id.as_str().and_then(|id| Uuid::parse_str(id).ok()))
+                    .find(|id| !principal.permits_site(*id));
+                if let Some(site) = outside {
+                    return Err((Some(site), ApiError::NotFound));
+                }
+            }
+            Some(_) => {}
+        }
+    }
+    Ok(())
+}
+
+struct AgentAudit<'a> {
+    user_id: Uuid,
+    api_token_id: Option<Uuid>,
+    site: Option<Uuid>,
+    action: &'a str,
+    request_id: Option<&'a str>,
+    input: &'a Value,
+    outcome: &'a str,
+}
+
+/// Best effort: an audit failure is logged and never fails the request. A site ID that does
+/// not exist (a probe) is recorded as no site rather than breaking the foreign key.
+async fn write_agent_audit(pool: &PgPool, record: AgentAudit<'_>) {
     if let Err(error) = sqlx::query(
         "INSERT INTO agent_audit_log(
            user_id,api_token_id,site_id,action,request_id,input,outcome
-         ) VALUES($1,$2,$3,$4,$5,$6,$7)",
+         ) VALUES($1,$2,(SELECT site_id FROM site_memberships WHERE site_id=$3 AND user_id=$1),$4,$5,$6,$7)",
     )
-    .bind(principal.user_id)
-    .bind(principal.api_token_id)
-    .bind(site)
-    .bind(action)
-    .bind(request_id)
-    .bind(input)
-    .bind(outcome)
-    .execute(&state.pool)
+    .bind(record.user_id)
+    .bind(record.api_token_id)
+    .bind(record.site)
+    .bind(record.action)
+    .bind(record.request_id.and_then(|id| Uuid::parse_str(id).ok()).map(|id| id.to_string()))
+    .bind(record.input)
+    .bind(record.outcome)
+    .execute(pool)
     .await
     {
-        tracing::warn!(%error, action, "failed to write agent audit record");
+        tracing::warn!(%error, action = record.action, "failed to write agent audit record");
     }
+}
+
+fn request_id(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
 }
 
 async fn mcp_challenge(State(state): State<AppState>, mut response: Response) -> Response {
@@ -7821,7 +8032,23 @@ async fn mcp(
         "create_goal" | "delete_goal" => ANALYTICS_WRITE,
         _ => ANALYTICS_READ,
     };
-    principal.require(scope)?;
+    if let Err(error) = principal.require(scope) {
+        record_agent_audit(
+            &state, &principal, None, name, request_id, &arguments, "denied",
+        )
+        .await;
+        return Err(error);
+    }
+    let mut arguments = arguments;
+    if let Err((site, error)) = mcp_site_boundary(&principal, name, &mut arguments) {
+        record_agent_audit(
+            &state, &principal, site, name, request_id, &arguments, "denied",
+        )
+        .await;
+        let response = mcp_tool_result(json!({"error":error.to_string()}), true);
+        return Ok(Json(mcp_response(request.id, response)).into_response());
+    }
+    let arguments = arguments;
     let result: Result<(Option<Uuid>, Value), ApiError> = async {
         match name {
             "setup_site" => {
@@ -7906,10 +8133,12 @@ async fn mcp(
                    s.internal_domains,s.excluded_paths
                  FROM sites s
                  JOIN site_memberships m ON m.site_id=s.id
-                 WHERE m.user_id=$1 ORDER BY s.created_at",
+                 WHERE m.user_id=$1 AND ($3::uuid[] IS NULL OR s.id=ANY($3))
+                 ORDER BY s.created_at",
                 )
                 .bind(principal.user_id)
                 .bind(analytics)
+                .bind(&principal.site_ids)
                 .fetch_all(&state.pool)
                 .await?;
                 Ok((
@@ -8742,8 +8971,8 @@ async fn stream(
     let token = q.token.as_deref().ok_or(ApiError::Unauthorized)?;
     // EventSource cannot set Authorization; accept session JWTs or personal API tokens.
     let u = if token.starts_with("slyt_") {
-        let row: Option<(Uuid, Uuid, bool)> = sqlx::query_as(
-            "SELECT id,user_id,
+        let row: Option<TokenAccessRow> = sqlx::query_as(
+            "SELECT id,user_id,scopes,site_ids,
                (last_used_at IS NULL OR last_used_at < now() - interval '5 minutes')
              FROM api_tokens
              WHERE token_hash=$1 AND revoked_at IS NULL AND expires_at>now() AND oauth_resource IS NULL",
@@ -8751,13 +8980,34 @@ async fn stream(
         .bind(hash_api_token(token))
         .fetch_optional(&s.pool)
         .await?;
-        let (token_id, user_id, touch) = row.ok_or(ApiError::Unauthorized)?;
+        let (token_id, user_id, scopes, site_ids, touch) = row.ok_or(ApiError::Unauthorized)?;
         if touch {
             let _ = sqlx::query("UPDATE api_tokens SET last_used_at=now() WHERE id=$1")
                 .bind(token_id)
                 .execute(&s.pool)
                 .await;
         }
+        let verdict = if !scopes.iter().any(|scope| scope == ANALYTICS_READ) {
+            Err(ApiError::Forbidden)
+        } else if site_ids.as_ref().is_some_and(|ids| !ids.contains(&site)) {
+            Err(ApiError::NotFound)
+        } else {
+            Ok(())
+        };
+        write_agent_audit(
+            &s.pool,
+            AgentAudit {
+                user_id,
+                api_token_id: Some(token_id),
+                site: Some(site),
+                action: "GET /api/sites/{id}/stream",
+                request_id: request_id(&headers),
+                input: &json!({}),
+                outcome: if verdict.is_ok() { "allowed" } else { "denied" },
+            },
+        )
+        .await;
+        verdict?;
         user_id
     } else {
         authenticate_jwt(&s, token).await?.user_id
