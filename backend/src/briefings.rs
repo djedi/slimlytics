@@ -263,6 +263,10 @@ pub fn top_action(b: &Briefing) -> String {
     "Nothing needs your attention right now.".into()
 }
 
+fn period_days(b: &Briefing) -> i64 {
+    (b.to - b.from).num_days() + 1
+}
+
 fn period_label(b: &Briefing) -> String {
     let fmt = |d: NaiveDate| d.format("%a %-d %b %Y").to_string();
     if b.from == b.to {
@@ -291,9 +295,9 @@ pub fn compose(
         .filter(|s| s.tracking_issue.is_some())
         .count();
     let previous = if b.cadence == Cadence::Daily {
-        "previous day"
+        "previous day".to_owned()
     } else {
-        "previous 7 days"
+        format!("previous {} days", period_days(b))
     };
     let title = match b.cadence {
         Cadence::Daily => "Daily briefing",
@@ -464,7 +468,7 @@ pub fn compose(
 pub fn ai_input(b: &Briefing) -> Value {
     json!({
         "cadence": b.cadence.as_str(),
-        "days": (b.to - b.from).num_days() + 1,
+        "days": period_days(b),
         "sites": b.sites.iter().enumerate().map(|(i, s)| json!({
             "label": format!("Site {}", i + 1),
             "pageViews": s.page_views,
@@ -1051,6 +1055,20 @@ mod tests {
             .text
             .contains("2. Beta Bcc: evil@example.test: 100 views (-67%)"));
         assert!(!a.text.contains("AI SUMMARY"));
+    }
+
+    #[test]
+    fn weekly_comparison_matches_inclusive_window() {
+        let mut b = sample();
+        for days in [6, 7, 8] {
+            b.from = b.to - Duration::days(days - 1);
+            let text = compose(&b, None, "a", "u").text;
+            assert!(
+                text.contains(&format!("vs previous {days} days)")),
+                "{text}"
+            );
+            assert_eq!(ai_input(&b)["days"], days);
+        }
     }
 
     #[test]
