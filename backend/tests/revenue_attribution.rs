@@ -230,6 +230,60 @@ async fn webhook_attributes_refunds_and_reports_by_channel_and_currency() {
     assert_eq!(usd_total["customers"], 1);
     assert_eq!(usd_total["visitors"], 2);
 
+    // Local midnight in Denver falls inside one UTC visitor day.
+    sqlx::query("UPDATE sites SET timezone='America/Denver' WHERE id=$1::uuid")
+        .bind(&site)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let day = today.pred_opt().unwrap();
+    let midnight = sqlx::query_scalar::<_, chrono::DateTime<Utc>>(
+        "SELECT $1::date::timestamp AT TIME ZONE 'America/Denver'",
+    )
+    .bind(day)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let buyer = derive_ids(&secret, &site, IP, UA, midnight).visitor_id;
+    sqlx::query("INSERT INTO events(site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer_host,traffic_class)
+        VALUES ($1::uuid,$2::timestamptz - interval '1 minute',$3,$3,'pageview','https://example.test/','/','google.com','human'),
+               ($1::uuid,$2::timestamptz + interval '1 minute',$3,$3,'pageview','https://example.test/','/',NULL,'human')")
+        .bind(&site).bind(midnight).bind(buyer).execute(&pool).await.unwrap();
+    let mut sale = order("order:boundary", 42.0, "GBP");
+    sale["occurredAt"] = json!(midnight + chrono::Duration::minutes(2));
+    assert_eq!(
+        post(&router, Some(&key), &sale).await.1["channel"],
+        "search"
+    );
+    let (_, local) = call(
+        &router,
+        "GET",
+        &format!("{toggle}?from={day}&to={day}"),
+        Some(&viewer),
+        None,
+    )
+    .await;
+    let gbp = local["byCurrency"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["currency"] == "GBP")
+        .unwrap();
+    let search = gbp["channels"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["channel"] == "search")
+        .unwrap();
+    assert_eq!(search["visitors"], 1);
+    assert_eq!(search["revenuePerVisitor"], 42.0);
+    let mut premature = refund("refund:early", 42.0, "GBP", "order:boundary");
+    premature["occurredAt"] = json!(midnight);
+    assert_eq!(
+        post(&router, Some(&key), &premature).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
     let mut late = body.clone();
     late["idempotencyKey"] = json!("early:0001");
     late["occurredAt"] = json!(Utc::now() - chrono::Duration::minutes(2));

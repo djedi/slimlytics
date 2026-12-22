@@ -48,7 +48,7 @@ Responses:
 - `400`: the payload is invalid, `refundOf` is unknown, the refund's currency differs from the sale's, or refunds would exceed the sale amount.
 - `401`: the server key is missing or wrong. `429`: the request was rate limited.
 
-A refund takes the channel, visitor and event of the sale it refunds. Each refund counts on the day it is reported. Partial refunds are allowed, as long as all refunds together stay within the sale amount.
+A refund takes the channel, visitor and event of the sale it refunds. Its timestamp cannot precede the sale. Partial refunds are allowed, as long as all refunds together stay within the sale amount.
 
 ## Opt-in first-party attribution
 
@@ -72,7 +72,7 @@ Privacy: the raw IP, User-Agent and customer ID are never stored. IDs are scoped
 - `total`: the same figures across all channels, with distinct customers and visitors.
 - `events`: conversions and net revenue for each event name, with the matching goal's name when one exists.
 
-Visitors come from human landing page views in the range. Currencies are never converted or added together.
+Visitors come from sessions with a human page view in the range. The first human page view determines the channel even if it precedes the local date boundary. Currencies are never converted or added together.
 
 ## Tests
 

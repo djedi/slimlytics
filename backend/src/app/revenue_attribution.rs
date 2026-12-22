@@ -83,7 +83,7 @@ async fn record_conversion(
     let (event_name, visitor, channel_name, customer, refund_of) = if let Some(of) = &c.refund_of {
         // Lock the sale so concurrent refunds cannot together exceed it.
         let sale: Option<SaleRow> = sqlx::query_as(
-            "SELECT id,event_name,trim(currency),visitor_id,channel,customer_hash
+            "SELECT id,event_name,trim(currency),visitor_id,channel,customer_hash,occurred_at
                  FROM revenue_conversions
                  WHERE site_id=$1 AND idempotency_key=$2 AND kind='conversion' FOR UPDATE",
         )
@@ -91,13 +91,18 @@ async fn record_conversion(
         .bind(of)
         .fetch_optional(&mut *tx)
         .await?;
-        let (id, event_name, currency, visitor, channel_name, sale_customer) =
-            sale.ok_or_else(|| {
+        let (id, event_name, currency, visitor, channel_name, sale_customer, sold_at) = sale
+            .ok_or_else(|| {
                 ApiError::BadRequest("refundOf does not match a recorded conversion".into())
             })?;
         // A duplicate may have committed while we waited for the sale lock.
         if let Some(response) = existing(&mut tx, site, &c.idempotency_key, &hash).await? {
             return Ok(response);
+        }
+        if c.occurred_at < sold_at {
+            return Err(ApiError::BadRequest(
+                "refund cannot precede the conversion".into(),
+            ));
         }
         if currency != c.currency {
             return Err(ApiError::BadRequest(
@@ -283,8 +288,16 @@ fn round(v: f64) -> f64 {
     (v * 10000.0).round() / 10000.0
 }
 
-/// id, event name, currency, visitor, channel, customer hash of a refunded sale.
-type SaleRow = (Uuid, String, String, Option<String>, String, Option<String>);
+/// id, event name, currency, visitor, channel, customer hash and time of a refunded sale.
+type SaleRow = (
+    Uuid,
+    String,
+    String,
+    Option<String>,
+    String,
+    Option<String>,
+    chrono::DateTime<Utc>,
+);
 type ConversionRow = (String, String, String, i64, i64, f64, f64);
 
 async fn report(
@@ -303,12 +316,17 @@ async fn report(
     .bind(u)
     .fetch_one(&s.pool)
     .await?;
+    // Visitor IDs rotate at UTC midnight. Include the partial UTC day before the
+    // local range for landing selection, then exclude sessions inactive in range.
     let visitors_fut = sqlx::query_as::<_, (String, Option<String>, Option<String>)>(
         "SELECT visitor_id, referrer_host, utm_source FROM (
-           SELECT DISTINCT ON (session_id) visitor_id, referrer_host, utm_source FROM events
-           WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
+           SELECT DISTINCT ON (visitor_id, session_id) visitor_id, referrer_host, utm_source,
+                  max(occurred_at) OVER (PARTITION BY visitor_id, session_id) AS last_view
+           FROM events
+           WHERE site_id=$1 AND occurred_at >= date_trunc('day', $2::timestamptz, 'UTC') AND occurred_at < $3
              AND traffic_class='human' AND event_name='pageview'
-           ORDER BY session_id, occurred_at, id) landings ORDER BY visitor_id",
+           ORDER BY visitor_id, session_id, occurred_at, id) landings
+         WHERE last_view >= $2 ORDER BY visitor_id",
     )
     .bind(site)
     .bind(start)
