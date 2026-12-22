@@ -300,12 +300,26 @@ pub fn public_check_url(input: &str) -> Result<Url, String> {
     Ok(url)
 }
 
+fn is_html(content_type: Option<&str>) -> bool {
+    let mime = content_type
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    mime.eq_ignore_ascii_case("text/html") || mime.eq_ignore_ascii_case("application/xhtml+xml")
+}
+
 /// Fetches one page through `guard` and scans it. The body never leaves this function.
 pub async fn scan_url(url: Url, guard: &FetchGuard) -> DetectorReport {
     let requested = url.to_string();
     let page = guarded_get_with_policy(url, guard, DETECTOR_MAX_BYTES, true).await;
     let mut report = match page {
-        Ok(page) if (200..300).contains(&page.status) => {
+        Ok(page)
+            if page.status == 200
+                && is_html(page.content_type.as_deref())
+                && !page.body.trim().is_empty() =>
+        {
             let mut report = build_report("server", detect_vendors(&page.body));
             if page.truncated {
                 report.findings.retain(|finding| finding.id != "noTracker");
@@ -324,6 +338,9 @@ pub async fn scan_url(url: Url, guard: &FetchGuard) -> DetectorReport {
         }
         outcome => {
             let summary = match outcome {
+                Ok(page) if page.status == 200 => {
+                    "The response did not provide a non-empty HTML page.".to_string()
+                }
                 Ok(page) => format!("{} returned HTTP {}.", page.final_url, page.status),
                 Err(error) => format!("Could not fetch the page: {error}."),
             };
@@ -521,7 +538,7 @@ mod tests {
         assert_eq!(url.host_str(), Some("example.com"));
         // Substitute only the transport destination for the local fixture.
         let port = serve(vec![
-            "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into(),
+            "HTTP/1.1 200 OK\r\nContent-Type: Text/HTML; charset=UTF-8\r\nConnection: close\r\n\r\n<html></html>".into(),
         ])
         .await;
         url.set_scheme("http").unwrap();
@@ -529,6 +546,31 @@ mod tests {
         url.set_port(Some(port)).unwrap();
         let report = scan_url(url, &FetchGuard::loopback_for_tests("localhost")).await;
         assert_eq!(ids(&report), ["noTracker"]);
+    }
+
+    #[tokio::test]
+    async fn scan_url_requires_an_html_response() {
+        for (mime, expected) in [
+            ("text/plain", "page"),
+            ("application/json", "page"),
+            ("text/html-fake", "page"),
+            ("application/xhtml+xml", "noTracker"),
+        ] {
+            let port = serve(vec![format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nConnection: close\r\n\r\n<html></html>"
+            )])
+            .await;
+            let report = scan_url(
+                Url::parse(&format!("http://localhost:{port}/")).unwrap(),
+                &FetchGuard::loopback_for_tests("localhost"),
+            )
+            .await;
+            assert_eq!(ids(&report), [expected], "{mime}");
+            if expected == "page" {
+                assert!(report.findings[0].summary.contains("HTML"));
+                assert_eq!(report.cta.href, "#paste");
+            }
+        }
     }
 
     #[tokio::test]

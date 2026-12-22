@@ -127,7 +127,8 @@ already installed, open the full installation check above).
 
 Findings: `detected`, `noTracker`, `slimlytics`, `multipleAnalytics`, `duplicateTag`, `retiredVendor`
 (Universal Analytics), `tagManager`, `consent` (vendors that typically set cookies/IDs), and on
-the server `page` (fetch refused/failed) or `truncated`. Signatures live in
+the server `page` (fetch refused/failed, or no non-empty HTTP 200 response labeled
+`text/html` or `application/xhtml+xml`) or `truncated`. Signatures live in
 `backend/src/tracker_signatures.json`; `frontend/src/lib/tracker-signatures.json` must be an
 identical copy (enforced by `tests/tracker-detector.test.ts`). Detection is static: tags
 injected at runtime and self-hosted or renamed trackers can be missed.
