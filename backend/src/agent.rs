@@ -27,6 +27,7 @@ pub fn required_scope(method: &str, path: &str) -> &'static str {
     }
     let analytics_path = [
         "/portfolio/attention",
+        "/portfolio/intelligence/",
         "/sites/summary",
         "/overview",
         "/reports/",

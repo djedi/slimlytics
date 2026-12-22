@@ -147,6 +147,25 @@ An AI agent should:
 
 The CLI deliberately does not SSH into unrelated servers or modify website files by itself. The calling agent controls those privileges and can review, back up, validate, and roll back the website changes.
 
+## Portfolio intelligence
+
+Read-only answers across every site you can see (the token needs `analytics:read`):
+
+```sh
+slimlytics portfolio overview
+slimlytics portfolio attention --days 14
+slimlytics portfolio traffic-changes --limit 5
+slimlytics portfolio seo-opportunities --site SITE_ID --site OTHER_SITE_ID
+slimlytics --json portfolio weekly-briefing
+```
+
+Tools: `overview`, `attention`, `seo-opportunities`, `content-decay`, `traffic-changes`,
+`conversion-opportunities`, `tracking-health`, `ai-visibility`, `weekly-briefing`. `--days` is 7,
+14 or 28 (default 7), `--limit` 1–50 (default 10); out-of-range values fail before any request.
+Human output lists each item with its site and dashboard link, then any sites that could not be
+fully checked. `--json` prints the API response unchanged. See
+[PORTFOLIO_INTELLIGENCE.md](PORTFOLIO_INTELLIGENCE.md).
+
 ## Machine-readable operation
 
 Pass `--json` for JSON on stdout. Errors go to stderr with a nonzero exit status. No password or API-token secret is printed by successful login/status commands. For unattended environments, prefer `SLIMLYTICS_TOKEN` and a narrowly controlled process environment.

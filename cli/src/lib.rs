@@ -371,6 +371,132 @@ impl ApiClient {
         self.request_empty(Method::DELETE, &format!("/api/sites/{id}"))
             .await
     }
+
+    /// One portfolio intelligence tool (the same nine the MCP server offers).
+    pub async fn portfolio_intelligence(
+        &self,
+        tool: &str,
+        query: &PortfolioQuery,
+    ) -> Result<serde_json::Value> {
+        self.request::<serde_json::Value, serde_json::Value>(
+            Method::GET,
+            &portfolio_path(tool, query)?,
+            None,
+            None,
+        )
+        .await
+    }
+}
+
+/// The portfolio intelligence tools, as API/MCP names.
+pub const PORTFOLIO_TOOLS: [&str; 9] = [
+    "portfolio_overview",
+    "portfolio_attention",
+    "seo_opportunities",
+    "content_decay",
+    "traffic_changes",
+    "conversion_opportunities",
+    "tracking_health",
+    "ai_visibility",
+    "weekly_briefing",
+];
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PortfolioQuery {
+    pub days: Option<i64>,
+    pub limit: Option<i64>,
+    pub sites: Vec<Uuid>,
+}
+
+/// The request path for a tool, with the bounds the server enforces checked first.
+pub fn portfolio_path(tool: &str, query: &PortfolioQuery) -> Result<String> {
+    if !PORTFOLIO_TOOLS.contains(&tool) {
+        bail!("unknown portfolio tool {tool}");
+    }
+    let mut params = vec![];
+    if let Some(days) = query.days {
+        if ![7, 14, 28].contains(&days) {
+            bail!("--days must be 7, 14 or 28");
+        }
+        params.push(format!("days={days}"));
+    }
+    if let Some(limit) = query.limit {
+        if !(1..=50).contains(&limit) {
+            bail!("--limit must be from 1 to 50");
+        }
+        params.push(format!("limit={limit}"));
+    }
+    if query.sites.len() > 200 {
+        bail!("at most 200 --site values are allowed");
+    }
+    if !query.sites.is_empty() {
+        let ids: Vec<String> = query.sites.iter().map(Uuid::to_string).collect();
+        params.push(format!("siteIds={}", ids.join(",")));
+    }
+    let mut path = format!("/api/portfolio/intelligence/{tool}");
+    if !params.is_empty() {
+        path.push('?');
+        path.push_str(&params.join("&"));
+    }
+    Ok(path)
+}
+
+/// A short human summary of a portfolio intelligence response.
+pub fn human_portfolio(value: &serde_json::Value) -> String {
+    let text = |value: &serde_json::Value| value.as_str().unwrap_or_default().to_owned();
+    let mut lines = vec![];
+    let coverage = &value["coverage"];
+    lines.push(format!(
+        "{} — {} of {} sites checked",
+        text(&value["tool"]),
+        coverage["sitesChecked"],
+        coverage["sitesInScope"]
+    ));
+    let alerts = &value["alerts"];
+    if alerts["firing"].as_u64().unwrap_or_default() > 0 {
+        lines.push(format!(
+            "Alerts: {} firing, {} unread",
+            alerts["firing"], alerts["unread"]
+        ));
+    }
+    let items = value["items"].as_array().cloned().unwrap_or_default();
+    if items.is_empty() {
+        lines.push("Nothing to report.".into());
+    }
+    for item in &items {
+        let headline = ["title", "kind", "state"]
+            .iter()
+            .map(|key| text(&item[*key]))
+            .find(|value| !value.is_empty())
+            .unwrap_or_default();
+        let subject = text(&item["subject"]);
+        let mut line = format!("- {}: {}", text(&item["siteName"]), headline);
+        if !subject.is_empty() {
+            line.push_str(&format!(" ({subject})"));
+        }
+        for key in ["visitors", "aiSessions"] {
+            if let Some(number) = item[key].as_i64() {
+                line.push_str(&format!(" {key}={number}"));
+            }
+        }
+        lines.push(line);
+        lines.push(format!("  {}", text(&item["links"]["dashboard"])));
+    }
+    if value["truncated"] == true {
+        lines.push(format!(
+            "Showing {} of {} items; raise --limit (up to 50) for more.",
+            items.len(),
+            value["totalItems"]
+        ));
+    }
+    for entry in coverage["partial"].as_array().into_iter().flatten() {
+        lines.push(format!(
+            "Not fully checked: {} ({})",
+            text(&entry["siteName"]),
+            text(&entry["reason"])
+        ));
+    }
+    lines.join("\n")
 }
 
 pub fn normalize_api_url(value: &str) -> Result<String> {

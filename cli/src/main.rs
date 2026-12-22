@@ -2,8 +2,9 @@ use anyhow::{bail, Context, Result};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use slimlytics_cli::{
-    default_auth_path, find_site, load_auth, normalize_api_url, normalize_domain, save_auth,
-    tracking_setup, AntiAdblockInput, ApiClient, ProxyKey, SiteInput, StoredAuth, DEFAULT_API_URL,
+    default_auth_path, find_site, human_portfolio, load_auth, normalize_api_url, normalize_domain,
+    portfolio_path, save_auth, tracking_setup, AntiAdblockInput, ApiClient, PortfolioQuery,
+    ProxyKey, SiteInput, StoredAuth, DEFAULT_API_URL,
 };
 use std::{
     fs,
@@ -49,6 +50,65 @@ enum Command {
         #[command(subcommand)]
         command: TrackingCommand,
     },
+    #[command(about = "Read-only portfolio intelligence (needs analytics:read)")]
+    Portfolio {
+        #[command(subcommand)]
+        tool: PortfolioTool,
+        #[command(flatten)]
+        args: PortfolioArgs,
+    },
+}
+
+#[derive(Subcommand, Clone, Copy)]
+enum PortfolioTool {
+    #[command(about = "Visitors and page views per site vs the previous period")]
+    Overview,
+    #[command(about = "Ranked problems and opportunities across sites")]
+    Attention,
+    #[command(about = "Search quick wins and rising queries")]
+    SeoOpportunities,
+    #[command(about = "Pages losing organic and search traffic")]
+    ContentDecay,
+    #[command(about = "Significant traffic, referral and AI referral changes")]
+    TrafficChanges,
+    #[command(about = "Device conversion drops and declining goals")]
+    ConversionOpportunities,
+    #[command(about = "Live collection health, outages first")]
+    TrackingHealth,
+    #[command(about = "AI assistant referrals and crawls per site")]
+    AiVisibility,
+    #[command(about = "Last complete week's briefing as data")]
+    WeeklyBriefing,
+}
+
+impl PortfolioTool {
+    fn api_name(self) -> &'static str {
+        match self {
+            Self::Overview => "portfolio_overview",
+            Self::Attention => "portfolio_attention",
+            Self::SeoOpportunities => "seo_opportunities",
+            Self::ContentDecay => "content_decay",
+            Self::TrafficChanges => "traffic_changes",
+            Self::ConversionOpportunities => "conversion_opportunities",
+            Self::TrackingHealth => "tracking_health",
+            Self::AiVisibility => "ai_visibility",
+            Self::WeeklyBriefing => "weekly_briefing",
+        }
+    }
+}
+
+#[derive(Args)]
+struct PortfolioArgs {
+    #[arg(long, global = true, help = "Complete days to compare: 7, 14 or 28")]
+    days: Option<i64>,
+    #[arg(long, global = true, help = "Maximum items, 1 to 50 (default 10)")]
+    limit: Option<i64>,
+    #[arg(
+        long = "site",
+        global = true,
+        help = "Only this site ID (repeatable; default all sites)"
+    )]
+    sites: Vec<Uuid>,
 }
 
 #[derive(Subcommand)]
@@ -216,6 +276,19 @@ async fn run(cli: Cli) -> Result<()> {
                 Command::Token { command } => token_command(&client, command, cli.json).await,
                 Command::Site { command } => site_command(&client, command, cli.json).await,
                 Command::Tracking { command } => tracking_command(&client, command, cli.json).await,
+                Command::Portfolio { tool, args } => {
+                    let query = PortfolioQuery {
+                        days: args.days,
+                        limit: args.limit,
+                        sites: args.sites,
+                    };
+                    // Reject out-of-range values before any request is made.
+                    portfolio_path(tool.api_name(), &query)?;
+                    let value = client
+                        .portfolio_intelligence(tool.api_name(), &query)
+                        .await?;
+                    print_value(&value, cli.json, human_portfolio)
+                }
                 Command::Auth { .. } => unreachable!(),
             }
         }
