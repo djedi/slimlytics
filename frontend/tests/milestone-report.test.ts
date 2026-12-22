@@ -86,6 +86,17 @@ describe('milestone report model', () => {
     expect(safeReportLink('https://example.test/' + 'x'.repeat(200))).toBeNull();
   });
 
+  it.each([['human', 'People'], ['suspected', 'People + suspected bots'], ['all', 'All traffic']] as const)('labels %s traffic in every export', (traffic, label) => {
+    const { site, overview } = fixture();
+    const report = buildMilestoneReport(site, overview, { ...base, stats: ['visitors'] },
+      { from: '2026-11-01', to: '2026-11-28', traffic });
+    const svg = new DOMParser().parseFromString(renderMilestoneSvg(report), 'image/svg+xml');
+    const expected = `Traffic: ${label}`;
+    expect(Array.from(svg.querySelectorAll('text'), node => node.textContent).join(' ')).toContain(expected);
+    expect(svg.querySelector('desc')?.textContent).toContain(expected);
+    expect(renderPrintableHtml(report)).toContain(`<li>${expected}`);
+  });
+
   it('rejects an empty stat selection', () => {
     const { site, overview } = fixture();
     expect(() => buildMilestoneReport(site, overview, { ...base, stats: [] })).toThrow(/at least one/i);
@@ -147,7 +158,7 @@ describe('milestone report panel', () => {
   it('creates a redacted print document only on request, even with no trend points', async () => {
     const { site, overview } = fixture();
     render(MilestoneReport, {
-      site, overview: { ...overview, trend: [] }, period: { from: '2026-11-01', to: '2026-11-28' }
+      site, overview: { ...overview, trend: [] }, period: { from: '2026-11-01', to: '2026-11-28', traffic: 'all' }
     });
     await fireEvent.click(screen.getByRole('button', { name: /create shareable image/i }));
     await fireEvent.click(screen.getByLabelText('Show site name'));
@@ -155,6 +166,7 @@ describe('milestone report panel', () => {
     expect(document.querySelector('iframe')).toBeNull();
     await fireEvent.click(screen.getByRole('button', { name: /print/i }));
     const frame = document.querySelector('iframe')!;
+    expect(frame.srcdoc).toContain('Traffic: All traffic (includes bots)');
     expect(frame.srcdoc).toContain('2026-11-01 – 2026-11-28');
     expect(frame.srcdoc).toContain('href="https://example.test/path"');
     for (const value of [site.name, site.domain, site.writeKey, 'token=private']) expect(frame.srcdoc).not.toContain(value);

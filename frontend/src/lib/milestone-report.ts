@@ -6,7 +6,10 @@
 // keys and the domain never reach the output unless the owner opts into showing the domain.
 
 import type { Overview, Site } from './api.ts';
+import { TRAFFIC_VIEWS, type TrafficView } from './traffic-view.ts';
 import { duration, formatRate } from './ui.ts';
+
+export type ReportPeriod = { from: string; to: string; traffic: TrafficView };
 
 export type MilestoneStat = 'visitors' | 'pageViews' | 'sessions' | 'bounceRate' | 'avgDuration';
 
@@ -96,7 +99,7 @@ export function buildMilestoneReport(
   site: Pick<Site, 'name' | 'domain'>,
   overview: Overview,
   options: MilestoneOptions,
-  period?: { from: string; to: string }
+  period?: ReportPeriod
 ): MilestoneReport {
   const chosen = MILESTONE_STATS.filter((s) => options.stats.includes(s.key));
   if (!chosen.length) throw new Error('Choose at least one stat to include.');
@@ -104,7 +107,9 @@ export function buildMilestoneReport(
     .filter(Boolean)
     .join(' · ');
   const dates = period ? [period.from, period.to] : overview.trend.map((p) => p.date).sort();
-  const caveats = ['Cookieless, privacy-first counts; ad blockers and bot filtering mean totals are estimates.'];
+  const traffic = period?.traffic ?? 'human';
+  const trafficLabel = TRAFFIC_VIEWS.find(view => view.value === traffic)!.label;
+  const caveats = [`Traffic: ${trafficLabel}${traffic === 'all' ? ' (includes bots)' : ''}. Cookieless counts are estimates.`];
   if (overview.visitors < SMALL_SAMPLE_VISITORS) {
     caveats.unshift(`Small sample: fewer than ${SMALL_SAMPLE_VISITORS} visitors, so rates can swing widely.`);
   }

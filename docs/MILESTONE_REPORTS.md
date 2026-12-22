@@ -16,7 +16,8 @@ date range's stats into a 1200×630 social image or a printable A4 report.
   removed because they often carry tokens. Links longer than 80 characters after cleanup
   are omitted. Check paths, names and custom text for private information before export.
 
-Every report shows the date range and caveats: a cookieless-estimate note always, plus a
+Every report shows the loaded date range and traffic selection (People, People + suspected bots,
+or All traffic including bots), a cookieless-estimate note, and a
 small-sample warning below 100 visitors.
 
 ## Export

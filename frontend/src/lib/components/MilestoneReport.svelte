@@ -10,6 +10,7 @@
     renderMilestoneSvg,
     renderPrintableHtml,
     reportFilename,
+    type ReportPeriod,
     type MilestoneReport,
     type MilestoneStat
   } from '../milestone-report.ts';
@@ -17,7 +18,7 @@
   let { site, overview, period }: {
     site: Pick<Site, 'name' | 'domain'>;
     overview: Overview;
-    period?: { from: string; to: string };
+    period?: ReportPeriod;
   } = $props();
 
   let open = $state(false);

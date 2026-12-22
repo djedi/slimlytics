@@ -223,7 +223,7 @@
   );
   let menuOpen = $state(false);
   let overview = $state<Overview | null>(null);
-  let reportWindow = $state<{ id: string; range: string; from: string; to: string; traffic: string }>();
+  let reportWindow = $state<{ id: string; range: string; from: string; to: string; traffic: TrafficView }>();
   let report = $state<ReportRow[]>([]);
   let topPages = $state<ReportRow[]>([]);
   let topReferrers = $state<ReportRow[]>([]);
