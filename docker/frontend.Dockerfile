@@ -13,7 +13,8 @@ WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
 RUN npm ci
 COPY frontend/ ./
-# Inputs for deployment contract tests (builder stage only).
+# Inputs for MCP skill and deployment contract tests (builder stage only).
+COPY skills/slimlytics/SKILL.md /src/skills/slimlytics/
 COPY scripts/smoke-deployment.sh scripts/deploy-production.sh /src/scripts/
 COPY compose.yaml compose.ci.yaml /src/
 COPY .github/workflows/e2e.yml .github/workflows/deployment-smoke.yml /src/.github/workflows/
