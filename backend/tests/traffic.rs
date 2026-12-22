@@ -234,3 +234,111 @@ fn hosting_networks_are_recognised_but_relays_are_not() {
     assert_eq!(hosting_network(Some(714), Some("Apple Inc.")), None);
     assert_eq!(hosting_network(None, None), None);
 }
+
+mod ai_visibility {
+    use slimlytics_backend::traffic::{
+        ai_crawler_role, automation_metadata, crawl_referral_gap, referral_source, CrawlPurpose,
+        SourceKind,
+    };
+
+    #[test]
+    fn separates_search_training_and_agent_crawlers_per_platform() {
+        let cases = [
+            ("OAI-SearchBot", "ChatGPT", CrawlPurpose::Search),
+            ("GPTBot", "ChatGPT", CrawlPurpose::Training),
+            ("ChatGPT-User", "ChatGPT", CrawlPurpose::Agent),
+            ("Claude-SearchBot", "Claude", CrawlPurpose::Search),
+            ("ClaudeBot", "Claude", CrawlPurpose::Training),
+            ("Claude-User", "Claude", CrawlPurpose::Agent),
+            ("PerplexityBot", "Perplexity", CrawlPurpose::Search),
+            ("Perplexity-User", "Perplexity", CrawlPurpose::Agent),
+            ("Google-Extended", "Gemini", CrawlPurpose::Training),
+            ("GrokBot", "Grok", CrawlPurpose::Search),
+        ];
+        for (name, platform, purpose) in cases {
+            let role = ai_crawler_role(name).unwrap_or_else(|| panic!("{name}"));
+            assert_eq!((role.platform, role.purpose), (platform, purpose), "{name}");
+        }
+        // AI crawlers with no attributable assistant stay unknown rather than guessed.
+        assert!(ai_crawler_role("CCBot").is_none());
+        assert!(ai_crawler_role("Bytespider").is_none());
+        assert!(ai_crawler_role("").is_none());
+    }
+
+    #[test]
+    fn recognises_new_assistant_user_agents() {
+        let m = automation_metadata("Mozilla/5.0 (compatible; Claude-SearchBot/1.0)").unwrap();
+        assert_eq!((m.name, m.category), ("Claude-SearchBot", "ai-crawler"));
+        let m = automation_metadata("Mozilla/5.0 (compatible; GrokBot/1.0)").unwrap();
+        assert_eq!((m.name, m.category), ("GrokBot", "ai-crawler"));
+    }
+
+    #[test]
+    fn classifies_human_referrals_by_platform() {
+        let src = |h: Option<&str>, s: Option<&str>| {
+            let r = referral_source(h, s);
+            (r.kind, r.name)
+        };
+        assert_eq!(src(Some("chatgpt.com"), None), (SourceKind::Ai, "ChatGPT"));
+        assert_eq!(
+            src(Some("CHAT.OPENAI.COM."), None),
+            (SourceKind::Ai, "ChatGPT")
+        );
+        assert_eq!(src(None, Some("chatgpt.com")), (SourceKind::Ai, "ChatGPT"));
+        assert_eq!(src(Some("claude.ai"), None), (SourceKind::Ai, "Claude"));
+        assert_eq!(
+            src(Some("www.perplexity.ai"), None),
+            (SourceKind::Ai, "Perplexity")
+        );
+        assert_eq!(
+            src(Some("gemini.google.com"), None),
+            (SourceKind::Ai, "Gemini")
+        );
+        assert_eq!(
+            src(Some("copilot.microsoft.com"), None),
+            (SourceKind::Ai, "Copilot")
+        );
+        assert_eq!(src(Some("grok.com"), None), (SourceKind::Ai, "Grok"));
+        assert_eq!(
+            src(Some("chat.deepseek.com"), None),
+            (SourceKind::Ai, "Other AI")
+        );
+        assert_eq!(
+            src(Some("www.google.co.uk"), None),
+            (SourceKind::Search, "Google")
+        );
+        assert_eq!(
+            src(Some("www.bing.com"), None),
+            (SourceKind::Search, "Bing")
+        );
+        assert_eq!(
+            src(Some("duckduckgo.com"), None),
+            (SourceKind::Search, "DuckDuckGo")
+        );
+        assert_eq!(src(None, Some("google")), (SourceKind::Search, "Google"));
+        assert_eq!(src(None, None), (SourceKind::Direct, "Direct"));
+        assert_eq!(
+            src(Some("news.example"), None),
+            (SourceKind::Other, "Other")
+        );
+        // Lookalike hosts are not assistants or search engines.
+        assert_eq!(
+            src(Some("notchatgpt.com"), None),
+            (SourceKind::Other, "Other")
+        );
+        assert_eq!(
+            src(Some("google.evil.example"), None),
+            (SourceKind::Other, "Other")
+        );
+    }
+
+    #[test]
+    fn flags_frequent_crawls_with_few_referrals() {
+        assert!(crawl_referral_gap(500, 0));
+        assert!(crawl_referral_gap(100, 1));
+        assert!(!crawl_referral_gap(50, 1));
+        assert!(!crawl_referral_gap(100, 5));
+        // Too few crawls to say anything.
+        assert!(!crawl_referral_gap(10, 0));
+    }
+}

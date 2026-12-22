@@ -5376,6 +5376,26 @@
         }
       }
     },
+    "/api/sites/{siteId}/ai-visibility": {
+      "get": {
+        "tags": ["Reporting"],
+        "summary": "Explain AI assistant visibility and attributable business results",
+        "description": "Separates human referrals from ChatGPT, Claude, Perplexity, Gemini, Copilot, Grok and other assistants from those assistants' search, training and agent crawlers, and compares them with traditional search engines on sessions, growth against the preceding period, landing pages, conversions and revenue. Sessions are credited by their first human page view. frequentCrawlsFewReferrals marks assistants with at least thresholds.minCrawls crawls and fewer than one referred session per thresholds.crawlsPerReferral crawls. unknowns lists unattributed AI crawlers, other assistants, and direct deep-link sessions that may be lost referrers; limits explains what cannot be inferred about citations. Viewers may read it. See docs/AI_VISIBILITY.md.",
+        "operationId": "getAiVisibility",
+        "parameters": [
+          {"$ref": "#/components/parameters/SiteId"},
+          {"$ref": "#/components/parameters/FromDate"},
+          {"$ref": "#/components/parameters/ToDate"}
+        ],
+        "responses": {
+          "200": {"description": "from, to, platforms, search, searchCrawls, sources, revenueCurrencies, unknowns, thresholds and limits"},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "500": {"$ref": "#/components/responses/InternalError"}
+        }
+      }
+    },
     "/api/integrations/search-console/callback": {
       "get": {
         "tags": ["Reporting"],

@@ -47,6 +47,8 @@ pub struct AutomationMetadata {
 /// Needles MUST be lowercase ASCII.
 const AGENTS: &[(&str, &str, &str)] = &[
     ("oai-searchbot", "OAI-SearchBot", "ai-crawler"),
+    ("claude-searchbot", "Claude-SearchBot", "ai-crawler"),
+    ("grokbot", "GrokBot", "ai-crawler"),
     ("chatgpt-user", "ChatGPT-User", "ai-crawler"),
     ("gptbot", "GPTBot", "ai-crawler"),
     ("claudebot", "ClaudeBot", "ai-crawler"),
@@ -94,6 +96,192 @@ fn automation_metadata_lower(ua_lower: &str) -> Option<AutomationMetadata> {
 
 pub fn automation_metadata(user_agent: &str) -> Option<AutomationMetadata> {
     automation_metadata_lower(&user_agent.to_ascii_lowercase())
+}
+
+/// The AI assistants reported individually, in display order.
+pub const AI_PLATFORMS: &[&str] = &[
+    "ChatGPT",
+    "Claude",
+    "Perplexity",
+    "Gemini",
+    "Copilot",
+    "Grok",
+];
+
+/// Why an assistant's crawler fetched a page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CrawlPurpose {
+    /// Indexing for the assistant's search / answer retrieval.
+    Search,
+    /// Collecting content for model training.
+    Training,
+    /// Fetching a page live on behalf of a user's request.
+    Agent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AiCrawlerRole {
+    pub platform: &'static str,
+    pub purpose: CrawlPurpose,
+}
+
+/// The assistant and purpose behind a stored `automation_name`. AI crawlers that do not feed a
+/// single assistant (CCBot, Bytespider, ...) return `None` so they are reported as unattributed.
+pub fn ai_crawler_role(automation_name: &str) -> Option<AiCrawlerRole> {
+    use CrawlPurpose::*;
+    let (platform, purpose) = match automation_name {
+        "OAI-SearchBot" => ("ChatGPT", Search),
+        "GPTBot" => ("ChatGPT", Training),
+        "ChatGPT-User" => ("ChatGPT", Agent),
+        "Claude-SearchBot" => ("Claude", Search),
+        "ClaudeBot" => ("Claude", Training),
+        "Claude-User" => ("Claude", Agent),
+        "PerplexityBot" => ("Perplexity", Search),
+        "Perplexity-User" => ("Perplexity", Agent),
+        "Google-Extended" => ("Gemini", Training),
+        "GrokBot" => ("Grok", Search),
+        _ => return None,
+    };
+    Some(AiCrawlerRole { platform, purpose })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SourceKind {
+    Ai,
+    Search,
+    Direct,
+    Other,
+}
+
+impl SourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceKind::Ai => "ai",
+            SourceKind::Search => "search",
+            SourceKind::Direct => "direct",
+            SourceKind::Other => "other",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ReferralSource {
+    pub kind: SourceKind,
+    pub name: &'static str,
+}
+
+const AI_REFERRERS: &[(&str, &str)] = &[
+    ("chatgpt.com", "ChatGPT"),
+    ("chat.openai.com", "ChatGPT"),
+    ("chatgpt", "ChatGPT"),
+    ("openai", "ChatGPT"),
+    ("claude.ai", "Claude"),
+    ("claude", "Claude"),
+    ("perplexity.ai", "Perplexity"),
+    ("perplexity", "Perplexity"),
+    ("gemini.google.com", "Gemini"),
+    ("bard.google.com", "Gemini"),
+    ("gemini", "Gemini"),
+    ("copilot.microsoft.com", "Copilot"),
+    ("copilot.cloud.microsoft", "Copilot"),
+    ("copilot", "Copilot"),
+    ("grok.com", "Grok"),
+    ("grok", "Grok"),
+    ("you.com", "Other AI"),
+    ("phind.com", "Other AI"),
+    ("poe.com", "Other AI"),
+    ("chat.deepseek.com", "Other AI"),
+    ("deepseek", "Other AI"),
+    ("meta.ai", "Other AI"),
+    ("chat.mistral.ai", "Other AI"),
+];
+
+const SEARCH_ENGINES: &[(&str, &str)] = &[
+    ("google", "Google"),
+    ("bing", "Bing"),
+    ("duckduckgo", "DuckDuckGo"),
+    ("ddg", "DuckDuckGo"),
+    ("yahoo", "Yahoo"),
+    ("yandex", "Yandex"),
+    ("baidu", "Baidu"),
+    ("ecosia", "Ecosia"),
+    ("brave", "Brave"),
+    ("startpage", "Startpage"),
+    ("kagi", "Kagi"),
+    ("qwant", "Qwant"),
+    ("naver", "Naver"),
+    ("seznam", "Seznam"),
+];
+
+fn normalise_host(value: &str) -> String {
+    let v = value.trim().trim_end_matches('.').to_ascii_lowercase();
+    v.strip_prefix("www.").map(str::to_owned).unwrap_or(v)
+}
+
+/// The search engine a host belongs to: `<engine>.<tld>`, `<engine>.co.<cc>`, `<engine>.com.<cc>`,
+/// optionally behind a `www.`/`search.`/`html.`/`lite.`/`m.` label. Lookalikes such as
+/// `google.evil.example` do not match.
+fn search_engine(host: &str) -> Option<&'static str> {
+    let host = ["search.", "html.", "lite.", "m."]
+        .iter()
+        .find_map(|p| host.strip_prefix(p))
+        .unwrap_or(host);
+    let (label, rest) = host.split_once('.').unwrap_or((host, ""));
+    let name = SEARCH_ENGINES.iter().find(|(k, _)| *k == label)?.1;
+    let suffix_ok = rest.is_empty()
+        || ["com", "org", "net", "ru", "cz"].contains(&rest)
+        || (rest.len() == 2 && rest.bytes().all(|b| b.is_ascii_lowercase()))
+        || rest
+            .strip_prefix("co.")
+            .or_else(|| rest.strip_prefix("com."))
+            .is_some_and(|cc| cc.len() == 2 && cc.bytes().all(|b| b.is_ascii_lowercase()));
+    suffix_ok.then_some(name)
+}
+
+fn lookup(table: &[(&str, &'static str)], key: &str) -> Option<&'static str> {
+    table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v)
+}
+
+/// Classify a session's first page view by referrer host and `utm_source`: an AI assistant,
+/// a traditional search engine, direct (neither present) or other. Assistants win over search
+/// so `gemini.google.com` is Gemini, and a tagged assistant link (ChatGPT appends
+/// `utm_source=chatgpt.com`) counts even when the browser dropped the referrer.
+pub fn referral_source(referrer_host: Option<&str>, utm_source: Option<&str>) -> ReferralSource {
+    let host = referrer_host.map(normalise_host).filter(|h| !h.is_empty());
+    let source = utm_source.map(normalise_host).filter(|s| !s.is_empty());
+    let keys = [host.as_deref(), source.as_deref()];
+    if let Some(name) = keys.iter().flatten().find_map(|k| lookup(AI_REFERRERS, k)) {
+        return ReferralSource {
+            kind: SourceKind::Ai,
+            name,
+        };
+    }
+    if let Some(name) = keys.iter().flatten().find_map(|k| search_engine(k)) {
+        return ReferralSource {
+            kind: SourceKind::Search,
+            name,
+        };
+    }
+    if host.is_none() && source.is_none() {
+        return ReferralSource {
+            kind: SourceKind::Direct,
+            name: "Direct",
+        };
+    }
+    ReferralSource {
+        kind: SourceKind::Other,
+        name: "Other",
+    }
+}
+
+/// Crawls below this are too few to judge a crawl-to-referral imbalance.
+pub const CRAWL_GAP_MIN_CRAWLS: i64 = 50;
+/// Fewer than one referred session per this many crawls is flagged.
+pub const CRAWL_GAP_RATIO: i64 = 50;
+
+/// Whether an assistant crawls often but sends few human visitors back.
+pub fn crawl_referral_gap(crawls: i64, referral_sessions: i64) -> bool {
+    crawls >= CRAWL_GAP_MIN_CRAWLS && referral_sessions.saturating_mul(CRAWL_GAP_RATIO) < crawls
 }
 
 const fn ipv4_mask(bits: u32) -> u32 {

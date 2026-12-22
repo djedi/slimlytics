@@ -309,6 +309,48 @@ export interface ValuableLanding {
 export interface LandingCorrelation {
   page: string; kind: 'aggregateCorrelation'; days: number; searchClicks: number; siteConversions: number; coefficient: number;
 }
+/** Sessions attributed to a source by each session's first page view. */
+export interface AiSourceTotals {
+  sessions: number;
+  priorSessions: number;
+  /** (sessions − prior) / prior; null when the prior period had none. */
+  growth: number | null;
+  pageViews: number;
+  conversions: number;
+  conversionRate: number | null;
+  revenue: number;
+  /** Sessions credited by utm_source alone because the referrer was stripped. */
+  taggedWithoutReferrer: number;
+}
+export interface AiPage { path: string; sessions: number; conversions: number; revenue: number }
+export interface AiPlatformVisibility {
+  platform: string;
+  referrals: AiSourceTotals;
+  crawls: { search: number; training: number; agent: number; total: number; prior: number; attributable: boolean };
+  referralsPerThousandCrawls: number | null;
+  frequentCrawlsFewReferrals: boolean;
+  topPages: AiPage[];
+  crawledPages: { path: string; crawls: number }[];
+}
+export interface AiVisibilityReport {
+  from: string;
+  to: string;
+  platforms: AiPlatformVisibility[];
+  search: (AiSourceTotals & { name: string; topPages: AiPage[] })[];
+  searchCrawls: Record<string, number>;
+  sources: (AiSourceTotals & { kind: 'ai' | 'search' | 'direct' | 'other'; topPages: AiPage[] })[];
+  revenueCurrencies: string[];
+  unknowns: {
+    unattributedAiCrawls: { name: string; crawls: number }[];
+    otherAiReferralSessions: number;
+    directSessions: number;
+    directDeepLinkSessions: number;
+    otherReferralSessions: number;
+  };
+  thresholds: { minCrawls: number; crawlsPerReferral: number };
+  limits: string[];
+}
+
 export interface SearchLandingsReport {
   from: string; to: string; connected: boolean;
   thresholds: {
@@ -822,6 +864,7 @@ export class ApiClient {
   refreshSeoTasks(id: string, period: Period = 28) { return this.request<SeoTaskList>(`/sites/${id}/seo-tasks/refresh?${dateQuery(period, this.zone(id))}`, { method: 'POST' }); }
   seoTask(id: string, taskId: string) { return this.request<SeoTaskDetail>(`/sites/${id}/seo-tasks/${taskId}`); }
   updateSeoTask(id: string, taskId: string, update: { action: SeoTaskAction; days?: number; note?: string }) { return this.request<SeoTask>(`/sites/${id}/seo-tasks/${taskId}`, { method: 'PATCH', body: JSON.stringify(update) }); }
+  aiVisibility(id: string, period: Period = 28) { return this.request<AiVisibilityReport>(`/sites/${id}/ai-visibility?${dateQuery(period, this.zone(id))}`); }
   searchLandings(id: string, period: Period = 28) { return this.request<SearchLandingsReport>(`/sites/${id}/reports/search-landings?${dateQuery(period, this.zone(id))}`); }
   searchConsoleReport(id: string, dimension: SearchConsoleDimension = 'query', period: Period = 28) { return this.request<SearchConsoleRow[]>(`/sites/${id}/reports/search-console?${dateQuery(period, this.zone(id))}&dimension=${dimension}`, {}, () => demoSearchConsole(dimension, periodDays(period))); }
   reportSubscriptions(id: string) { return this.request<ReportSubscription[]>(`/sites/${id}/report-subscriptions`, {}, () => []); }
