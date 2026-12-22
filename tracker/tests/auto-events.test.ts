@@ -319,6 +319,27 @@ describe('sanitized JavaScript errors', () => {
 });
 
 describe('404 pages', () => {
+  it('waits for SPA status writes instead of inheriting the previous view', async () => {
+    const meta = document.createElement('meta');
+    meta.name = 'slimlytics-status';
+    meta.content = '404';
+    document.head.append(meta);
+    start({ autoEvents: { notFound: true } });
+    history.pushState({}, '', '/valid');
+    await tick();
+    document.title = 'Valid';
+    await tick();
+    meta.content = '200';
+    await tick();
+    history.pushState({}, '', '/missing');
+    await tick();
+    meta.content = '404';
+    await tick();
+    meta.content = '404';
+    await drain();
+    expect(named('404').map(e => e.properties?.path)).toEqual(['/start', '/missing']);
+  });
+
   it('records a 404 event from the status meta tag once per URL, including after SPA navigation', async () => {
     const meta = document.createElement('meta');
     meta.name = 'slimlytics-status';

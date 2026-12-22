@@ -50,9 +50,11 @@ With `notFound` enabled, mark your error page:
 <meta name="slimlytics-status" content="404">
 ```
 
-The tracker checks for it on every pageview, including SPA navigations, and records one `404` event
-per page. Single-page apps can instead call `Slimlytics.notFound()` (or `tracker.notFound()`) when
-they render their not-found view. `404` events feed the existing **404 spike** alert
+The tracker checks the initial document and explicit `page()` calls. On SPA navigation, insert or
+update the marker in `<head>` when the destination renders. An unchanged marker from the previous
+view is not a new 404. If your router reuses the same marker across consecutive missing pages,
+call `Slimlytics.notFound()` (or `tracker.notFound()`) once per destination when
+rendering the not-found view. Duplicate reports are ignored. `404` events feed the existing **404 spike** alert
 (`notFoundSpike`, see [ALERTS.md](ALERTS.md)).
 
 ## Privacy guarantees

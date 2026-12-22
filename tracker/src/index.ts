@@ -383,19 +383,25 @@ export function createTracker(options: TrackerOptions): Tracker {
     if (sent) state.notFound = true;
     return sent;
   };
-  const detectNotFound = () => {
+  const detectNotFound = (changes?: MutationRecord[]) => {
     if (typeof document === 'undefined') return;
     const meta = document.querySelector('meta[name="slimlytics-status"]');
-    if (meta?.getAttribute('content')?.trim() === '404') notFound();
+    if (meta?.getAttribute('content')?.trim() !== '404') return;
+    // Unrelated head changes (e.g. title) do not confirm the old marker for a new route.
+    if (!changes || changes.some(change => change.target === meta || Array.from(change.addedNodes).includes(meta))) notFound();
   };
 
-  const page = (properties?: EventProperties) => {
+  const recordPage = (properties?: EventProperties) => {
     const sent = enqueue({
       id: id(), type: 'page', ...context(true),
       referrer: typeof document === 'undefined' || !document.referrer ? undefined : propertyUrl(document.referrer),
       properties
     });
     currentPage();
+    return sent;
+  };
+  const page = (properties?: EventProperties) => {
+    const sent = recordPage(properties);
     if (on('notFound')) detectNotFound();
     return sent;
   };
@@ -464,6 +470,12 @@ export function createTracker(options: TrackerOptions): Tracker {
   if (options.autoTrack !== false && typeof window !== 'undefined') {
     let observedUrl = redactUrl(location.href);
     let recorded = Boolean(page());
+    // History may change long before the destination renders. Trust only fresh status writes.
+    if (on('notFound') && document.head && typeof MutationObserver !== 'undefined') {
+      const observer = new MutationObserver(detectNotFound);
+      observer.observe(document.head, { childList: true, subtree: true, attributeFilter: ['name', 'content'] });
+      disposers.push(() => observer.disconnect());
+    }
     // Send the first pageview promptly so short visits are not lost waiting on the batch timer.
     void flush();
     const originalPush = history.pushState;
@@ -474,7 +486,7 @@ export function createTracker(options: TrackerOptions): Tracker {
       const nextUrl = redactUrl(location.href);
       if (nextUrl === observedUrl && recorded) return;
       observedUrl = nextUrl;
-      recorded = Boolean(page());
+      recorded = Boolean(recordPage());
     });
     const onPopState = () => trackNavigation();
     history.pushState = function (...args) { originalPush.apply(this, args); trackNavigation(); };
