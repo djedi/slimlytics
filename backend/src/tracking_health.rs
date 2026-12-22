@@ -249,12 +249,55 @@ struct Tag {
 }
 
 impl Tag {
+    fn executable(&self) -> bool {
+        let kind = self
+            .attr("type")
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        kind == "module"
+            || (self.attr("nomodule").is_none()
+                && matches!(
+                    kind.as_str(),
+                    "" | "text/javascript"
+                        | "application/javascript"
+                        | "text/ecmascript"
+                        | "application/ecmascript"
+                ))
+    }
+
     fn attr(&self, name: &str) -> Option<&str> {
         self.attrs
             .iter()
             .find(|(key, _)| key == name)
             .map(|(_, value)| value.as_str())
     }
+}
+
+pub(super) fn tracker_script_text(html: &str) -> String {
+    let mut text = String::new();
+    for tag in find_tags(html, "script")
+        .into_iter()
+        .filter(Tag::executable)
+    {
+        match tag.attr("src") {
+            None => text.push_str(&tag.text),
+            Some(src) if !src.trim().is_empty() => {
+                text.push_str(src);
+                for key in ["data-write-key", "data-website-id"] {
+                    if tag.attr(key).is_some_and(|v| !v.trim().is_empty()) {
+                        text.push('\n');
+                        text.push_str(key);
+                        text.push('=');
+                    }
+                }
+            }
+            _ => continue,
+        }
+        text.push('\n');
+    }
+    text.make_ascii_lowercase();
+    text
 }
 
 fn decode_entities(mut value: &str) -> String {
@@ -499,24 +542,7 @@ fn tracker_tags<'a>(tags: &'a [Tag], probe: &PageProbe<'_>) -> Vec<TrackerTag<'a
 
     let mut found = Vec::new();
     for tag in tags {
-        // Module-capable browsers ignore classic fallback scripts.
-        if tag.attr("nomodule").is_some()
-            && !tag
-                .attr("type")
-                .is_some_and(|t| t.trim().eq_ignore_ascii_case("module"))
-        {
-            continue;
-        }
-        if tag.attr("type").is_some_and(|value| {
-            !matches!(
-                value.trim().to_ascii_lowercase().as_str(),
-                "" | "module"
-                    | "text/javascript"
-                    | "application/javascript"
-                    | "text/ecmascript"
-                    | "application/ecmascript"
-            )
-        }) {
+        if !tag.executable() {
             continue;
         }
         let Some(src) = tag.attr("src").filter(|src| !src.trim().is_empty()) else {
@@ -1248,6 +1274,15 @@ impl FetchGuard {
             loopback_for_tests: false,
         }
     }
+
+    /// A guard that may contact `domain` on loopback, for local fixture servers.
+    #[cfg(test)]
+    pub(crate) fn loopback_for_tests(domain: &str) -> Self {
+        Self {
+            domain: domain.to_ascii_lowercase(),
+            loopback_for_tests: true,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1284,6 +1319,21 @@ impl FetchGuard {
     }
 }
 
+// Only native global unicast IPv6. Transition mechanisms can embed private IPv4 destinations.
+fn public_check_ip(ip: std::net::IpAddr) -> bool {
+    if let std::net::IpAddr::V6(v6) = ip {
+        let [first, second, ..] = v6.segments();
+        if first & 0xe000 != 0x2000
+            || first == 0x2002
+            || (first == 0x2001 && second < 0x200)
+            || (first == 0x3fff && second < 0x1000)
+        {
+            return false;
+        }
+    }
+    crate::webhooks::is_public_ip(ip)
+}
+
 /// Refuses anything but plain HTTP(S) to the site's own public host on the default ports.
 pub fn validate_destination(url: &Url, guard: &FetchGuard) -> Result<(), String> {
     if !matches!(url.scheme(), "http" | "https") {
@@ -1311,7 +1361,7 @@ pub fn validate_destination(url: &Url, guard: &FetchGuard) -> Result<(), String>
         return Err(format!("{host} is not a public host"));
     }
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        if !crate::webhooks::is_public_ip(ip) {
+        if !public_check_ip(ip) {
             return Err(format!("{host} is not a public address"));
         }
     }
@@ -1329,16 +1379,34 @@ pub async fn guarded_get(
     guard: &FetchGuard,
     max_bytes: usize,
 ) -> Result<Fetched, String> {
+    guarded_get_with_policy(url, guard, max_bytes, false).await
+}
+
+pub(super) async fn guarded_get_with_policy(
+    url: Url,
+    guard: &FetchGuard,
+    max_bytes: usize,
+    strip_query: bool,
+) -> Result<Fetched, String> {
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
-        fetch_hops(url, guard, max_bytes),
+        fetch_hops(url, guard, max_bytes, strip_query),
     )
     .await
     .map_err(|_| "check timed out".to_string())?
 }
 
-async fn fetch_hops(mut url: Url, guard: &FetchGuard, max_bytes: usize) -> Result<Fetched, String> {
+async fn fetch_hops(
+    mut url: Url,
+    guard: &FetchGuard,
+    max_bytes: usize,
+    strip_query: bool,
+) -> Result<Fetched, String> {
     for hop in 0..=MAX_REDIRECTS {
+        if strip_query {
+            url.set_query(None);
+            url.set_fragment(None);
+        }
         validate_destination(&url, guard).map_err(|error| {
             if hop == 0 {
                 error
@@ -1375,7 +1443,7 @@ async fn fetch_hops(mut url: Url, guard: &FetchGuard, max_bytes: usize) -> Resul
         if !guard.loopback()
             && addresses
                 .iter()
-                .any(|address| !crate::webhooks::is_public_ip(address.ip()))
+                .any(|address| !public_check_ip(address.ip()))
         {
             return Err(format!("{host} resolves to a non-public address"));
         }

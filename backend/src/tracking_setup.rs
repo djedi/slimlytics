@@ -176,6 +176,10 @@ fn regex_escape(value: &str) -> String {
 mod health;
 pub use health::*;
 
+// Free public tracker detector and its shared vendor signatures.
+#[path = "tracker_detector.rs"]
+pub mod detector;
+
 fn valid_proxy_path(value: &str, javascript: bool) -> bool {
     let Some(name) = value.strip_prefix('/') else {
         return false;
