@@ -114,6 +114,17 @@ async fn ai_visibility(
     Query(q): Query<VisibilityQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require_site(&s.pool, u, site, false).await?;
+    Ok(Json(visibility_value(&s, site, q.from, q.to).await?))
+}
+
+/// The AI visibility report for a site the caller has already been authorized for.
+pub(super) async fn visibility_value(
+    s: &AppState,
+    site: Uuid,
+    from: NaiveDate,
+    to: NaiveDate,
+) -> Result<Value, ApiError> {
+    let q = VisibilityQuery { from, to };
     let ((start, end, prior), zone) = bounds(&s.pool, site, q.from, q.to).await?;
     let prior_from = q
         .from
@@ -326,7 +337,7 @@ async fn ai_visibility(
         limits.push("Revenue is summed across currencies without conversion.");
     }
 
-    Ok(Json(json!({
+    Ok(json!({
         "from": q.from,
         "to": q.to,
         "platforms": platform_rows,
@@ -349,5 +360,5 @@ async fn ai_visibility(
             "crawlsPerReferral": crate::traffic::CRAWL_GAP_RATIO,
         },
         "limits": limits,
-    })))
+    }))
 }

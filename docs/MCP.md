@@ -118,8 +118,22 @@ More example prompts (any client):
 - "Track signups for app.example.com in Slimlytics: create a Signup goal with create_goal, send the signup event where an account is created in this repository as the returned instrumentation shows, then confirm it in conversions_report."
 - "Who signed up yesterday? Use conversions_report and list each signup's time, source, and campaign."
 - "Get yesterday's marketing_brief for shop.example.com and turn it into three actions with supporting numbers."
+- "Call portfolio_attention and tracking_health, then tell me which of my sites need work this week and why, with links."
+- "Use content_decay and seo_opportunities for the last 28 days and draft a prioritized content plan."
 - "Compare search_console_report queries with the pages report for 28 days and flag high-impression, low-CTR queries."
 - "List every site I can access, fetch tracking_setup for each, and check scriptTestUrl and beaconTestUrl."
+
+## Portfolio intelligence tools
+
+Nine read-only tools answer questions across every site you can see: `portfolio_overview`,
+`portfolio_attention`, `seo_opportunities`, `content_decay`, `traffic_changes`,
+`conversion_opportunities`, `tracking_health`, `ai_visibility` and `weekly_briefing`. They take
+optional `days` (7, 14, 28), `limit` (1–50) and `siteIds`, and return the same envelope as
+`GET /api/portfolio/intelligence/{tool}`: bounded `items` with evidence and links, `coverage`, and
+an alert summary. They need `analytics:read`, like the API. Pre-approve them along with the
+other reporting tools. See [PORTFOLIO_INTELLIGENCE.md](PORTFOLIO_INTELLIGENCE.md).
+
+## Setup results
 
 `setup_site` returns whether the site was created and a `setup` object containing `siteId`, `serverType`, `serverConfig`, `snippet`, the JavaScript and beacon paths, verification URLs, and the proxy key fields described under [Proxy key](#proxy-key). Repeating it for the same domain reuses the site. Existing timezone, retention, and origin settings are preserved; an explicit `serverType` changes only the proxy type, retaining its paths. Existing sites require administrator or owner access for setup.
 

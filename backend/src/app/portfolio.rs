@@ -264,13 +264,29 @@ async fn get_attention(
     CurrentUser(user): CurrentUser,
     Query(q): Query<AttentionQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    use crate::attention::{rank, Sort};
+    use crate::attention::Sort;
     let days = q.days.unwrap_or(7);
     if ![7, 14, 28].contains(&days) {
         return Err(ApiError::BadRequest("days must be 7, 14 or 28".into()));
     }
     let sort = Sort::parse(q.sort.as_deref())
         .ok_or_else(|| ApiError::BadRequest("sort must be priority or opportunity".into()))?;
+    Ok(Json(
+        attention_report(&state.pool, user, days, sort, None).await?,
+    ))
+}
+
+/// The attention report for the caller's sites, optionally narrowed to `only` (which the caller
+/// has already checked are member sites). Shared by the dashboard panel and portfolio
+/// intelligence, so both apply identical checks, thresholds and membership rules.
+pub(super) async fn attention_report(
+    pool: &PgPool,
+    user: Uuid,
+    days: i64,
+    sort: crate::attention::Sort,
+    only: Option<&[Uuid]>,
+) -> Result<Value, ApiError> {
+    use crate::attention::{rank, Sort};
     let now = Utc::now();
     // Whether retained history reaches back to the start of the comparison period.
     let sites: Vec<AttentionSite> = sqlx::query_as(
@@ -278,10 +294,12 @@ async fn get_attention(
            GREATEST(s.created_at, s.tracking_history_start, \
              now() - make_interval(days => s.retention_days)) \
          FROM sites s JOIN site_memberships m ON m.site_id=s.id \
-         WHERE m.user_id=$1 ORDER BY lower(s.name), s.id",
+         WHERE m.user_id=$1 AND ($2::uuid[] IS NULL OR s.id=ANY($2)) \
+         ORDER BY lower(s.name), s.id",
     )
     .bind(user)
-    .fetch_all(&state.pool)
+    .bind(only)
+    .fetch_all(pool)
     .await?;
     let mut findings: Vec<SiteFinding> = vec![];
     let mut partial = vec![];
@@ -304,7 +322,7 @@ async fn get_attention(
             continue;
         };
         let full_history = *retained <= bounds.2;
-        match site_attention(&state.pool, *id, days, bounds, full_history, sort).await {
+        match site_attention(pool, *id, days, bounds, full_history, sort).await {
             Ok(drafts) => {
                 if !full_history {
                     partial.push(json!({"siteId": id, "siteName": name, "reason": "shortHistory"}));
@@ -353,14 +371,14 @@ async fn get_attention(
             value
         })
         .collect();
-    Ok(Json(json!({
+    Ok(json!({
         "days": days,
         "sort": if sort == Sort::Priority { "priority" } else { "opportunity" },
         "checkedAt": now,
         "sitesChecked": sites.len().min(MAX_ATTENTION_SITES),
         "findings": findings,
         "partial": partial,
-    })))
+    }))
 }
 
 /// Human page views from $2 to $5, split at $3, with each one's channel (internal hosts at $4).

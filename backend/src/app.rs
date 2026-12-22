@@ -15,6 +15,8 @@ mod revenue_attribution_routes;
 pub use briefing_routes::{deliver_briefings, enqueue_briefings};
 #[path = "billing_routes.rs"]
 mod billing_routes;
+#[path = "app/intelligence.rs"]
+mod intelligence;
 #[path = "mcp_oauth.rs"]
 mod mcp_oauth;
 #[path = "app/portfolio.rs"]
@@ -582,6 +584,7 @@ pub fn app(state: AppState) -> Router {
         .merge(account_security::routes())
         .merge(admin_routes::routes())
         .merge(portfolio_routes::routes())
+        .merge(intelligence::routes())
         .merge(ai_visibility_routes::routes())
         .merge(revenue_attribution_routes::routes())
         .merge(seo_task_routes::routes())
@@ -7788,7 +7791,11 @@ async fn mcp(
         return Ok(Json(mcp_response(request.id, json!({}))).into_response());
     }
     if request.method == "tools/list" {
-        return Ok(Json(mcp_response(request.id, json!({"tools":mcp_tools()}))).into_response());
+        let mut tools = mcp_tools();
+        if let Some(list) = tools.as_array_mut() {
+            list.extend(intelligence::mcp_tools());
+        }
+        return Ok(Json(mcp_response(request.id, json!({"tools":tools}))).into_response());
     }
     if request.method != "tools/call" {
         return Ok(
@@ -8012,6 +8019,11 @@ async fn mcp(
                     .await
                     .map(|value| (Some(site), value))
                     .map_err(ApiError::Database)
+            }
+            name if intelligence::is_tool(name) => {
+                intelligence::run(&state, principal.user_id, name, &arguments)
+                    .await
+                    .map(|value| (None, value))
             }
             _ => Err(ApiError::BadRequest("unknown tool".into())),
         }

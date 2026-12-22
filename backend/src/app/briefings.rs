@@ -532,6 +532,18 @@ async fn build_briefing(
     now: DateTime<Utc>,
     coverage_start: Option<NaiveDate>,
 ) -> Result<Briefing, ApiError> {
+    scoped_briefing(pool, user, cadence, timezone, now, coverage_start, None).await
+}
+
+pub(super) async fn scoped_briefing(
+    pool: &PgPool,
+    user: Uuid,
+    cadence: Cadence,
+    timezone: &str,
+    now: DateTime<Utc>,
+    coverage_start: Option<NaiveDate>,
+    only: Option<&[Uuid]>,
+) -> Result<Briefing, ApiError> {
     let tz = parse_tz(timezone).unwrap_or(Tz::UTC);
     let sites: Vec<(Uuid, String, String, DateTime<Utc>)> = sqlx::query_as(
         "SELECT s.id,s.name,s.timezone,
@@ -539,9 +551,11 @@ async fn build_briefing(
              now() - make_interval(days => s.retention_days))
          FROM sites s
          JOIN site_memberships m ON m.site_id=s.id AND m.user_id=$1
+         WHERE ($2::uuid[] IS NULL OR s.id=ANY($2))
          ORDER BY lower(s.name),s.id",
     )
     .bind(user)
+    .bind(only)
     .fetch_all(pool)
     .await?;
     let omitted_sites = sites.len().saturating_sub(MAX_SITES);
