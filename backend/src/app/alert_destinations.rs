@@ -343,7 +343,8 @@ async fn update_destination(
         None => None,
     };
     let mut tx = state.pool.begin().await?;
-    let updated = sqlx::query(
+    // PostgreSQL now() is stable for the transaction, including RETURNING.
+    let new_window: Option<bool> = sqlx::query_scalar(
         "UPDATE alert_destinations SET
            name=COALESCE($3,name),
            secret_ciphertext=COALESCE($4,secret_ciphertext),
@@ -358,7 +359,8 @@ async fn update_destination(
            consecutive_failures=CASE WHEN $9 AND status<>'active' THEN 0 ELSE consecutive_failures END,
            last_error=CASE WHEN $9 AND status<>'active' THEN NULL ELSE last_error END,
            updated_at=now()
-         WHERE id=$1 AND user_id=$2 AND status<>'revoked'",
+         WHERE id=$1 AND user_id=$2 AND status<>'revoked'
+         RETURNING active_since=now()",
     )
     .bind(id)
     .bind(user)
@@ -369,15 +371,17 @@ async fn update_destination(
     .bind(transitions)
     .bind(sites)
     .bind(input.enabled)
-    .execute(&mut *tx)
+    .fetch_optional(&mut *tx)
     .await?;
-    if updated.rows_affected() == 0 {
+    let Some(new_window) = new_window else {
         return Ok(conflict(
             "a revoked destination cannot be changed; create a new one",
         ));
-    }
+    };
     if input.enabled == Some(false) {
         cancel_outstanding(&mut tx, id, "Destination disabled").await?;
+    } else if new_window {
+        cancel_outstanding(&mut tx, id, "Destination changed").await?;
     }
     tx.commit().await?;
     Ok(Json(load(&state.pool, user, id).await?).into_response())

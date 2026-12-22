@@ -758,6 +758,56 @@ async fn destinations_validate_filter_deliver_retry_and_revoke() {
             .unwrap(),
         1
     );
+    struct RotateDuringPost<'a>(&'a Router, &'a str, &'a str);
+    impl Transport for RotateDuringPost<'_> {
+        async fn post(&self, _: OutboundRequest) -> Result<OutboundResponse, String> {
+            let (status, _) = call(
+                self.0,
+                "POST",
+                &format!("{}/rotate-secret", self.1),
+                self.2,
+                None,
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            reply(503)
+        }
+    }
+    let rotated = deliver_destinations(
+        &pool,
+        &identity,
+        &RotateDuringPost(&router, &path, &carol),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(rotated.retried, 1);
+    let (status, changed) = call(
+        &router,
+        "PATCH",
+        &path,
+        &carol,
+        Some(json!({"url":format!("https://fixture.example.com/{}", token(20))})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed["recentDeliveries"][0]["status"], "cancelled");
+    insert_notification(
+        &pool,
+        carol_rule,
+        carol_id,
+        &site,
+        "trafficDrop",
+        "triggered",
+        "Replacement",
+    )
+    .await;
+    assert_eq!(
+        slimlytics_backend::destinations::fan_out(&pool, Utc::now())
+            .await
+            .unwrap(),
+        1
+    );
     sqlx::query("UPDATE users SET disabled_at=now() WHERE id=$1")
         .bind(carol_id)
         .execute(&pool)

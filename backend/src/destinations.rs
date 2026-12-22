@@ -707,7 +707,10 @@ pub async fn deliver_destinations(
         }
         if generation.is_some_and(|expected| {
             !current.is_some_and(|(version, since, status)| {
-                status == "active" && (version, since) == expected
+                // A retry writes only the leased queue row. Its next attempt will
+                // load the new signing key; never apply stale destination updates.
+                let retry = matches!(outcome, Outcome::Retry { .. }) && attempts < max;
+                status == "active" && since == expected.1 && (version == expected.0 || retry)
             })
         }) {
             sqlx::query("UPDATE alert_destination_deliveries SET status='cancelled',locked_until=NULL,last_error='Destination changed' WHERE id=$1")

@@ -66,6 +66,7 @@ failed deliveries; fix it and press **Resume**.
 
 **Pause, rotate, revoke, delete.** *Pause* cancels queued deliveries; *Resume* forwards only alerts
 raised afterwards. *Rotate secret* (webhooks) issues a new signing secret and invalidates the old one.
+Retryable requests keep their backoff and attempt count across rotation and use the new key on retry.
 *Revoke* erases the stored credential, cancels queued deliveries and cannot be undone; a revoked
 destination can only be deleted. Chat messages contain one line (site name, domain and alert
 title) with Slack control characters escaped, Discord mentions disabled and Telegram sent as
