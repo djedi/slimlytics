@@ -123,6 +123,16 @@ describe('AI visibility', () => {
     expect(document.body).toHaveTextContent('Citations are inferred, not observed.');
   });
 
+  it('keeps assistant declines visible when current activity falls to zero', () => {
+    render(AiVisibility, { report: report({
+      platforms: [platform('Claude', { referrals: totals({ priorSessions: 3, growth: -1 }) })],
+      unknowns: { ...report().unknowns, unattributedAiCrawls: [], otherAiReferralSessions: 0 }
+    }) });
+    const row = screen.getByText('Claude').closest('tr');
+    expect(row).toHaveTextContent('0 sessions');
+    expect(row).toHaveTextContent('-100%');
+  });
+
   it('shows an empty state rather than zeros when nothing was observed', () => {
     render(AiVisibility, {
       report: report({

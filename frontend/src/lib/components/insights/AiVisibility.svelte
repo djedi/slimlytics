@@ -27,7 +27,7 @@
   ]);
 
   const observed = $derived(
-    report.platforms.some((p) => p.referrals.sessions > 0 || p.crawls.total > 0) ||
+    report.platforms.some((p) => p.referrals.sessions > 0 || p.referrals.priorSessions > 0 || p.crawls.total > 0) ||
       report.unknowns.unattributedAiCrawls.length > 0
   );
 </script>
