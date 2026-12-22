@@ -2,29 +2,14 @@
   import MarketingHeader from '#lib/components/marketing/MarketingHeader.svelte';
   import MarketingFooter from '#lib/components/marketing/MarketingFooter.svelte';
   import CodeBlock from '#lib/components/marketing/CodeBlock.svelte';
+  import { agentRecipes, hosted as setup, configDownloadHref } from '../mcpRecipes';
 
-  const mcpUrl = 'https://slimlytics.com/api/mcp';
+  const mcpUrl = setup.url;
 
-  const claudeConnect = `claude mcp add --transport http slimlytics ${mcpUrl}`;
+  const claudeConnect = setup.claude.command;
   const claudeUserScope = `claude mcp add --transport http --scope user slimlytics ${mcpUrl}`;
-  const claudeProjectJson = `{
-  "mcpServers": {
-    "slimlytics": {
-      "type": "http",
-      "url": "${mcpUrl}"
-    }
-  }
-}`;
-  const claudeSettings = `{
-  "permissions": {
-    "allow": [
-      "mcp__slimlytics__list_sites",
-      "mcp__slimlytics__analytics_summary",
-      "mcp__slimlytics__dimension_report",
-      "mcp__slimlytics__marketing_brief"
-    ]
-  }
-}`;
+  const claudeProjectJson = setup.claude.projectJson;
+  const claudeSettings = setup.claude.settingsJson;
   const claudeHeadless = `claude -p "Summarize last week's traffic for shop.example.com \\
   with the Slimlytics MCP server. Compare it with the week before." \\
   --allowedTools "mcp__slimlytics__list_sites,mcp__slimlytics__analytics_summary,mcp__slimlytics__dimension_report,mcp__slimlytics__marketing_brief" \\
@@ -32,20 +17,23 @@
   const claudeToken = `claude mcp add --transport http slimlytics ${mcpUrl} \\
   --header "Authorization: Bearer $SLIMLYTICS_TOKEN"`;
 
-  const connectCommand = `codex mcp add slimlytics --url ${mcpUrl}\ncodex mcp login slimlytics`;
+  const downloads = [
+    { name: '.mcp.json', href: configDownloadHref(setup.claude.projectJson, 'application/json'), client: 'Claude Code project server' },
+    { name: 'settings.json', href: configDownloadHref(setup.claude.settingsJson, 'application/json'), client: 'Claude Code read-only permissions for .claude/settings.json' },
+    { name: 'codex-config.toml', href: configDownloadHref(setup.codex.toml, 'application/toml'), client: 'Codex entry for ~/.codex/config.toml' },
+    { name: 'hermes-config.yaml', href: configDownloadHref(setup.hermes.readOnlyYaml, 'application/yaml'), client: 'Hermes read-only entry for ~/.hermes/config.yaml' }
+  ];
+  const skillInstall = `# From a Slimlytics source checkout, run only the line for your client
+mkdir -p ~/.claude/skills/slimlytics && cp -i skills/slimlytics/SKILL.md ~/.claude/skills/slimlytics/   # Claude Code
+mkdir -p ~/.agents/skills/slimlytics && cp -i skills/slimlytics/SKILL.md ~/.agents/skills/slimlytics/   # Codex
+mkdir -p ~/.hermes/skills/slimlytics && cp -i skills/slimlytics/SKILL.md ~/.hermes/skills/slimlytics/   # Hermes Agent`;
 
-  const hermesConfig = `mcp_servers:
-  slimlytics:
-    url: "${mcpUrl}"
-    auth: oauth`;
+  const connectCommand = setup.codex.command;
+
+  const hermesConfig = setup.hermes.yaml;
   const hermesCommands = `hermes mcp login slimlytics
 hermes mcp test slimlytics`;
-  const hermesReadOnly = `mcp_servers:
-  slimlytics:
-    url: "${mcpUrl}"
-    auth: oauth
-    tools:
-      include: [list_sites, analytics_summary, dimension_report, marketing_brief]`;
+  const hermesReadOnly = setup.hermes.readOnlyYaml;
 
   const prompt =
     'Set up Slimlytics analytics for this website at https://shop.example.com. Use first-party anti-adblock delivery. This app runs behind Nginx. Install the routes and tracker, preserve the site’s consent policy, and verify collection.';
@@ -142,7 +130,7 @@ hermes mcp test slimlytics`;
           <CodeBlock code={claudeProjectJson} label=".mcp.json" lang="json" />
           <p>
             Pre-approve the read-only reporting tools in <code>.claude/settings.json</code> so routine
-            questions do not prompt for permission. Leave <code>setup_site</code> on manual approval.
+            questions do not prompt for permission. This configuration denies site setup and goal changes.
           </p>
           <CodeBlock code={claudeSettings} label="Claude Code permissions" lang="json" />
           <p>
@@ -168,6 +156,10 @@ hermes mcp test slimlytics`;
             select <strong>Log in and authorize</strong>. Restart your agent session to load the tools.
             Your password stays in the browser login flow.
           </p>
+          <p>
+            To limit Codex to the reporting tools, use this entry in <code>~/.codex/config.toml</code>:
+          </p>
+          <CodeBlock code={setup.codex.toml} label="Codex read-only config" lang="toml" />
           <p>
             In the Codex IDE, add a Streamable HTTP server in MCP settings and select Authenticate. See
             the <a href="https://learn.chatgpt.com/docs/extend/mcp?surface=cli">official MCP guide</a>
@@ -252,7 +244,45 @@ hermes mcp test slimlytics`;
       </div>
     </section>
 
-    <section class="mkt-section" aria-labelledby="verify-title">
+    <section class="mkt-section" aria-labelledby="skill-title">
+      <div class="mkt-prose">
+        <h2 id="skill-title">Install the Slimlytics skill</h2>
+        <p>
+          The <code>slimlytics</code> skill teaches your agent the workflows below and their safety
+          rules. It uses the standard <code>SKILL.md</code> format, so the same folder works in Claude
+          Code, Codex, and Hermes. It contains no credentials; the MCP connection handles login.
+        </p>
+        <CodeBlock code={skillInstall} label="skill install commands" />
+        <p>
+          Prefer files? These downloads are generated in your browser, contain only the server URL and
+          tool lists, and never include a token. Merge entries into existing files rather than replacing them. Use the login steps above.
+        </p>
+        <ul class="downloads">
+          {#each downloads as file}
+            <li><a href={file.href} download={file.name}>Download {file.name}</a> — {file.client}</li>
+          {/each}
+        </ul>
+
+        <h2 id="recipes-title">Agent workflow recipes</h2>
+        <p>
+          Each recipe uses only read-only tools. The skill never creates issues, tickets, or pull
+          requests by default: issue drafts are shown to you as Markdown, and nothing is filed unless
+          you ask after reviewing them.
+        </p>
+      </div>
+      <div class="prompt-grid">
+        {#each agentRecipes as recipe}
+          <article id={recipe.id}>
+            <h3>{recipe.title}</h3>
+            <p>{recipe.summary}</p>
+            <CodeBlock code={recipe.prompt} label={`${recipe.title} prompt`} lang="prompt" />
+            <p class="tools">Tools: {recipe.tools.join(', ')}</p>
+          </article>
+        {/each}
+      </div>
+    </section>
+
+    <section class="mkt-section mkt-section-alt" aria-labelledby="verify-title">
       <div class="mkt-prose">
         <h2 id="verify-title">3. Verify first-party delivery</h2>
         <ol class="docs-steps">
@@ -306,7 +336,7 @@ Report any deployment step that still needs operator access.`}
       </div>
     </section>
 
-    <section class="mkt-section mkt-section-alt" aria-labelledby="permissions">
+    <section class="mkt-section" aria-labelledby="permissions">
       <div class="mkt-prose">
         <h2 id="permissions">Permissions and reconnecting</h2>
         <p>
@@ -424,6 +454,18 @@ Report any deployment step that still needs operator access.`}
     border-radius: 16px;
     background: var(--m-surface);
     box-shadow: var(--m-shadow);
+  }
+  .prompt-grid h3 {
+    margin: 0 0 8px;
+    font: 750 18px var(--m-display);
+  }
+  .prompt-grid .tools {
+    margin-top: 12px;
+    font-size: 13px;
+  }
+  .downloads {
+    padding-left: 20px;
+    line-height: 1.9;
   }
   .prompt-grid h4 {
     margin: 0 0 8px;

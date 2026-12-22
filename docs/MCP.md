@@ -86,7 +86,7 @@ Then run `hermes mcp login slimlytics` and `hermes mcp test slimlytics`. Hermes 
 
 ```yaml
     tools:
-      include: [list_sites, analytics_summary, dimension_report, marketing_brief]
+      include: [list_sites, analytics_summary, dimension_report, marketing_brief, conversions_report, portfolio_attention, content_decay, conversion_opportunities, weekly_briefing, tracking_health, search_console_report]
 ```
 
 ## Ask for installation
@@ -122,6 +122,37 @@ More example prompts (any client):
 - "Use content_decay and seo_opportunities for the last 28 days and draft a prioritized content plan."
 - "Compare search_console_report queries with the pages report for 28 days and flag high-impression, low-CTR queries."
 - "List every site I can access, fetch tracking_setup for each, and check scriptTestUrl and beaconTestUrl."
+
+## Installable skill and workflow recipes
+
+`skills/slimlytics/SKILL.md` is an installable agent skill in the standard `SKILL.md` format. From the repository root run just the line for your client, then start a new session:
+
+```sh
+mkdir -p ~/.claude/skills/slimlytics && cp -i skills/slimlytics/SKILL.md ~/.claude/skills/slimlytics/   # Claude Code (or .claude/skills/ in a project)
+mkdir -p ~/.agents/skills/slimlytics && cp -i skills/slimlytics/SKILL.md ~/.agents/skills/slimlytics/   # Codex (or .agents/skills/ in a repository)
+mkdir -p ~/.hermes/skills/slimlytics && cp -i skills/slimlytics/SKILL.md ~/.hermes/skills/slimlytics/   # Hermes Agent
+```
+
+It defines four read-only recipes, also shown with copyable prompts at `/docs/mcp#recipes-title`:
+
+| Recipe | Tools |
+| --- | --- |
+| Weekly audit | `list_sites`, `weekly_briefing`, `portfolio_attention`, `tracking_health` |
+| Content decay | `content_decay`, `dimension_report`, `search_console_report` |
+| Revenue opportunities | `conversion_opportunities`, `conversions_report`, `marketing_brief` |
+| Issue drafts | `portfolio_attention`, `tracking_health`, `content_decay`, `conversion_opportunities` |
+
+Safety rules: the skill and recipes never call `setup_site`, `create_goal` or `delete_goal` unless asked, and never create issues, tickets or pull requests by default. Issue drafts are returned as Markdown for review; filing one requires an explicit request afterwards, made with the user's own tools.
+
+Codex can be limited to the reporting tools in `~/.codex/config.toml`:
+
+```toml
+[mcp_servers.slimlytics]
+url = "https://analytics.example.com/api/mcp"
+enabled_tools = ["list_sites", "analytics_summary", "dimension_report", "marketing_brief", "conversions_report", "portfolio_attention", "content_decay", "conversion_opportunities", "weekly_briefing", "tracking_health", "search_console_report"]
+```
+
+The docs page offers `.mcp.json`, Claude Code `settings.json` (read-only allow list, write tools denied), Codex TOML and Hermes YAML as downloads. Only exact public OAuth templates with matching file types can become local `data:` downloads. Merge entries rather than overwriting existing settings, then authenticate as above. Unlike the manual approval example, the downloaded Claude settings deny all three write tools. Client filters do not narrow server-side grants.
 
 ## Portfolio intelligence tools
 
