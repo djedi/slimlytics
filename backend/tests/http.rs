@@ -243,6 +243,7 @@ async fn openapi_document_covers_every_public_backend_route() {
         ("/api/sites/{siteId}/excluded-paths", "put"),
         ("/api/sites/{siteId}/collection-health", "get"),
         ("/api/sites/{siteId}/installation-check", "post"),
+        ("/api/tools/tracker-check", "post"),
         ("/api/sites/summary", "get"),
         ("/api/sites/{siteId}/overview", "get"),
         ("/api/sites/{siteId}/ai-visibility", "get"),

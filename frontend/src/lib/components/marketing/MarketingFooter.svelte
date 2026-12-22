@@ -27,6 +27,7 @@
       <a href="/docs/mcp#hermes">Hermes Agent</a>
       <a href="/docs/cli">CLI</a>
       <a href="/docs/api">API reference</a>
+      <a href="/tools/tracker-check">Free tracker checker</a>
     </nav>
   </div>
   <p class="mkt-footer-copy">© {new Date().getFullYear()} Red Seam, Inc. Independent analytics for independent teams.</p>

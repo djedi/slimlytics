@@ -158,6 +158,11 @@ pub struct AppState {
     passkey_limiter: RateLimiter,
     /// Installation checks fetch the customer's website, so they are limited per site.
     install_check_limiter: RateLimiter,
+    /// Public tracker detector: per client (hashed IP), per destination host, and overall, so
+    /// it can neither be abused to hammer one site nor become a general outbound fetcher.
+    detector_client_limiter: RateLimiter,
+    detector_host_limiter: RateLimiter,
+    detector_global_limiter: RateLimiter,
     /// Per-site SSE broadcast channels so events on one site never wake subscribers of another.
     stream_channels: Arc<DashMap<Uuid, broadcast::Sender<StreamMessage>>>,
     /// Short-TTL cache of site collection metadata keyed by write_key.
@@ -198,6 +203,9 @@ impl AppState {
             oauth_register_limiter: RateLimiter::new(20, Duration::from_secs(3600)),
             passkey_limiter: RateLimiter::new(30, Duration::from_secs(60)),
             install_check_limiter: RateLimiter::new(6, Duration::from_secs(60)),
+            detector_client_limiter: RateLimiter::new(5, Duration::from_secs(60)),
+            detector_host_limiter: RateLimiter::new(10, Duration::from_secs(60)),
+            detector_global_limiter: RateLimiter::new(120, Duration::from_secs(60)),
             stream_channels: Arc::new(DashMap::new()),
             site_collect_cache: Arc::new(DashMap::new()),
             internal_ips: Arc::new(Vec::new()),
@@ -715,6 +723,7 @@ pub fn app(state: AppState) -> Router {
             "/api/sites/{site_id}/installation-check",
             post(installation_check),
         )
+        .route("/api/tools/tracker-check", post(public_tracker_check))
         .route("/api/sites/summary", get(site_summaries))
         .route("/api/sites/{site_id}/overview", get(overview))
         .route("/api/sites/{site_id}/reports/{dimension}", get(report))
@@ -1995,6 +2004,45 @@ async fn collection_health(pool: &PgPool, site: Uuid) -> Result<CollectionHealth
     );
     health.cadence = Some(serde_json::to_value(cadence).map_err(|_| ApiError::Internal)?);
     Ok(health)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct TrackerCheckInput {
+    url: String,
+}
+
+/// Free public tracker detector (no account). Fetches one public HTTPS page through the
+/// installation-check guard, scans it in memory and returns vendors, findings, limits and a
+/// CTA. Nothing from the page is stored or logged; the client IP is used only as a hashed,
+/// in-memory rate-limit key.
+async fn public_tracker_check(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(input): Json<TrackerCheckInput>,
+) -> Result<Json<tracking_setup::detector::DetectorReport>, ApiError> {
+    use sha2::{Digest, Sha256};
+    let url =
+        tracking_setup::detector::public_check_url(&input.url).map_err(ApiError::BadRequest)?;
+    let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+    let ip = client_ip(&headers, peer.ip(), state.trust_proxy);
+    let mut hasher = Sha256::new();
+    hasher.update(state.identity_secret.as_slice());
+    hasher.update(ip.to_string().as_bytes());
+    let client_key: String = hasher.finalize()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    let apex = host.strip_prefix("www.").unwrap_or(&host);
+    if !state.detector_client_limiter.check(&client_key)
+        || !state.detector_host_limiter.check(apex)
+        || !state.detector_global_limiter.check("all")
+    {
+        return Err(ApiError::RateLimited);
+    }
+    let guard = tracking_setup::FetchGuard::for_site(&host);
+    Ok(Json(tracking_setup::detector::scan_url(url, &guard).await))
 }
 
 #[derive(Debug, Default, Deserialize)]

@@ -106,13 +106,41 @@ The check never becomes a general-purpose fetcher:
   cookies or credentials are sent. Partial or oversized responses produce an inconclusive
   warning, not a missing-script or key failure. Inspect the full response in browser DevTools.
 
+## Free tracker detector (public)
+
+`/tools/tracker-check` is a no-account diagnostic for any website. It reports which analytics,
+tag-manager, product-analytics, session-replay and advertising vendors a page loads, installation
+findings, the check's limits, and a setup call to action (create a site; or, when Slimlytics is
+already installed, open the full installation check above).
+
+* **Browser-local first.** Pasting the page source runs the detector in the browser
+  (`frontend/src/lib/tracker-detector.ts`); nothing is uploaded.
+* **Server fallback.** `POST /api/tools/tracker-check` with `{"url": "example.com/pricing"}`
+  (unauthenticated). The URL is upgraded to HTTPS and its query string and fragment are dropped.
+  It reuses the destination guard above with the submitted host as the "site": public addresses
+  only, port 443, no credentials, at most 3 redirects to the same host or its `www.`/apex twin,
+  1 MiB and 10 s caps. IP literals and single-label hosts are rejected with 400.
+* **Rate limits:** 5 checks per client per minute (keyed by a keyed SHA-256 of the client IP,
+  in memory only), 10 per destination per minute, 120 overall; 429 beyond that.
+* **Nothing stored.** The body is scanned in memory and dropped. Responses contain only vendor
+  ids, the built-in signature that matched (never page text) and loader counts.
+
+Findings: `detected`, `noTracker`, `slimlytics`, `multipleAnalytics`, `duplicateTag`, `retiredVendor`
+(Universal Analytics), `tagManager`, `consent` (vendors that typically set cookies/IDs), and on
+the server `page` (fetch refused/failed) or `truncated`. Signatures live in
+`backend/src/tracker_signatures.json`; `frontend/src/lib/tracker-signatures.json` must be an
+identical copy (enforced by `tests/tracker-detector.test.ts`). Detection is static: tags
+injected at runtime and self-hosted or renamed trackers can be missed.
+
 ## Testing
 
 ```sh
 cd backend
 cargo test --lib tracking_setup              # cadence, page diagnosis, guard + local redirect server
 TEST_DATABASE_URL=postgres://… cargo test --test tracking_health -- --ignored   # HTTP, permissions, rate limit
-cd ../frontend && npm test -- --run tests/tracking-health.test.ts
+cargo test --lib detector                    # vendor detection, URL rules, guarded scan + local redirect server
+cargo test --test tracker_detector           # public endpoint: refusals, rate limits (no DB needed)
+cd ../frontend && npm test -- --run tests/tracking-health.test.ts tests/tracker-detector.test.ts
 ```
 
 The DB tests generate their passwords and signing secrets at runtime and only need a disposable

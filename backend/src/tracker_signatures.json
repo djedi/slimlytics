@@ -1,0 +1,23 @@
+[
+  {"id":"slimlytics","name":"Slimlytics","category":"analytics","cookieless":true,"patterns":["slimlytics.init(","data-write-key=","/api/collect/"],"loaders":["data-write-key=","slimlytics.init("]},
+  {"id":"ga4","name":"Google Analytics 4","category":"analytics","cookieless":false,"patterns":["googletagmanager.com/gtag/js?id=g-","gtag('config','g-","gtag(\"config\",\"g-","gtag('config', 'g-","gtag(\"config\", \"g-"],"loaders":["googletagmanager.com/gtag/js?id=g-"]},
+  {"id":"googleAds","name":"Google Ads","category":"advertising","cookieless":false,"patterns":["googletagmanager.com/gtag/js?id=aw-","gtag('config','aw-","gtag(\"config\",\"aw-","gtag('config', 'aw-","gtag(\"config\", \"aw-"],"loaders":["googletagmanager.com/gtag/js?id=aw-"]},
+  {"id":"universalAnalytics","name":"Universal Analytics (retired)","category":"analytics","cookieless":false,"patterns":["google-analytics.com/analytics.js","google-analytics.com/ga.js"],"loaders":["google-analytics.com/analytics.js","google-analytics.com/ga.js"]},
+  {"id":"gtm","name":"Google Tag Manager","category":"tagManager","cookieless":true,"patterns":["googletagmanager.com/gtm.js","googletagmanager.com/ns.html"],"loaders":["googletagmanager.com/gtm.js"]},
+  {"id":"plausible","name":"Plausible","category":"analytics","cookieless":true,"patterns":["plausible.io/js/"],"loaders":["plausible.io/js/"]},
+  {"id":"fathom","name":"Fathom","category":"analytics","cookieless":true,"patterns":["cdn.usefathom.com"],"loaders":["cdn.usefathom.com/script.js"]},
+  {"id":"simpleAnalytics","name":"Simple Analytics","category":"analytics","cookieless":true,"patterns":["scripts.simpleanalyticscdn.com"],"loaders":["scripts.simpleanalyticscdn.com/latest.js"]},
+  {"id":"umami","name":"Umami","category":"analytics","cookieless":true,"patterns":["data-website-id=","umami.is/script.js","cloud.umami.is"],"loaders":["data-website-id="]},
+  {"id":"matomo","name":"Matomo","category":"analytics","cookieless":false,"patterns":["matomo.js","piwik.js","_paq.push("],"loaders":["matomo.js","piwik.js"]},
+  {"id":"cloudflare","name":"Cloudflare Web Analytics","category":"analytics","cookieless":true,"patterns":["static.cloudflareinsights.com/beacon.min.js"],"loaders":["static.cloudflareinsights.com/beacon.min.js"]},
+  {"id":"posthog","name":"PostHog","category":"productAnalytics","cookieless":false,"patterns":["posthog.init(","i.posthog.com","posthog.com/static/array.js"],"loaders":["posthog.init("]},
+  {"id":"mixpanel","name":"Mixpanel","category":"productAnalytics","cookieless":false,"patterns":["cdn.mxpnl.com","mixpanel.init("],"loaders":["mixpanel.init("]},
+  {"id":"amplitude","name":"Amplitude","category":"productAnalytics","cookieless":false,"patterns":["cdn.amplitude.com/","amplitude.getinstance().init(","amplitude.init("],"loaders":["cdn.amplitude.com/libs/analytics-browser-","cdn.amplitude.com/libs/amplitude-","cdn.amplitude.com/script/"]},
+  {"id":"segment","name":"Segment","category":"productAnalytics","cookieless":false,"patterns":["cdn.segment.com/analytics.js","analytics.load("],"loaders":["analytics.load("]},
+  {"id":"heap","name":"Heap","category":"productAnalytics","cookieless":false,"patterns":["cdn.heapanalytics.com","heap.load("],"loaders":["heap.load("]},
+  {"id":"hotjar","name":"Hotjar","category":"sessionReplay","cookieless":false,"patterns":["static.hotjar.com","hotjar.com/c/hotjar-"],"loaders":["static.hotjar.com"]},
+  {"id":"clarity","name":"Microsoft Clarity","category":"sessionReplay","cookieless":false,"patterns":["clarity.ms/tag/","www.clarity.ms"],"loaders":["clarity.ms/tag/"]},
+  {"id":"metaPixel","name":"Meta Pixel","category":"advertising","cookieless":false,"patterns":["connect.facebook.net/en_us/fbevents.js","fbq('init'","fbq(\"init\""],"loaders":["fbevents.js"]},
+  {"id":"linkedinInsight","name":"LinkedIn Insight Tag","category":"advertising","cookieless":false,"patterns":["snap.licdn.com/li.lms-analytics","_linkedin_partner_id"],"loaders":["snap.licdn.com/li.lms-analytics"]},
+  {"id":"tiktokPixel","name":"TikTok Pixel","category":"advertising","cookieless":false,"patterns":["analytics.tiktok.com/i18n/pixel"],"loaders":["analytics.tiktok.com/i18n/pixel"]}
+]
