@@ -70,6 +70,13 @@ A site has a display name, canonical URL, timezone, allowed origins, retention p
 
 `GET /api/sites` and `GET /api/sites/{siteId}` include the secret `serverWriteKey` and `proxyKey` only when the caller is an owner or admin of that site and, for API tokens, the token has `sites:write`. Every response includes `serverWriteKeyHint` and `proxyKeyHint` (the last four characters) and `canManageKeys` (whether the keys were included). Viewers and read-only tokens still get the public browser `writeKey`. Owners and admins can always fetch the keys with `POST /api/sites/{siteId}/keys`. Create and update responses still return the full site to the owners and admins who make them. `ensure` follows the read rule: when it reuses a site the caller only views, the site comes back with the hints and without the secret keys.
 
+## Read-only share links
+
+Owners and admins publish revocable public stats pages, client links and embedded charts. Each link has chosen aggregate metrics, a fixed trailing range, and an optional password and expiry. See [SHARING.md](SHARING.md).
+
+- `GET|POST /api/sites/{siteId}/shares`, `PATCH /api/sites/{siteId}/shares/{shareId}`, `POST /api/sites/{siteId}/shares/{shareId}/revoke`
+- `GET /api/shared/{token}` and `POST /api/shared/{token}/unlock`: anonymous, aggregates only, `Cache-Control: no-store`
+
 ## Portfolio: pinned sites and groups
 
 Each user organizes the All sites view for themselves; pins and groups are never visible to other members of a site. See [PORTFOLIO.md](PORTFOLIO.md) for dashboard usage.

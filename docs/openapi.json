@@ -75,6 +75,115 @@
     }
   ],
   "paths": {
+    "/api/sites/{siteId}/shares": {
+      "get": {
+        "tags": ["Sites"],
+        "summary": "List a site's read-only share links (owners and admins; tokens are never returned)",
+        "operationId": "listShareLinks",
+        "parameters": [{"name": "siteId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "200": {"description": "Share links with status active, expired or revoked", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      },
+      "post": {
+        "tags": ["Sites"],
+        "summary": "Publish a public stats page, client link or embedded chart; the token is returned once",
+        "operationId": "createShareLink",
+        "parameters": [{"name": "siteId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "requestBody": {
+          "required": true,
+          "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "required": ["kind", "metrics", "rangeDays"], "properties": {
+            "kind": {"type": "string", "enum": ["public", "client", "embed"]},
+            "label": {"type": "string", "maxLength": 80},
+            "metrics": {"type": "array", "minItems": 1, "items": {"type": "string", "enum": ["visitors", "pageViews", "sessions", "bounceRate", "avgDuration", "trend", "pages", "referrers", "countries", "devices", "campaigns"]}},
+            "rangeDays": {"type": "integer", "minimum": 1, "maximum": 365},
+            "password": {"type": "string", "minLength": 8, "maxLength": 200},
+            "expiresAt": {"type": "string", "format": "date-time"},
+            "attribution": {"type": "boolean", "default": true}
+          }}}}
+        },
+        "responses": {
+          "201": {"description": "The link, including its token (shown only here)", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/sites/{siteId}/shares/{shareId}": {
+      "patch": {
+        "tags": ["Sites"],
+        "summary": "Change a share link's label, metrics, range, password, expiry or attribution (null clears password/expiry)",
+        "operationId": "updateShareLink",
+        "parameters": [
+          {"name": "siteId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+          {"name": "shareId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object"}}}},
+        "responses": {
+          "200": {"description": "The updated link", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/sites/{siteId}/shares/{shareId}/revoke": {
+      "post": {
+        "tags": ["Sites"],
+        "summary": "Permanently revoke a share link; it stops working immediately",
+        "operationId": "revokeShareLink",
+        "parameters": [
+          {"name": "siteId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+          {"name": "shareId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "responses": {
+          "200": {"description": "The revoked link", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/shared/{token}": {
+      "get": {
+        "tags": ["Sites"],
+        "summary": "Anonymous read of a share link: {locked:true} until unlocked, else the chosen aggregates",
+        "operationId": "viewSharedDashboard",
+        "security": [],
+        "parameters": [
+          {"name": "token", "in": "path", "required": true, "schema": {"type": "string"}},
+          {"name": "x-share-access", "in": "header", "required": false, "schema": {"type": "string"}, "description": "accessToken from the unlock endpoint, for password-protected links"}
+        ],
+        "responses": {
+          "200": {"description": "The shared view (Cache-Control: no-store)", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "429": {"description": "Too many requests for this link"}
+        }
+      }
+    },
+    "/api/shared/{token}/unlock": {
+      "post": {
+        "tags": ["Sites"],
+        "summary": "Exchange a share link's password for a 12-hour access token",
+        "operationId": "unlockSharedDashboard",
+        "security": [],
+        "parameters": [{"name": "token", "in": "path", "required": true, "schema": {"type": "string"}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["password"], "properties": {"password": {"type": "string"}}}}}},
+        "responses": {
+          "200": {"description": "accessToken and expiresAt", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "429": {"description": "Too many attempts for this link"}
+        }
+      }
+    },
     "/api/sites/{siteId}/alerts": {
       "get": {
         "tags": ["Sites"],

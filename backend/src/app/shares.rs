@@ -1,0 +1,500 @@
+//! Revocable read-only share links (#147). Owners and admins publish a fixed selection of
+//! aggregate metrics for a fixed trailing date range as a public stats page, a client link or an
+//! embedded chart, optionally behind a password and/or an expiry. Anonymous readers resolve the
+//! link by token on every request, so revocation, expiry and edits apply at once; computed
+//! payloads are cached per link (never per site). Pure rules live in `crate::shares`.
+use super::*;
+use crate::shares::{
+    clean_label, clean_metrics, generate_token, hash_token, issue_unlock, public_payload,
+    share_range, token_hint, token_shape_ok, validate_expiry, validate_kind, validate_password,
+    validate_range_days, verify_unlock, CACHE_SECONDS, REPORTS, REPORT_ROWS, UNLOCK_TTL_SECONDS,
+};
+use axum::http::HeaderName;
+use serde::Deserializer;
+
+const MAX_ACTIVE_LINKS: i64 = 50;
+const ACCESS_HEADER: &str = "x-share-access";
+
+pub(super) fn routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/api/sites/{site_id}/shares",
+            get(list_links).post(create_link),
+        )
+        .route(
+            "/api/sites/{site_id}/shares/{share_id}",
+            axum::routing::patch(update_link),
+        )
+        .route(
+            "/api/sites/{site_id}/shares/{share_id}/revoke",
+            post(revoke_link),
+        )
+        .route("/api/shared/{token}", get(view_shared))
+        .route("/api/shared/{token}/unlock", post(unlock_shared))
+}
+
+/// `Some(None)` when the field is JSON `null` (clear it), `None` when it is absent (keep it).
+fn nullable<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<T>>, D::Error> {
+    Option::<T>::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CreateInput {
+    kind: String,
+    label: Option<String>,
+    metrics: Vec<String>,
+    range_days: i32,
+    password: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
+    attribution: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateInput {
+    label: Option<String>,
+    metrics: Option<Vec<String>>,
+    range_days: Option<i32>,
+    #[serde(default, deserialize_with = "nullable")]
+    password: Option<Option<String>>,
+    #[serde(default, deserialize_with = "nullable")]
+    expires_at: Option<Option<DateTime<Utc>>>,
+    attribution: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct UnlockInput {
+    password: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct LinkRow {
+    id: Uuid,
+    site_id: Uuid,
+    kind: String,
+    label: String,
+    token_hint: String,
+    metrics: Vec<String>,
+    range_days: i32,
+    password_hash: Option<String>,
+    expires_at: Option<DateTime<Utc>>,
+    attribution: bool,
+    revoked_at: Option<DateTime<Utc>>,
+    last_viewed_at: Option<DateTime<Utc>>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    #[sqlx(default)]
+    excluded_paths: Vec<String>,
+}
+
+const LINK_COLUMNS: &str = "id,site_id,kind,label,token_hint,metrics,range_days,password_hash,\
+     expires_at,attribution,revoked_at,last_viewed_at,created_at,updated_at";
+
+impl LinkRow {
+    fn status(&self, now: DateTime<Utc>) -> &'static str {
+        if self.revoked_at.is_some() {
+            "revoked"
+        } else if self.expires_at.is_some_and(|at| at <= now) {
+            "expired"
+        } else {
+            "active"
+        }
+    }
+
+    /// The owner's view of a link. The token is never stored, so it never appears here.
+    fn owner_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            "label": self.label,
+            "tokenHint": self.token_hint,
+            "metrics": self.metrics,
+            "rangeDays": self.range_days,
+            "hasPassword": self.password_hash.is_some(),
+            "expiresAt": self.expires_at,
+            "attribution": self.attribution,
+            "status": self.status(Utc::now()),
+            "revokedAt": self.revoked_at,
+            "lastViewedAt": self.last_viewed_at,
+            "createdAt": self.created_at,
+        })
+    }
+}
+
+/// Only owners and admins publish site data; viewers get 403 and non-members 404.
+async fn require_manager(pool: &PgPool, user: Uuid, site: Uuid) -> Result<(), ApiError> {
+    if role_manages_site(&site_role(pool, user, site).await?) {
+        Ok(())
+    } else {
+        Err(ApiError::Forbidden)
+    }
+}
+
+async fn fetch_link(pool: &PgPool, site: Uuid, id: Uuid) -> Result<LinkRow, ApiError> {
+    sqlx::query_as(&format!(
+        "SELECT {LINK_COLUMNS} FROM share_links WHERE id=$1 AND site_id=$2"
+    ))
+    .bind(id)
+    .bind(site)
+    .fetch_optional(pool)
+    .await?
+    .ok_or(ApiError::NotFound)
+}
+
+fn bad(message: String) -> ApiError {
+    ApiError::BadRequest(message)
+}
+
+async fn hash_password(password: String) -> Result<String, ApiError> {
+    validate_password(&password).map_err(bad)?;
+    hash_password_async(password)
+        .await
+        .map_err(|_| ApiError::Internal)
+}
+
+async fn list_links(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(site): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    require_manager(&state.pool, caller.user_id, site).await?;
+    let rows: Vec<LinkRow> = sqlx::query_as(&format!(
+        "SELECT {LINK_COLUMNS} FROM share_links WHERE site_id=$1 ORDER BY created_at DESC, id"
+    ))
+    .bind(site)
+    .fetch_all(&state.pool)
+    .await?;
+    Ok(Json(json!({
+        "shares": rows.iter().map(LinkRow::owner_json).collect::<Vec<_>>(),
+        "limit": MAX_ACTIVE_LINKS,
+    })))
+}
+
+async fn create_link(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(site): Path<Uuid>,
+    Json(input): Json<CreateInput>,
+) -> Result<(StatusCode, Json<Value>), ApiError> {
+    require_manager(&state.pool, caller.user_id, site).await?;
+    let kind = validate_kind(&input.kind).map_err(bad)?;
+    let label = clean_label(input.label.as_deref(), &kind).map_err(bad)?;
+    let metrics = clean_metrics(&input.metrics).map_err(bad)?;
+    let range_days = validate_range_days(input.range_days).map_err(bad)?;
+    let expires_at = validate_expiry(input.expires_at, Utc::now()).map_err(bad)?;
+    let password_hash = match input.password {
+        Some(password) => Some(hash_password(password).await?),
+        None => None,
+    };
+    let token = generate_token();
+    let mut tx = state.pool.begin().await?;
+    // Serialize the per-site quota check against concurrent creates.
+    sqlx::query("SELECT id FROM sites WHERE id=$1 FOR NO KEY UPDATE")
+        .bind(site)
+        .execute(&mut *tx)
+        .await?;
+    let active: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM share_links WHERE site_id=$1 AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > now())",
+    )
+    .bind(site)
+    .fetch_one(&mut *tx)
+    .await?;
+    if active >= MAX_ACTIVE_LINKS {
+        return Err(bad(format!(
+            "at most {MAX_ACTIVE_LINKS} active share links per site"
+        )));
+    }
+    let row: LinkRow = sqlx::query_as(&format!(
+        "INSERT INTO share_links(site_id,created_by,kind,label,token_hash,token_hint,metrics,
+           range_days,password_hash,expires_at,attribution)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING {LINK_COLUMNS}"
+    ))
+    .bind(site)
+    .bind(caller.user_id)
+    .bind(&kind)
+    .bind(&label)
+    .bind(hash_token(&token))
+    .bind(token_hint(&token))
+    .bind(&metrics)
+    .bind(range_days)
+    .bind(&password_hash)
+    .bind(expires_at)
+    .bind(input.attribution.unwrap_or(true))
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    let mut body = row.owner_json();
+    // Shown exactly once; only the hash is kept.
+    body["token"] = json!(token);
+    Ok((StatusCode::CREATED, Json(body)))
+}
+
+async fn update_link(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((site, id)): Path<(Uuid, Uuid)>,
+    Json(input): Json<UpdateInput>,
+) -> Result<Json<Value>, ApiError> {
+    require_manager(&state.pool, caller.user_id, site).await?;
+    let current = fetch_link(&state.pool, site, id).await?;
+    if current.status(Utc::now()) != "active" {
+        return Err(bad("an inactive link cannot be changed".into()));
+    }
+    let label = match input.label.as_deref() {
+        Some(label) => clean_label(Some(label), &current.kind).map_err(bad)?,
+        None => current.label.clone(),
+    };
+    let metrics = match &input.metrics {
+        Some(metrics) => clean_metrics(metrics).map_err(bad)?,
+        None => current.metrics.clone(),
+    };
+    let range_days = match input.range_days {
+        Some(days) => validate_range_days(days).map_err(bad)?,
+        None => current.range_days,
+    };
+    let expires_at = match input.expires_at {
+        Some(at) => validate_expiry(at, Utc::now()).map_err(bad)?,
+        None => current.expires_at,
+    };
+    let password_hash = match input.password {
+        Some(Some(password)) => Some(hash_password(password).await?),
+        Some(None) => None,
+        None => current.password_hash.clone(),
+    };
+    // updated_at is part of the cache key, so the next view recomputes with the new settings.
+    let row: LinkRow = sqlx::query_as(&format!(
+        "UPDATE share_links SET label=$3,metrics=$4,range_days=$5,expires_at=$6,password_hash=$7,
+           attribution=$8,updated_at=clock_timestamp()
+         WHERE id=$1 AND site_id=$2 AND revoked_at IS NULL AND updated_at=$9
+           AND (expires_at IS NULL OR expires_at > clock_timestamp()) RETURNING {LINK_COLUMNS}"
+    ))
+    .bind(id)
+    .bind(site)
+    .bind(&label)
+    .bind(&metrics)
+    .bind(range_days)
+    .bind(expires_at)
+    .bind(&password_hash)
+    .bind(input.attribution.unwrap_or(current.attribution))
+    .bind(current.updated_at)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or_else(|| bad("link changed or expired; reload before editing".into()))?;
+    forget(&state, id);
+    Ok(Json(row.owner_json()))
+}
+
+/// Permanent and idempotent: a revoked link never works again; publish a new one instead.
+async fn revoke_link(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((site, id)): Path<(Uuid, Uuid)>,
+) -> Result<Json<Value>, ApiError> {
+    require_manager(&state.pool, caller.user_id, site).await?;
+    let row: LinkRow = sqlx::query_as(&format!(
+        "UPDATE share_links SET revoked_at=COALESCE(revoked_at,now()),updated_at=clock_timestamp()
+         WHERE id=$1 AND site_id=$2 RETURNING {LINK_COLUMNS}"
+    ))
+    .bind(id)
+    .bind(site)
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    forget(&state, id);
+    Ok(Json(row.owner_json()))
+}
+
+fn forget(state: &AppState, id: Uuid) {
+    state.share_cache.retain(|(link, _), _| *link != id);
+}
+
+/// Resolves a token to a live link. Unknown, malformed, revoked and expired tokens are all a
+/// plain 404 so a reader learns nothing about which links exist.
+async fn live_link(state: &AppState, token: &str) -> Result<LinkRow, ApiError> {
+    if !token_shape_ok(token) {
+        return Err(ApiError::NotFound);
+    }
+    sqlx::query_as(&format!(
+        "SELECT {LINK_COLUMNS}, (SELECT excluded_paths FROM sites WHERE id=share_links.site_id) AS excluded_paths
+         FROM share_links WHERE token_hash=$1 AND revoked_at IS NULL
+           AND (expires_at IS NULL OR expires_at > now())"
+    ))
+    .bind(hash_token(token))
+    .fetch_optional(&state.pool)
+    .await?
+    .ok_or(ApiError::NotFound)
+}
+
+fn shared_response(body: Value) -> Response {
+    (
+        [
+            // Never let a browser or shared cache keep a payload past revocation, or hand a
+            // password-protected payload to someone else.
+            (header::CACHE_CONTROL, "no-store"),
+            // The token is in the page URL; never send it onward.
+            (header::REFERRER_POLICY, "no-referrer"),
+            (HeaderName::from_static("x-robots-tag"), "noindex, nofollow"),
+        ],
+        Json(body),
+    )
+        .into_response()
+}
+
+async fn view_shared(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let link = live_link(&state, &token).await?;
+    if !state.limiter.check(&format!("share:{}", link.id)) {
+        return Err(ApiError::RateLimited);
+    }
+    if let Some(hash) = &link.password_hash {
+        let unlocked = headers
+            .get(ACCESS_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|access| {
+                verify_unlock(
+                    state.jwt_secret.as_bytes(),
+                    link.id,
+                    hash,
+                    access,
+                    Utc::now(),
+                )
+            });
+        if !unlocked {
+            // Nothing about the site is revealed before the password is entered.
+            return Ok(shared_response(
+                json!({"locked": true, "kind": link.kind, "attribution": link.attribution}),
+            ));
+        }
+    }
+    let key = (link.id, link.updated_at.timestamp_micros());
+    let now = Instant::now();
+    let ttl = Duration::from_secs(CACHE_SECONDS);
+    let cached = state
+        .share_cache
+        .get(&key)
+        .filter(|entry| now.duration_since(entry.0) < ttl)
+        .map(|entry| entry.1.clone());
+    let mut body = match cached {
+        Some(body) => body,
+        None => {
+            let body = compute(&state, &link).await?;
+            if state.share_cache.len() > 10_000 {
+                state
+                    .share_cache
+                    .retain(|_, (at, _)| now.duration_since(*at) < ttl);
+            }
+            state.share_cache.insert(key, (now, body.clone()));
+            let _ = sqlx::query("UPDATE share_links SET last_viewed_at=now() WHERE id=$1")
+                .bind(link.id)
+                .execute(&state.pool)
+                .await;
+            body
+        }
+    };
+    // Reapply current exclusions even to historical rows on warm cache hits.
+    if let Some(rows) = body
+        .pointer_mut("/data/reports/pages")
+        .and_then(Value::as_array_mut)
+    {
+        rows.retain(|row| {
+            row["value"]
+                .as_str()
+                .is_some_and(|path| !path_excluded(&link.excluded_paths, path))
+        });
+    }
+    Ok(shared_response(body))
+}
+
+/// The link's payload: its own metrics over its own range, through the same queries as the
+/// private dashboard, then reduced to the allowlist in `crate::shares::public_payload`.
+async fn compute(state: &AppState, link: &LinkRow) -> Result<Value, ApiError> {
+    let (name, timezone): (String, String) =
+        sqlx::query_as("SELECT name,timezone FROM sites WHERE id=$1")
+            .bind(link.site_id)
+            .fetch_one(&state.pool)
+            .await?;
+    let zone: chrono_tz::Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
+    let (from, to) = share_range(
+        link.range_days,
+        Utc::now().with_timezone(&zone).date_naive(),
+    );
+    let overview = overview_data(
+        state,
+        link.site_id,
+        &RangeQuery {
+            from,
+            to,
+            compare: Default::default(),
+            traffic: Default::default(),
+        },
+    )
+    .await?;
+    let overview = serde_json::to_value(overview).map_err(|_| ApiError::Internal)?;
+    let mut reports = serde_json::Map::new();
+    for name in REPORTS
+        .iter()
+        .filter(|name| link.metrics.iter().any(|m| m == *name))
+    {
+        let rows = report_rows(
+            state,
+            link.site_id,
+            name,
+            &ReportQuery {
+                focus: None,
+                from,
+                to,
+                limit: Some(REPORT_ROWS),
+                traffic: Default::default(),
+            },
+        )
+        .await?;
+        reports.insert(
+            (*name).to_owned(),
+            serde_json::to_value(rows).map_err(|_| ApiError::Internal)?,
+        );
+    }
+    Ok(json!({
+        "locked": false,
+        "kind": link.kind,
+        "label": link.label,
+        "siteName": name,
+        "attribution": link.attribution,
+        "metrics": link.metrics,
+        "range": {"from": from, "to": to, "days": link.range_days},
+        "data": public_payload(&link.metrics, &overview, &reports),
+    }))
+}
+
+async fn unlock_shared(
+    State(state): State<AppState>,
+    Path(token): Path<String>,
+    Json(input): Json<UnlockInput>,
+) -> Result<Response, ApiError> {
+    let link = live_link(&state, &token).await?;
+    let Some(hash) = link.password_hash.clone() else {
+        return Err(bad("this link has no password".into()));
+    };
+    // Per-link guessing limit, shared with sign-in's budget of attempts per minute.
+    if input.password.len() > 1024 || !state.login_limiter.check(&format!("share:{}", link.id)) {
+        return Err(ApiError::RateLimited);
+    }
+    if !verify_password_async(input.password, hash.clone())
+        .await
+        .unwrap_or(false)
+    {
+        return Err(ApiError::Unauthorized);
+    }
+    let now = Utc::now();
+    let access = issue_unlock(state.jwt_secret.as_bytes(), link.id, &hash, now);
+    Ok(shared_response(json!({
+        "accessToken": access,
+        "expiresAt": now + ChronoDuration::seconds(UNLOCK_TTL_SECONDS),
+    })))
+}

@@ -8,6 +8,7 @@
   let { children } = $props();
   const canonical = $derived(canonicalUrl(page.url.origin, page.url.pathname));
   onMount(() => {
+    if (/^\/(share|embed)\//.test(page.url.pathname)) return;
     const theme = (localStorage.getItem('slimlytics_theme') ?? 'system') as Theme;
     applyTheme(theme);
   });
