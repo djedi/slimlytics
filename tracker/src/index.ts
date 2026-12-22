@@ -314,6 +314,7 @@ export function toCollectInput(event: TrackerEvent) {
   const privacyReduced = event.privacyControl === 'gpc';
   return {
     name: event.type === 'page' ? 'pageview' : event.name,
+    ...(event.name === WEB_VITAL_EVENT ? { eventId: event.id } : {}),
     url: event.url,
     title: privacyReduced ? undefined : event.title,
     referrer,
@@ -715,8 +716,7 @@ export function createTracker(options: TrackerOptions): Tracker {
       const addShift = clsWindow();
       let cls = 0;
       const interactions = new Map<number, number>();
-      let minId = Infinity;
-      let maxId = 0;
+
       // LCP is meaningless for a page that loaded in the background, and final after input.
       let lcpOpen = document.visibilityState !== 'hidden';
       let lcp: number | undefined;
@@ -753,8 +753,7 @@ export function createTracker(options: TrackerOptions): Tracker {
       const onInteraction = (entry: PerformanceEntry & Record<string, unknown>) => {
         const key = Number(entry.interactionId);
         if (!(key > 0)) return;
-        minId = Math.min(minId, key);
-        maxId = Math.max(maxId, key);
+
         if (!interactions.has(key) && interactions.size >= MAX_INTERACTIONS) {
           let fastest = key;
           let shortest = entry.duration;
@@ -779,10 +778,10 @@ export function createTracker(options: TrackerOptions): Tracker {
         discardIfIgnored();
         if (reported) return;
         drains.forEach((drain) => drain());
-        // Older Chromium lacks interactionCount but increments interaction IDs by seven.
-        const total = (performance as Performance & { interactionCount?: number }).interactionCount
-          ?? (maxId ? 1 + Math.round((maxId - minId) / 7) : 0);
-        const inp = computeInp([...interactions.values()], total);
+        // ID gaps cannot reveal fast interactions after the last observed entry.
+        const total = (performance as Performance & { interactionCount?: number }).interactionCount;
+        const inp = total && Number.isSafeInteger(total) && total > 0
+          ? computeInp([...interactions.values()], total) : undefined;
         const values: Array<[WebVitalMetric, number | undefined]> = [
           ['LCP', lcp === undefined ? undefined : Math.round(lcp)],
           ['INP', inp === undefined ? undefined : Math.round(inp)],

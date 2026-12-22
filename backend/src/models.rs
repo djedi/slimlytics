@@ -197,6 +197,7 @@ pub struct ApiTokenCreated {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CollectInput {
+    pub event_id: Option<String>,
     #[serde(default = "pageview")]
     pub name: String,
     pub url: String,

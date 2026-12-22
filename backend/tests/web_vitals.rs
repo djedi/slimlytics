@@ -227,9 +227,11 @@ async fn collected_vitals_are_stored_with_allowlisted_properties() {
     .await
     .unwrap();
     let secret = random_secret();
+    let sample = json!({"name":"web_vital","url":format!("https://{domain}/a"),"trackerVersion":"1.4.0",
+               "eventId":Uuid::new_v4(),"properties":{"metric":"INP","value":184,"target":secret}});
     for body in [
-        json!({"name":"web_vital","url":format!("https://{domain}/a"),"trackerVersion":"1.4.0",
-               "properties":{"metric":"INP","value":184,"target":secret}}),
+        sample.clone(),
+        sample, // Replay after a committed request whose response was lost.
         json!({"name":"web_vital","url":format!("https://{domain}/a"),"properties":{"metric":"FID","value":5}}),
     ] {
         let request = Request::post(format!("/api/collect/{write_key}"))

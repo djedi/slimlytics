@@ -8671,6 +8671,11 @@
               null
             ]
           },
+          "eventId": {
+            "type": "string",
+            "description": "Random identifier per web_vital measurement, reused on retries for site-scoped deduplication.",
+            "maxLength": 128
+          },
           "trackerVersion": {
             "type": [
               "string",

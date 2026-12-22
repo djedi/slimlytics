@@ -63,6 +63,7 @@ beforeEach(() => {
   FakeObserver.instances = [];
   FakeObserver.supportedEntryTypes = ['largest-contentful-paint', 'layout-shift', 'event', 'first-input'];
   vi.stubGlobal('PerformanceObserver', FakeObserver);
+  vi.stubGlobal('performance', { interactionCount: 2 });
   Object.defineProperty(navigator, 'doNotTrack', { value: '0', configurable: true });
   Object.defineProperty(navigator, 'globalPrivacyControl', { value: false, configurable: true });
   setVisibility('visible');
@@ -135,7 +136,9 @@ describe('web vitals collection', () => {
     vi.useFakeTimers();
     try {
       const attempts: string[] = [];
+      const ids: string[] = [];
       vi.stubGlobal('fetch', async (_: string, init: RequestInit) => {
+        ids.push(JSON.parse(String(init.body)).eventId);
         const metric = JSON.parse(String(init.body)).properties.metric;
         attempts.push(metric);
         return { ok: metric === 'LCP' || attempts.length > 5 || (metric === 'INP' && attempts.length > 3), status: 503 };
@@ -146,6 +149,8 @@ describe('web vitals collection', () => {
       hide();
       await vi.advanceTimersByTimeAsync(1000);
       expect(attempts).toEqual(['LCP', 'INP', 'CLS', 'INP', 'CLS', 'CLS']);
+      expect(new Set(ids).size).toBe(3);
+      expect(ids.slice(3)).toEqual([ids[1], ids[2], ids[2]]);
     } finally { vi.useRealTimers(); }
   });
 
@@ -351,7 +356,16 @@ describe('web vitals collection', () => {
     expect(byMetric().INP).toBeUndefined();
   });
 
-  it('keeps late slow interactions and estimates total count from ID gaps', async () => {
+  it('withholds INP without a count because trailing fast interactions are invisible', () => {
+    vi.stubGlobal('performance', {});
+    start({ webVitals: true });
+    emit('event', [{ interactionId: 7, duration: 600 }]);
+    hide();
+    expect(byMetric()).toEqual({ CLS: 0 });
+  });
+
+  it('keeps late slow interactions', async () => {
+    vi.stubGlobal('performance', { interactionCount: 600 });
     start({ webVitals: true });
     emit('event', Array.from({ length: 500 }, (_, i) => ({ interactionId: 7 * (i + 1), duration: 48 })));
     emit('event', Array.from({ length: 20 }, (_, i) => ({ interactionId: 7 * (600 - i), duration: 2000 - i * 8 })));

@@ -36,7 +36,8 @@ the page is first hidden (tab switch, navigation away or close) or on `pagehide`
 | `metric` | `LCP`, `INP` or `CLS` |
 | `value` | LCP and INP in whole milliseconds; CLS unitless, four decimals |
 
-That is everything. The tracker sends no element selectors, attribution details, resource
+Each measurement has a random `eventId` reused only on retries. The collector uses a site-scoped
+hash to count a replay once. The tracker sends no element selectors, attribution details, resource
 URLs or timings. The event's page is the landing URL of the document (path only, no query
 string), and its device class is the same one used for pageviews. The collector treats
 `web_vital` as a reserved name. It drops any other property, along with unknown metrics,
@@ -49,7 +50,7 @@ modified tracker cannot store extra data.
   down. It is not reported for pages loaded in a background tab.
 - **INP**: group `event` entries (16 ms threshold) and `first-input` by `interactionId` and
   skip one slowest interaction per 50 document interactions (≈ p98). We use the browser's
-  `performance.interactionCount` or estimate from ID gaps assuming Chromium's step of seven.
+  `performance.interactionCount` and omit INP when unavailable, since fast interactions can be invisible.
   INP is omitted if there was no interaction or the requested rank wasn't captured.
 - **CLS**: the largest session window of layout shifts not caused by recent input (shifts < 1 s
   apart, window ≤ 5 s). It is reported as `0` when the browser supports layout-shift but nothing
@@ -84,8 +85,8 @@ supports, so unsupported browsers degrade quietly:
 | Browser | LCP | INP | CLS |
 | --- | --- | --- | --- |
 | Chromium (Chrome, Edge, Opera) | ✓ | ✓ | ✓ |
-| Firefox | ✓ | ✓ (recent versions) | — |
-| Safari | ✓ (recent versions) | ✓ (recent versions) | — |
+| Firefox | ✓ | Requires interactionCount and Event Timing | — |
+| Safari | ✓ (recent versions) | Requires interactionCount and Event Timing | — |
 | No `PerformanceObserver` | — | — | — |
 
 Coverage in the dashboard is therefore lower than your sample rate on sites with many Safari
