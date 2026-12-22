@@ -207,6 +207,22 @@ describe('form submissions', () => {
 });
 
 describe('scroll thresholds', () => {
+  it.each(['html', 'body'])('honors ignore on %s without consuming thresholds', async (tag) => {
+    start({ autoEvents: { scroll: true }, scrollThresholds: [50] });
+    const root = document.querySelector(tag)!;
+    root.setAttribute('data-slimlytics-ignore', '');
+    try {
+      setScroll(400, 200, 1000);
+      await drain();
+      expect(named('scroll_depth')).toHaveLength(0);
+    } finally {
+      root.removeAttribute('data-slimlytics-ignore');
+    }
+    setScroll(400, 200, 1000);
+    await drain();
+    expect(named('scroll_depth')).toHaveLength(1);
+  });
+
   it('reports each threshold once per page and resets after SPA navigation', async () => {
     start({ autoEvents: { scroll: true }, scrollThresholds: [50, 100] });
     setScroll(0, 500, 2000);
@@ -312,6 +328,19 @@ describe('404 pages', () => {
 });
 
 describe('video engagement', () => {
+  it('distinguishes streams locally without sending source queries', async () => {
+    start({ autoEvents: { video: true } });
+    const video = element('video');
+    for (const id of ['one', 'two', 'two']) {
+      video.src = `/stream?id=${id}`;
+      video.dispatchEvent(new Event('play'));
+      video.dispatchEvent(new Event('ended'));
+    }
+    await drain();
+    expect(named('video').map(e => e.properties?.action)).toEqual(['play', 'complete', 'play', 'complete']);
+    expect(JSON.stringify(sent)).not.toContain('?id=');
+  });
+
   it('counts a new source on a reused SPA video, but not repeated play', async () => {
     start({ autoEvents: { video: true } });
     const video = element('video', { src: '/one.mp4' });

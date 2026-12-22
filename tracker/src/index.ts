@@ -547,6 +547,7 @@ export function createTracker(options: TrackerOptions): Tracker {
         .filter((n) => Number.isInteger(n) && n > 0 && n <= 100)
         .sort((a, b) => a - b);
       listen(window, 'scroll', () => {
+        if (ignored(document.body ?? document.documentElement)) return;
         const height = document.documentElement.scrollHeight;
         if (!height) return;
         const depth = Math.min(100, ((window.scrollY + window.innerHeight) / height) * 100);
@@ -597,7 +598,8 @@ export function createTracker(options: TrackerOptions): Tracker {
         const video = media.target;
         if (!(video instanceof HTMLVideoElement) || ignored(video)) return;
         let state = videos.get(video);
-        const src = propertyUrl(video.currentSrc || video.getAttribute('src'));
+        // Local identity only: distinct streams may share a sanitized URL. Only details() serializes it.
+        const src = video.currentSrc || video.src;
         if (!state || state.src !== src) {
           state = { src, played: false, milestones: new Set(), complete: false };
           videos.set(video, state);
