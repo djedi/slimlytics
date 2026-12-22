@@ -309,8 +309,8 @@ async fn update_destination(
     Json(input): Json<DestinationInput>,
 ) -> Result<Response, ApiError> {
     let user = caller.user_id;
-    let (kind, status) = current(&state.pool, user, id).await?;
     require_session(&caller)?;
+    let (kind, status) = current(&state.pool, user, id).await?;
     if status == "revoked" {
         return Ok(conflict(
             "a revoked destination cannot be changed; create a new one",
@@ -406,8 +406,8 @@ async fn test_destination(
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let user = caller.user_id;
-    let (_, status) = current(&state.pool, user, id).await?;
     require_session(&caller)?;
+    let (_, status) = current(&state.pool, user, id).await?;
     if status != "active" {
         return Ok(conflict("enable the destination before sending a test"));
     }
@@ -445,8 +445,8 @@ async fn rotate_secret(
     Path(id): Path<Uuid>,
 ) -> Result<Response, ApiError> {
     let user = caller.user_id;
-    let (kind, status) = current(&state.pool, user, id).await?;
     require_session(&caller)?;
+    let (kind, status) = current(&state.pool, user, id).await?;
     if status == "revoked" {
         return Ok(conflict("a revoked destination cannot be changed"));
     }
@@ -478,8 +478,8 @@ async fn revoke_destination(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Value>, ApiError> {
     let user = caller.user_id;
-    current(&state.pool, user, id).await?;
     require_session(&caller)?;
+    current(&state.pool, user, id).await?;
     let mut tx = state.pool.begin().await?;
     sqlx::query(
         "UPDATE alert_destinations SET status='revoked',secret_ciphertext=NULL,
@@ -501,8 +501,8 @@ async fn delete_destination(
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, ApiError> {
     let user = caller.user_id;
-    current(&state.pool, user, id).await?;
     require_session(&caller)?;
+    current(&state.pool, user, id).await?;
     sqlx::query("DELETE FROM alert_destinations WHERE id=$1 AND user_id=$2")
         .bind(id)
         .bind(user)

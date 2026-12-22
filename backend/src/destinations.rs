@@ -570,6 +570,7 @@ pub async fn fan_out(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Err
          SELECT d.id,n.id,d.user_id,n.payload,$1
          FROM alert_notifications n
          JOIN alert_destinations d ON d.user_id=n.user_id AND d.status='active'
+         JOIN users u ON u.id=d.user_id AND u.disabled_at IS NULL
          JOIN site_memberships m ON m.site_id=n.site_id AND m.user_id=n.user_id
            AND m.role IN ('owner','admin')
          WHERE n.created_at>=d.active_since AND n.created_at>$1-interval '7 days'
@@ -589,7 +590,7 @@ pub async fn fan_out(pool: &PgPool, now: DateTime<Utc>) -> Result<u64, sqlx::Err
 }
 
 type Claim = (Uuid, Uuid, bool, Value, i32);
-type Target = (String, Option<String>, i32);
+type Target = (String, Option<String>, i32, DateTime<Utc>);
 
 /// Fans out new notifications, then delivers due destination deliveries. Each delivery is
 /// claimed with a lease, so concurrent workers never send the same one twice at once and a
@@ -635,9 +636,10 @@ pub async fn deliver_destinations(
         };
         // Re-check the destination and, for real alerts, the user's right to send site data.
         let target: Option<Target> = sqlx::query_as(
-            "SELECT d.kind,d.secret_ciphertext,d.signing_version
+            "SELECT d.kind,d.secret_ciphertext,d.signing_version,d.active_since
              FROM alert_destination_deliveries x
              JOIN alert_destinations d ON d.id=x.destination_id
+             JOIN users u ON u.id=d.user_id AND u.disabled_at IS NULL
              LEFT JOIN alert_notifications n ON n.id=x.notification_id
              WHERE x.id=$1 AND x.locked_until=$2 AND d.status='active'
                AND (x.is_test OR (n.status<>'cancelled' AND n.created_at>=d.active_since
@@ -651,6 +653,7 @@ pub async fn deliver_destinations(
         .bind(lease)
         .fetch_optional(pool)
         .await?;
+        let generation = target.as_ref().map(|t| (t.2, t.3));
         let attempts = attempts + 1;
         let max = if is_test { 1 } else { MAX_ATTEMPTS };
         let (outcome, secrets) = match target {
@@ -661,7 +664,7 @@ pub async fn deliver_destinations(
                 },
                 None,
             ),
-            Some((kind, sealed, version)) => {
+            Some((kind, sealed, version, _)) => {
                 let kind = DestinationKind::parse(&kind).expect("checked kind");
                 match sealed.as_deref().map(|s| open(identity_secret, s)) {
                     Some(Ok(credential)) => {
@@ -690,6 +693,29 @@ pub async fn deliver_destinations(
             Some(credential) => redact(error, &credential.secrets()),
             None => redact(error, &[]),
         };
+        // Never lock across HTTP. Match the account routes' destination-first lock order,
+        // then fence both writes against reclaimed leases and configuration changes.
+        let mut tx = pool.begin().await?;
+        let current: Option<(i32, DateTime<Utc>, String)> = sqlx::query_as(
+            "SELECT signing_version,active_since,status FROM alert_destinations WHERE id=$1 FOR UPDATE",
+        ).bind(destination).fetch_optional(&mut *tx).await?;
+        let owned = sqlx::query("SELECT id FROM alert_destination_deliveries WHERE id=$1 AND status='delivering' AND locked_until=$2 FOR UPDATE")
+            .bind(id).bind(lease).fetch_optional(&mut *tx).await?;
+        if owned.is_none() {
+            tx.rollback().await?;
+            continue;
+        }
+        if generation.is_some_and(|expected| {
+            !current.is_some_and(|(version, since, status)| {
+                status == "active" && (version, since) == expected
+            })
+        }) {
+            sqlx::query("UPDATE alert_destination_deliveries SET status='cancelled',locked_until=NULL,last_error='Destination changed' WHERE id=$1")
+                .bind(id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            summary.cancelled += 1;
+            continue;
+        }
         match outcome {
             Outcome::Delivered => {
                 summary.delivered += 1;
@@ -701,15 +727,16 @@ pub async fn deliver_destinations(
                 .bind(attempts)
                 .bind(now)
                 .bind(lease)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
                 sqlx::query(
-                    "UPDATE alert_destinations SET consecutive_failures=0,last_delivered_at=$2,
+                    "UPDATE alert_destinations SET consecutive_failures=CASE WHEN $3 THEN consecutive_failures ELSE 0 END,last_delivered_at=$2,
                        last_error=NULL WHERE id=$1",
                 )
                 .bind(destination)
                 .bind(now)
-                .execute(pool)
+                .bind(is_test)
+                .execute(&mut *tx)
                 .await?;
             }
             Outcome::Retry { after, error } if attempts < max => {
@@ -723,7 +750,7 @@ pub async fn deliver_destinations(
                 .bind(redacted(&error))
                 .bind(now + after)
                 .bind(lease)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
             }
             // Nothing was sent: the destination was disabled, revoked or lost its permission.
@@ -736,7 +763,7 @@ pub async fn deliver_destinations(
                 .bind(id)
                 .bind(redacted(&error))
                 .bind(lease)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
             }
             other => {
@@ -755,7 +782,7 @@ pub async fn deliver_destinations(
                 .bind(attempts)
                 .bind(&error)
                 .bind(lease)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
                 // A rejected credential, or repeated failures, disable the destination until
                 // its owner fixes and re-enables it. Test deliveries only report.
@@ -773,7 +800,7 @@ pub async fn deliver_destinations(
                 .bind(is_test)
                 .bind(revoked)
                 .bind(MAX_CONSECUTIVE_FAILURES)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
                 sqlx::query(
                     "UPDATE alert_destination_deliveries SET status='cancelled',locked_until=NULL,
@@ -782,10 +809,11 @@ pub async fn deliver_destinations(
                        AND EXISTS (SELECT 1 FROM alert_destinations d WHERE d.id=$1 AND d.status<>'active')",
                 )
                 .bind(destination)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await?;
             }
         }
+        tx.commit().await?;
     }
     Ok(summary)
 }

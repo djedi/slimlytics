@@ -246,6 +246,20 @@ async fn destinations_validate_filter_deliver_retry_and_revoke() {
     let (_, bobs) = call(&router, "GET", base, &bob, None).await;
     assert_eq!(bobs["destinations"], json!([]));
     let hook_id = hook["id"].as_str().unwrap().to_owned();
+    // Even integration tokens must not distinguish owned IDs from missing IDs.
+    let (status, issued) = call(&router,"POST","/api/account/tokens",&alice,Some(json!({"name":"fixture","expiresInDays":1,"scopes":["integrations:read","integrations:write"]}))).await;
+    assert_eq!(status, StatusCode::CREATED);
+    for id in [hook_id.clone(), Uuid::new_v4().to_string()] {
+        let (status, _) = call(
+            &router,
+            "POST",
+            &format!("{base}/{id}/test"),
+            issued["token"].as_str().unwrap(),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
     for (method, path) in [
         ("PATCH", format!("{base}/{hook_id}")),
         ("POST", format!("{base}/{hook_id}/test")),
@@ -660,6 +674,110 @@ async fn destinations_validate_filter_deliver_retry_and_revoke() {
     .await
     .unwrap();
     assert_eq!(fanned, 0);
+
+    // Promote Carol and change her destination while the fixture is handling a real send.
+    sqlx::query("UPDATE site_memberships SET role='admin' WHERE user_id=$1")
+        .bind(carol_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let path = format!("{base}/{}", carols["id"].as_str().unwrap());
+    struct ResumeDuringPost<'a>(&'a Router, &'a str, &'a str);
+    impl Transport for ResumeDuringPost<'_> {
+        async fn post(&self, _: OutboundRequest) -> Result<OutboundResponse, String> {
+            for enabled in [false, true] {
+                assert_eq!(
+                    call(
+                        self.0,
+                        "PATCH",
+                        self.1,
+                        self.2,
+                        Some(json!({"enabled":enabled}))
+                    )
+                    .await
+                    .0,
+                    StatusCode::OK
+                );
+            }
+            reply(404)
+        }
+    }
+    let stale = deliver_destinations(
+        &pool,
+        &identity,
+        &ResumeDuringPost(&router, &path, &carol),
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stale.queued, 1);
+    assert_eq!(stale.failed, 0);
+    sqlx::query("UPDATE alert_destinations SET consecutive_failures=2 WHERE user_id=$1")
+        .bind(carol_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        call(&router, "POST", &format!("{path}/test"), &carol, None)
+            .await
+            .0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(
+        deliver_destinations(&pool, &identity, &transport, Utc::now())
+            .await
+            .unwrap()
+            .delivered,
+        1
+    );
+    transport.take();
+    assert_eq!(
+        sqlx::query_scalar::<_, i32>(
+            "SELECT consecutive_failures FROM alert_destinations WHERE user_id=$1"
+        )
+        .bind(carol_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        2
+    );
+
+    insert_notification(
+        &pool,
+        carol_rule,
+        carol_id,
+        &site,
+        "trafficDrop",
+        "triggered",
+        "Queued",
+    )
+    .await;
+    assert_eq!(
+        slimlytics_backend::destinations::fan_out(&pool, Utc::now())
+            .await
+            .unwrap(),
+        1
+    );
+    sqlx::query("UPDATE users SET disabled_at=now() WHERE id=$1")
+        .bind(carol_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    insert_notification(
+        &pool,
+        carol_rule,
+        carol_id,
+        &site,
+        "trafficDrop",
+        "triggered",
+        "Disabled",
+    )
+    .await;
+    let blocked = deliver_destinations(&pool, &identity, &transport, Utc::now())
+        .await
+        .unwrap();
+    assert_eq!((blocked.queued, blocked.cancelled), (0, 1));
+    assert!(transport.take().is_empty());
 }
 
 fn verify_signature(request: &OutboundRequest, secret: &str) {
