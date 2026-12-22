@@ -24,6 +24,7 @@ pub mod search_console;
 pub mod search_landings;
 pub mod seo_tasks;
 pub mod server_ingest;
+pub mod shares;
 pub mod site_icon;
 pub mod traffic;
 pub mod webhooks;

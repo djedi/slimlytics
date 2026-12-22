@@ -4,6 +4,7 @@ import { EMPTY_PORTFOLIO, type Portfolio, type PortfolioGroup } from './portfoli
 import type { BriefingCadence, BriefingDelivery, BriefingInput, BriefingPreview, BriefingSettings, BriefingSubscription } from './briefings';
 import type { AlertKind, AlertNotification, AlertRule, AlertRuleInput, AlertRuleList, NotificationList } from './alerts';
 import type { AlertDestination, DestinationInput, DestinationList } from './alertDestinations';
+import type { ShareInput, ShareLink, ShareList } from './shares';
 import { EMPTY_ATTENTION, type AttentionDays, type AttentionReport, type AttentionSort } from './attention';
 
 export interface TrendPoint { date: string; visitors: number; pageViews: number }
@@ -685,6 +686,17 @@ export class ApiClient {
   }
   deleteAlertDestination(id: string) {
     return this.request<void>(`/account/alert-destinations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+  /** A site's read-only share links (owners and admins only). Tokens are returned once, on create. */
+  shareLinks(siteId: string) { return this.request<ShareList>(`/sites/${encodeURIComponent(siteId)}/shares`, {}, () => ({ shares: [], limit: 50 })); }
+  createShareLink(siteId: string, input: ShareInput) {
+    return this.request<ShareLink>(`/sites/${encodeURIComponent(siteId)}/shares`, { method: 'POST', body: JSON.stringify(input) });
+  }
+  updateShareLink(siteId: string, id: string, input: Partial<Omit<ShareInput, 'kind' | 'password'>> & { password?: string | null }) {
+    return this.request<ShareLink>(`/sites/${encodeURIComponent(siteId)}/shares/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) });
+  }
+  revokeShareLink(siteId: string, id: string) {
+    return this.request<ShareLink>(`/sites/${encodeURIComponent(siteId)}/shares/${encodeURIComponent(id)}/revoke`, { method: 'POST' });
   }
   /** The caller's daily briefing and weekly report settings and recent deliveries. */
   briefings() {

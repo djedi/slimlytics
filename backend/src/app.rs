@@ -17,6 +17,8 @@ mod mcp_oauth;
 mod portfolio_routes;
 #[path = "app/seo_tasks.rs"]
 mod seo_task_routes;
+#[path = "app/shares.rs"]
+mod share_routes;
 #[path = "tracking_setup.rs"]
 mod tracking_setup;
 use crate::{
@@ -166,6 +168,9 @@ pub struct AppState {
     /// Previous-period distinct visitors per (site, period start, period end). Those periods
     /// have ended, so the all-sites dashboard reuses them instead of rescanning raw events.
     previous_visitors: Arc<DashMap<PreviousPeriodKey, (Instant, i64)>>,
+    /// Share-link payloads keyed by (link id, link updated_at in microseconds), never by site,
+    /// so two links on one site never see each other's metrics and an edit is never stale.
+    share_cache: Arc<share_routes::ShareCache>,
     /// Full git commit id of the running release, reported by `/health` for deployment smoke checks.
     revision: Option<Arc<String>>,
     /// Email briefings (#145): whether an SMTP mailer and an optional AI summarizer are configured.
@@ -197,6 +202,7 @@ impl AppState {
             billing: None,
             http: reqwest::Client::new(),
             previous_visitors: Arc::new(DashMap::new()),
+            share_cache: Arc::default(),
             revision: None,
             briefing_email: None,
             briefing_ai: false,
@@ -576,6 +582,7 @@ pub fn app(state: AppState) -> Router {
         .merge(alert_routes::routes())
         .merge(alert_destination_routes::routes())
         .merge(briefing_routes::routes())
+        .merge(share_routes::routes())
         .route("/health", get(health))
         .route("/ready", get(ready))
         .route("/api/openapi.json", get(openapi_document))
@@ -785,7 +792,16 @@ pub fn app(state: AppState) -> Router {
         .route("/api/ingest", post(server_collect))
         .layer(PropagateRequestIdLayer::x_request_id())
         .layer(SetRequestIdLayer::x_request_id(MakeRequestUuid))
-        .layer(TraceLayer::new_for_http())
+        .layer(
+            TraceLayer::new_for_http().make_span_with(|request: &axum::http::Request<Body>| {
+                // Log route templates, never bearer tokens embedded in share URLs.
+                let route = request
+                    .extensions()
+                    .get::<axum::extract::MatchedPath>()
+                    .map_or("unknown", |path| path.as_str());
+                tracing::debug_span!("request", method = %request.method(), route)
+            }),
+        )
         .with_state(state)
 }
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
@@ -2764,18 +2780,33 @@ async fn bounds(
         date_bounds(from, to, &timezone).map_err(|message| ApiError::BadRequest(message.into()))?;
     Ok((bounds, timezone))
 }
+fn exclusion_patterns(excluded_paths: &[String]) -> Vec<String> {
+    // Only '*' is a wildcard in site rules. Escape PostgreSQL LIKE metacharacters first.
+    excluded_paths
+        .iter()
+        .map(|p| {
+            p.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+                .replace('*', "%")
+        })
+        .collect()
+}
+
 async fn counts(
     pool: &PgPool,
     site: Uuid,
     a: DateTime<Utc>,
     b: DateTime<Utc>,
     view: TrafficView,
+    patterns: &[String],
 ) -> Result<(i64, i64, i64, i64), ApiError> {
-    let sql = view.apply("SELECT count(*) FILTER(WHERE event_name='pageview'),count(DISTINCT visitor_id),count(DISTINCT session_id),count(*) FILTER(WHERE event_name<>'pageview') FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human'");
+    let sql = view.apply("SELECT count(*) FILTER(WHERE event_name='pageview'),count(DISTINCT visitor_id),count(DISTINCT session_id),count(*) FILTER(WHERE event_name<>'pageview') FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND path NOT LIKE ALL($4::text[])");
     Ok(sqlx::query_as(&sql)
         .bind(site)
         .bind(a)
         .bind(b)
+        .bind(patterns)
         .fetch_one(pool)
         .await?)
 }
@@ -2797,6 +2828,16 @@ async fn overview(
     Query(q): Query<RangeQuery>,
 ) -> Result<Json<Overview>, ApiError> {
     require_site(&s.pool, u, site, false).await?;
+    Ok(Json(overview_data(&s, site, &q, &[]).await?))
+}
+/// The overview of a site the caller is already authorized for (a member, or a share link
+/// resolved to its site), so every surface computes it the same way.
+async fn overview_data(
+    s: &AppState,
+    site: Uuid,
+    q: &RangeQuery,
+    patterns: &[String],
+) -> Result<Overview, ApiError> {
     let ((a, b, _), timezone) = bounds(&s.pool, site, q.from, q.to).await?;
     let (pa, pb, _) = compare_bounds(q.from, q.to, &timezone, q.compare, Utc::now())
         .map_err(|message| ApiError::BadRequest(message.into()))?;
@@ -2816,11 +2857,13 @@ async fn overview(
              EXTRACT(EPOCH FROM max(occurred_at)-min(occurred_at)) duration_seconds \
            FROM events \
            WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' \
-           GROUP BY session_id \
+           AND path NOT LIKE ALL($4::text[]) GROUP BY session_id \
          ) sessions WHERE page_views > 0",
     );
     // Daily rollups hold human counts only; other views group raw events by local day.
-    let trend_sql = if view == TrafficView::Human {
+    // Site rollups cannot subtract excluded historical paths.
+    let use_rollups = view == TrafficView::Human && patterns.is_empty();
+    let trend_sql = if use_rollups {
         std::borrow::Cow::Borrowed(
             "SELECT day::date date, \
          COALESCE(r.visitors,live.visitors,0)::bigint visitors, \
@@ -2847,14 +2890,14 @@ async fn overview(
                  count(DISTINCT visitor_id) visitors, \
                  count(*) FILTER(WHERE event_name='pageview') page_views \
                FROM events WHERE site_id=$1 AND occurred_at >= $5 AND occurred_at < $6 \
-                 AND {} GROUP BY 1 \
+                 AND {} AND path NOT LIKE ALL($7::text[]) GROUP BY 1 \
              ) t ON t.local_day=day::date \
              ORDER BY day",
             view.predicate()
         ))
     };
-    let c_fut = counts(&s.pool, site, a, b, view);
-    let old_fut = counts(&s.pool, site, pa, pb, view);
+    let c_fut = counts(&s.pool, site, a, b, view, patterns);
+    let old_fut = counts(&s.pool, site, pa, pb, view, patterns);
     let online_fut = async {
         sqlx::query_scalar::<_, i64>(&current_online_sql)
             .bind(site)
@@ -2867,21 +2910,23 @@ async fn overview(
             .bind(site)
             .bind(a)
             .bind(b)
+            .bind(patterns)
             .fetch_one(&s.pool)
             .await
             .map_err(ApiError::from)
     };
     let trend_fut = async {
-        sqlx::query_as::<_, TrendPoint>(&trend_sql)
+        let mut query = sqlx::query_as::<_, TrendPoint>(&trend_sql)
             .bind(site)
             .bind(q.from)
             .bind(q.to)
             .bind(&timezone)
             .bind(a)
-            .bind(b)
-            .fetch_all(&s.pool)
-            .await
-            .map_err(ApiError::from)
+            .bind(b);
+        if !use_rollups {
+            query = query.bind(patterns);
+        }
+        query.fetch_all(&s.pool).await.map_err(ApiError::from)
     };
     let hourly_fut = async {
         if q.from == q.to {
@@ -2901,7 +2946,7 @@ async fn overview(
         trend_fut,
         hourly_fut
     )?;
-    Ok(Json(Overview {
+    Ok(Overview {
         views: metric(c.0, old.0),
         visitors: metric(c.1, old.1),
         sessions: metric(c.2, old.2),
@@ -2911,7 +2956,7 @@ async fn overview(
         avg_duration_seconds,
         trend,
         hourly,
-    }))
+    })
 }
 /// Visitors and page views per hour of a day, beside the hour starting at the same local
 /// clock time on its comparison day (see `hour_slots`).
@@ -3332,9 +3377,19 @@ async fn report(
     Query(q): Query<ReportQuery>,
 ) -> Result<Json<Vec<ReportRow>>, ApiError> {
     require_site(&s.pool, u, site, false).await?;
+    Ok(Json(report_rows(&s, site, &dimension, &q, &[]).await?))
+}
+/// A dimension report for an already-authorized site (see `overview_data`).
+async fn report_rows(
+    s: &AppState,
+    site: Uuid,
+    dimension: &str,
+    q: &ReportQuery,
+    patterns: &[String],
+) -> Result<Vec<ReportRow>, ApiError> {
     let ((a, b, _), _) = bounds(&s.pool, site, q.from, q.to).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
-    if matches!(dimension.as_str(), "landing-pages" | "exit-pages") {
+    if matches!(dimension, "landing-pages" | "exit-pages") {
         let direction = if dimension == "landing-pages" {
             "ASC"
         } else {
@@ -3350,34 +3405,30 @@ async fn report(
              SELECT path value,count(*)::bigint views,count(DISTINCT visitor_id)::bigint visitors
              FROM ranked WHERE rank=1 GROUP BY path ORDER BY views DESC LIMIT $4"
         );
-        return Ok(Json(
-            sqlx::query_as(&q.traffic.apply(&sql))
-                .bind(site)
-                .bind(a)
-                .bind(b)
-                .bind(limit)
-                .fetch_all(&s.pool)
-                .await?,
-        ));
-    }
-    if dimension == "ai-crawlers" {
-        return Ok(Json(
-            sqlx::query_as(
-                "SELECT COALESCE(automation_name,'unknown') value,count(*)::bigint views,
-                 count(DISTINCT visitor_id)::bigint visitors
-                 FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-                   AND automation_category='ai-crawler'
-                 GROUP BY 1 ORDER BY views DESC LIMIT $4",
-            )
+        return Ok(sqlx::query_as(&q.traffic.apply(&sql))
             .bind(site)
             .bind(a)
             .bind(b)
             .bind(limit)
             .fetch_all(&s.pool)
-            .await?,
-        ));
+            .await?);
     }
-    let column = match dimension.as_str() {
+    if dimension == "ai-crawlers" {
+        return Ok(sqlx::query_as(
+            "SELECT COALESCE(automation_name,'unknown') value,count(*)::bigint views,
+                 count(DISTINCT visitor_id)::bigint visitors
+                 FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
+                   AND automation_category='ai-crawler'
+                 GROUP BY 1 ORDER BY views DESC LIMIT $4",
+        )
+        .bind(site)
+        .bind(a)
+        .bind(b)
+        .bind(limit)
+        .fetch_all(&s.pool)
+        .await?);
+    }
+    let column = match dimension {
         "pages" => "path",
         "referrers" => REFERRER_SQL,
         "countries" => "COALESCE(country_code, 'unknown')",
@@ -3407,7 +3458,7 @@ async fn report(
     // $5: the site's internal referrer hosts, which referrer and source rows group as (internal).
     let channel = crate::report_query::CHANNEL_SQL;
     let (predicate, value) = match (
-        dimension.as_str(),
+        dimension,
         q.focus.as_deref().and_then(|s| s.split_once(':')),
     ) {
         (_, None) if q.focus.is_none() => ("$6::text IS NULL".to_owned(), None),
@@ -3430,19 +3481,18 @@ async fn report(
         }
         _ => return Err(ApiError::BadRequest("Invalid report focus".into())),
     };
-    let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND event_name='pageview' AND $5::text[] IS NOT NULL {extra_filter} AND ({predicate}) GROUP BY 1 ORDER BY views DESC LIMIT $4");
+    let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND event_name='pageview' AND $5::text[] IS NOT NULL {extra_filter} AND ({predicate}) AND path NOT LIKE ALL($7::text[]) GROUP BY 1 ORDER BY views DESC LIMIT $4");
     let internal = internal_referrer_hosts(&s.pool, site).await?;
-    Ok(Json(
-        sqlx::query_as(&q.traffic.apply(&sql))
-            .bind(site)
-            .bind(a)
-            .bind(b)
-            .bind(limit)
-            .bind(&internal)
-            .bind(value)
-            .fetch_all(&s.pool)
-            .await?,
-    ))
+    Ok(sqlx::query_as(&q.traffic.apply(&sql))
+        .bind(site)
+        .bind(a)
+        .bind(b)
+        .bind(limit)
+        .bind(&internal)
+        .bind(value)
+        .bind(patterns)
+        .fetch_all(&s.pool)
+        .await?)
 }
 
 /// Events in a range that bot heuristics removed from visitor reports, by reason. Served by

@@ -2,12 +2,25 @@
   import '../app.css';
   import { onMount } from 'svelte';
   import { page } from '$app/state';
+  import { beforeNavigate } from '$app/navigation';
   import { canonicalUrl } from '#lib/canonical.ts';
   import { applyTheme, type Theme } from '#lib/ui.ts';
 
   let { children } = $props();
   const canonical = $derived(canonicalUrl(page.url.origin, page.url.pathname));
+  const shared = $derived(isShared(page.route.id));
+  function isShared(id: string | null) {
+    return id === '/share/[token]' || id === '/embed/[token]';
+  }
+  // Cross this boundary in a fresh document, before SPA history observers see the token.
+  beforeNavigate(({ to, willUnload, cancel }) => {
+    if (!willUnload && to && isShared(to.route.id) && !shared) {
+      cancel();
+      window.location.assign(to.url.href);
+    }
+  });
   onMount(() => {
+    if (shared) return;
     const theme = (localStorage.getItem('slimlytics_theme') ?? 'system') as Theme;
     applyTheme(theme);
   });
@@ -20,7 +33,7 @@
   <!-- Social previews need absolute URLs; the origin comes from ORIGIN when server-rendered. -->
   <meta property="og:site_name" content="Slimlytics" />
   <meta property="og:type" content="website" />
-  <meta property="og:url" content={page.url.origin + page.url.pathname} />
+  {#if !shared}<meta property="og:url" content={page.url.origin + page.url.pathname} />{/if}
   <meta property="og:title" content="Slimlytics · Privacy-first web analytics" />
   <meta
     property="og:description"

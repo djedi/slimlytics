@@ -146,6 +146,7 @@
   import SiteIconSettingsCard from '#lib/components/SiteIconSettings.svelte';
   import InternalDomainsSettingsCard from '#lib/components/InternalDomainsSettings.svelte';
   import ExcludedPathsSettingsCard from '#lib/components/ExcludedPathsSettings.svelte';
+  import ShareLinksSettingsCard from '#lib/components/ShareLinksSettings.svelte';
   import SpyView, { type StreamState } from '#lib/components/spy/SpyView.svelte';
   import VisitorDrawer from '#lib/components/spy/VisitorDrawer.svelte';
 
@@ -2274,6 +2275,7 @@
           <SiteIconSettingsCard {site} {apiBase} save={saveSiteIcon} />
           {#key site.id}<InternalDomainsSettingsCard {site} save={saveInternalDomains} />{/key}
           {#key site.id}<ExcludedPathsSettingsCard {site} save={saveExcludedPaths} />{/key}
+          {#key site.id}<ShareLinksSettingsCard siteId={site.id} canManage={site.canManageKeys !== false && !demo} {api} origin={page.url.origin} />{/key}
           {#key site.id}
             {@const checkedSite = site.id}
             <TrackingHealthCard

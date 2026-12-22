@@ -1,6 +1,12 @@
 # Design note: public read-only dashboards (live demo)
 
-Status: **proposal**, not implemented. Written for launch prep (Oct 2026).
+Status: **implemented** as revocable share links (#147). See [SHARING.md](SHARING.md) for usage. This
+note was written for launch prep (Oct 2026) and is kept for its rationale. Differences from Option A:
+
+- Links use unguessable tokens instead of slugs.
+- Owners choose the metrics and a fixed range.
+- Passwords, expiry, client links and embeds are added.
+- The "online now" count is not shared.
 
 ## Why
 

@@ -100,6 +100,16 @@
   <body data-sveltekit-preload-data="hover">
     <div style="display: contents">%sveltekit.body%</div>
     <!-- Slimlytics first-party tracker (dogfood) -->
-    <script async src="/5186630f9a8b.js"></script>
+    <script>
+      // A share URL is a bearer credential, not a page view.
+      let trackPage = false;
+      try { trackPage = !/^\/(share|embed)\//.test(decodeURIComponent(location.pathname)); } catch {}
+      if (trackPage) {
+        const tracker = document.createElement('script');
+        tracker.async = true;
+        tracker.src = '/5186630f9a8b.js';
+        document.head.appendChild(tracker);
+      }
+    </script>
   </body>
 </html>
