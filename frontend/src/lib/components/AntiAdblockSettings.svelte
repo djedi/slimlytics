@@ -2,8 +2,10 @@
   import { untrack } from 'svelte';
   import type { AntiAdblockServer, AntiAdblockSettings, Site } from '#lib/api.ts';
   import {
+    AUTO_EVENT_OPTIONS,
     antiAdblockSnippet,
     proxyConfig,
+    type AutoEventKey,
     proxyTestLinks,
     validAntiAdblockPath,
     type AntiAdblockConfig
@@ -22,6 +24,9 @@
   let status = $state('');
   let error = $state('');
   let copied = $state<'config' | 'snippet' | ''>('');
+  let autoEvents = $state<Record<AutoEventKey, boolean>>(
+    Object.fromEntries(AUTO_EVENT_OPTIONS.map((option) => [option.key, option.defaultOn])) as Record<AutoEventKey, boolean>
+  );
 
   function config(): AntiAdblockConfig { return { serverType, jsPath, beaconPath }; }
   function configurationCode(): string {
@@ -29,7 +34,7 @@
     catch { return 'Enter valid JavaScript and beacon paths to generate your server configuration.'; }
   }
   function snippet(): string {
-    try { return antiAdblockSnippet(jsPath); }
+    try { return antiAdblockSnippet(jsPath, autoEvents); }
     catch { return 'Enter a valid JavaScript path to generate the tracking snippet.'; }
   }
   function testLinks(): { script: string; beacon: string } | undefined {
@@ -102,6 +107,17 @@
   <section class="generated-block">
     <div class="generated-heading"><div><span class="step-badge">3 · Install</span><h3>Add the tracking code</h3></div><button class="secondary" type="button" onclick={() => copy('snippet')}>{copied === 'snippet' ? 'Copied!' : 'Copy tracking code'}</button></div>
     <p class="muted">Paste this before the closing <code>&lt;/head&gt;</code> tag on your website.</p>
+    <fieldset class="auto-events">
+      <legend>Automatic events</legend>
+      <p class="field-help">Each is opt-in and respects consent, Do Not Track and GPC. Form values, page text and query strings are never collected.</p>
+      {#each AUTO_EVENT_OPTIONS as option (option.key)}
+        <label class="auto-event">
+          <input type="checkbox" bind:checked={autoEvents[option.key]} aria-label={option.label} aria-describedby={`auto-event-${option.key}`} />
+          <span>{option.label}</span>
+          <small class="muted" id={`auto-event-${option.key}`}>{option.hint}</small>
+        </label>
+      {/each}
+    </fieldset>
     <pre><code>{snippet()}</code></pre>
   </section>
 
@@ -119,3 +135,12 @@
 
   <p class="privacy-note">This improves request delivery without bypassing consent, Do Not Track, or Global Privacy Control.</p>
 </div>
+
+<style>
+  .auto-events { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px 16px; margin: 14px 0; padding: 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2); }
+  .auto-events legend { font-size: 11px; font-weight: 700; padding: 0 4px; }
+  .auto-events .field-help { grid-column: 1 / -1; }
+  .auto-event { display: grid; grid-template-columns: auto 1fr; gap: 2px 8px; align-items: center; font-size: 12px; font-weight: 600; }
+  .auto-event small { grid-column: 2; font-size: 10px; font-weight: 400; }
+  @media (max-width: 640px) { .auto-events { grid-template-columns: 1fr; } }
+</style>

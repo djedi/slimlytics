@@ -2423,7 +2423,8 @@ async fn collect(
     let properties = if privacy_mode == "gpc" {
         json!({})
     } else {
-        input.properties
+        // Automatic tracker events keep only their allowlisted, sanitized properties.
+        crate::privacy::sanitize_auto_event_properties(&input.name, input.properties)
     };
     let marketing = marketing_context(&properties);
     let title = if privacy_mode == "gpc" {

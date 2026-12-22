@@ -30,6 +30,29 @@ it('generates the same minimal same-origin script shape as Clicky', () => {
   );
 });
 
+describe('automatic event opt-ins', () => {
+  it('adds only changes from the defaults to the snippet, in a stable order', () => {
+    expect(antiAdblockSnippet(config.jsPath, {})).toBe('<script async src="/456bbb63bb86.js"></script>');
+    expect(antiAdblockSnippet(config.jsPath, { outbound: false, downloads: false })).toBe(
+      '<script async src="/456bbb63bb86.js"></script>'
+    );
+    expect(antiAdblockSnippet(config.jsPath, { video: true, scroll: true, downloads: false, errors: true })).toBe(
+      '<script async src="/456bbb63bb86.js" data-auto-events="scroll,errors,video"></script>'
+    );
+  });
+
+  it('ignores unknown keys so nothing can be injected into the attribute', () => {
+    const hostile = { 'x"><script>': true } as unknown as Parameters<typeof antiAdblockSnippet>[1];
+    expect(antiAdblockSnippet(config.jsPath, hostile)).toBe('<script async src="/456bbb63bb86.js"></script>');
+  });
+
+  it('lets the bootstrap read opt-ins from the installed script tag', () => {
+    const source = trackerBootstrapSource('/* tracker */', site.writeKey, config.beaconPath);
+    expect(source).toContain('autoEventOptionsFromScript(document.currentScript)');
+    expect(source).toContain('dataset.consent');
+  });
+});
+
 describe('proxyConfig', () => {
   it('generates a Caddy configuration for both exact paths', () => {
     const output = proxyConfig(config, site, 'https://slimlytics.com');

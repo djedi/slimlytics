@@ -88,7 +88,7 @@ describe('tracker', () => {
 
   it('tracks SPA navigation, downloads and outbound links without form values', async () => {
     const send = vi.fn().mockResolvedValue(true);
-    const tracker = createTracker({ writeKey: 'wk', transport: send, autoTrack: true, batchInterval: 10_000 });
+    const tracker = createTracker({ writeKey: 'wk', transport: send, autoTrack: true, autoEvents: { outbound: true, downloads: true }, batchInterval: 10_000 });
     // Auto-track flushes the first pageview immediately.
     await tick();
     expect(send).toHaveBeenCalled();
@@ -193,7 +193,7 @@ describe('default transport', () => {
     try {
       const mapped = toCollectInput({ id: 'event-3', type: 'page', timestamp: '2026-07-29T00:00:00Z', url: 'https://example.com/' });
       expect(mapped.webdriver).toBe(true);
-      expect(mapped.trackerVersion).toBe('1.2.0');
+      expect(mapped.trackerVersion).toBe('1.3.0');
     } finally {
       Object.defineProperty(navigator, 'webdriver', { value: false, configurable: true });
     }
@@ -320,6 +320,19 @@ describe('ignore my visits', () => {
     const pages = send.mock.calls.flatMap(([, payload]) => payload.events).filter((item) => item.type === 'page');
     expect(pages).toHaveLength(1);
     tracker.destroy();
+  });
+
+  it('never retries via a beacon that can expose the full first-party Referer', async () => {
+    history.replaceState({}, '', '/start?token=private');
+    const beacon = vi.fn().mockReturnValue(true);
+    Object.defineProperty(navigator, 'sendBeacon', { value: beacon, configurable: true });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const tracker = createTracker({ writeKey: 'key', autoTrack: false, endpoint: '/collect' });
+    tracker.page();
+    await tracker.flush();
+    tracker.destroy();
+    expect(fetchSpy.mock.calls[0][1]?.referrerPolicy).toBe('origin');
+    expect(beacon).not.toHaveBeenCalled();
   });
 
   it('does not fall back to sendBeacon after opting out mid-fetch', async () => {
