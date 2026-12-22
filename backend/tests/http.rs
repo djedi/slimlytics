@@ -69,6 +69,22 @@ async fn protected_routes_require_bearer_token() {
 }
 
 #[tokio::test]
+async fn web_vitals_report_requires_bearer_token() {
+    let site = uuid::Uuid::new_v4();
+    let response = app(state())
+        .oneshot(
+            Request::get(format!(
+                "/api/sites/{site}/web-vitals?from=2026-12-01&to=2026-12-07"
+            ))
+            .body(Body::empty())
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 401);
+}
+
+#[tokio::test]
 async fn neutral_collection_alias_is_routed() {
     let response = app(state())
         .oneshot(
@@ -175,6 +191,7 @@ async fn openapi_document_covers_every_public_backend_route() {
         ("/api/account/integrations/porkbun", "get"),
         ("/api/account/integrations/porkbun", "put"),
         ("/api/account/integrations/porkbun", "delete"),
+        ("/api/sites/{siteId}/web-vitals", "get"),
         ("/api/sites/{siteId}/alerts", "get"),
         ("/api/sites/{siteId}/alerts/{kind}", "put"),
         ("/api/account/notifications", "get"),

@@ -38,6 +38,8 @@ enum Field {
     /// Only a known error class, never arbitrary message text.
     Message,
     Int(i64, i64),
+    /// Finite number within the inclusive range, rounded to four decimals.
+    Number(f64, f64),
     Enum(&'static [&'static str]),
 }
 
@@ -69,6 +71,10 @@ fn auto_event_fields(name: &str) -> Option<&'static [(&'static str, Field)]> {
             ("progress", Field::Int(1, 100)),
             ("src", Field::Url),
             ("duration", Field::Int(0, 31_536_000)),
+        ],
+        crate::web_vitals::WEB_VITAL_EVENT => &[
+            ("metric", Field::Enum(&crate::web_vitals::METRICS)),
+            ("value", Field::Number(0.0, 600_000.0)),
         ],
         _ => return None,
     })
@@ -143,6 +149,19 @@ fn clean_field(field: Field, value: &serde_json::Value) -> Option<serde_json::Va
             let number = value.as_i64()?;
             (min..=max).contains(&number).then(|| Value::from(number))
         }
+        Field::Number(min, max) => {
+            let number = value.as_f64().filter(|n| n.is_finite())?;
+            if !(min..=max).contains(&number) {
+                return None;
+            }
+            let rounded = (number * 10_000.0).round() / 10_000.0;
+            // Whole numbers stay integers so stored JSON matches what the tracker sent.
+            Some(if rounded.fract() == 0.0 {
+                Value::from(rounded as i64)
+            } else {
+                Value::from(rounded)
+            })
+        }
         Field::Enum(allowed) => allowed
             .iter()
             .find(|candidate| Some(**candidate) == text)
@@ -167,6 +186,14 @@ pub fn sanitize_auto_event_properties(
             {
                 cleaned.insert((*key).to_owned(), value);
             }
+        }
+    }
+    // A vital is only meaningful as a complete, in-range (metric, value) pair.
+    if name == crate::web_vitals::WEB_VITAL_EVENT {
+        let metric = cleaned.get("metric").and_then(|m| m.as_str());
+        let value = cleaned.get("value").and_then(|v| v.as_f64());
+        if !matches!((metric, value), (Some(m), Some(v)) if crate::web_vitals::valid(m, v)) {
+            cleaned.clear();
         }
     }
     serde_json::Value::Object(cleaned)

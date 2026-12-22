@@ -39,6 +39,61 @@ export interface TrackerOptions {
   autoEvents?: AutoEvents;
   /** Scroll depth percentages (1–100) reported once per page when `autoEvents.scroll` is on. */
   scrollThresholds?: number[];
+  /**
+   * Core Web Vitals (LCP, INP, CLS), disabled until explicitly enabled. `sampleRate` (0–1,
+   * default 1) is the share of page loads that observe and report anything at all.
+   */
+  webVitals?: boolean | { sampleRate?: number };
+}
+
+export type WebVitalMetric = 'LCP' | 'INP' | 'CLS';
+/** Event name used for Core Web Vitals; its properties are only `metric` and `value`. */
+export const WEB_VITAL_EVENT = 'web_vital';
+const MAX_VITAL_MS = 600_000;
+const MAX_INTERACTIONS = 500;
+
+/** Largest layout-shift session window (shifts < 1 s apart, window ≤ 5 s), like CrUX. */
+function clsWindow() {
+  let worst = 0;
+  let current = 0;
+  let first = -Infinity;
+  let last = -Infinity;
+  return (shift: { startTime: number; value: number }) => {
+    if (shift.startTime - last < 1_000 && shift.startTime - first < 5_000) {
+      current += shift.value;
+    } else {
+      current = shift.value;
+      first = shift.startTime;
+    }
+    last = shift.startTime;
+    worst = Math.max(worst, current);
+    return worst;
+  };
+}
+
+export function computeCls(shifts: ReadonlyArray<{ startTime: number; value: number }>): number {
+  const add = clsWindow();
+  return shifts.reduce((_, shift) => add(shift), 0);
+}
+
+/** INP approximation: the worst interaction, skipping one per 50 interactions (≈ p98). */
+export function computeInp(durations: readonly number[]): number | undefined {
+  if (durations.length === 0) return undefined;
+  const sorted = [...durations].sort((a, b) => b - a);
+  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length / 50))];
+}
+
+/** Web vitals options from `data-web-vitals="true"` and `data-web-vitals-sample="0.25"`. */
+export function webVitalsOptionsFromScript(script: HTMLScriptElement | null | undefined): Pick<TrackerOptions, 'webVitals'> {
+  if (script?.dataset.webVitals !== 'true') return {};
+  const rate = Number(script.dataset.webVitalsSample);
+  return { webVitals: { sampleRate: script.dataset.webVitalsSample && rate >= 0 && rate <= 1 ? rate : 1 } };
+}
+
+function vitalsSampled(option: TrackerOptions['webVitals']): boolean {
+  if (!option) return false;
+  const rate = option === true ? 1 : option.sampleRate ?? 1;
+  return Number.isFinite(rate) && rate > 0 && Math.random() < Math.min(1, rate);
 }
 
 export type AutoEventKey = 'outbound' | 'downloads' | 'forms' | 'scroll' | 'cta' | 'errors' | 'notFound' | 'video';
@@ -54,7 +109,7 @@ const FORM_REPEAT_MS = 2_000;
 /** Longest string any automatic event property may carry. */
 const MAX_PROPERTY_LENGTH = 200;
 const safeLabel = (value: string) => /^[a-z0-9_-]{1,80}$/i.test(value) ? value : 'unnamed';
-export const TRACKER_VERSION = '1.3.0';
+export const TRACKER_VERSION = '1.4.0';
 export const IGNORE_STORAGE_KEY = 'slimlytics_ignore';
 const IGNORE_FRAGMENT = /^#slimlytics-ignore(?:=(on|off|true|false))?$/i;
 
@@ -297,6 +352,7 @@ export function createTracker(options: TrackerOptions): Tracker {
   const batchSize = Math.max(1, options.batchSize ?? 10);
   const batchInterval = Math.max(50, options.batchInterval ?? 5_000);
   let consentEpoch = 0;
+  let cancelVitals: (() => void) | undefined;
   let allowed = options.consent !== false && options.consent !== 'denied';
   let destroyed = false;
   let sending: Promise<boolean> | undefined;
@@ -331,6 +387,7 @@ export function createTracker(options: TrackerOptions): Tracker {
   const discardIfIgnored = (force = false) => {
     if (force || isIgnored()) optOutGeneration += 1;
     if (queueGeneration === optOutGeneration) return false;
+    cancelVitals?.();
     queueGeneration = optOutGeneration;
     queue.length = 0;
     queuedIds.clear();
@@ -642,6 +699,84 @@ export function createTracker(options: TrackerOptions): Tracker {
       };
       for (const type of ['play', 'timeupdate', 'ended']) listen(document, type, onMedia);
     }
+
+    // Core Web Vitals: sampled once per tracker, observed passively and reported once, when the
+    // page is first hidden. Values only: no element selectors, URLs or attribution details.
+    if (vitalsSampled(options.webVitals) && typeof PerformanceObserver !== 'undefined' && enabled() && !signals().gpc && !documentIgnored()) {
+      const supported = (PerformanceObserver as { supportedEntryTypes?: readonly string[] }).supportedEntryTypes ?? [];
+      const landing = pageUrl(false);
+      const observers: PerformanceObserver[] = [];
+      const drains: Array<() => void> = [];
+      const addShift = clsWindow();
+      let cls = 0;
+      const interactions = new Map<number, number>();
+      // LCP is meaningless for a page that loaded in the background, and final after input.
+      let lcpOpen = document.visibilityState !== 'hidden';
+      let lcp: number | undefined;
+      let reported = false;
+      const observe = (type: string, handle: (entry: PerformanceEntry & Record<string, unknown>) => void, extra: Record<string, unknown> = {}) => {
+        if (!supported.includes(type)) return false;
+        try {
+          const observer = new PerformanceObserver((list) => {
+            for (const entry of list.getEntries()) handle(entry as PerformanceEntry & Record<string, unknown>);
+          });
+          observer.observe({ type, buffered: true, ...extra } as PerformanceObserverInit);
+          observers.push(observer);
+          drains.push(() => {
+            for (const entry of observer.takeRecords()) handle(entry as PerformanceEntry & Record<string, unknown>);
+          });
+          return true;
+        } catch {
+          /* unsupported options in this browser: skip the metric */
+          return false;
+        }
+      };
+      const stop = () => {
+        reported = true;
+        drains.length = 0;
+        interactions.clear();
+        observers.splice(0).forEach((observer) => observer.disconnect());
+      };
+      cancelVitals = stop;
+      disposers.push(stop);
+      observe('largest-contentful-paint', (entry) => { if (lcpOpen) lcp = entry.startTime; });
+      const clsObserved = observe('layout-shift', (entry) => {
+        if (!entry.hadRecentInput && typeof entry.value === 'number') cls = addShift({ startTime: entry.startTime, value: entry.value });
+      });
+      const onInteraction = (entry: PerformanceEntry & Record<string, unknown>) => {
+        const key = Number(entry.interactionId);
+        if (!(key > 0) || (!interactions.has(key) && interactions.size >= MAX_INTERACTIONS)) return;
+        interactions.set(key, Math.max(interactions.get(key) ?? 0, entry.duration));
+      };
+      observe('event', onInteraction, { durationThreshold: 40 });
+      observe('first-input', onInteraction);
+      const closeLcp = () => {
+        if (lcpOpen) drains.forEach((drain) => drain());
+        lcpOpen = false;
+      };
+      for (const type of ['keydown', 'pointerdown']) listen(window, type, closeLcp);
+
+      const report = () => {
+        discardIfIgnored();
+        if (reported) return;
+        drains.forEach((drain) => drain());
+        const inp = computeInp([...interactions.values()]);
+        const values: Array<[WebVitalMetric, number | undefined]> = [
+          ['LCP', lcp === undefined ? undefined : Math.round(lcp)],
+          ['INP', inp === undefined ? undefined : Math.round(inp)],
+          ['CLS', clsObserved ? Math.round(cls * 10_000) / 10_000 : undefined]
+        ];
+        stop();
+        // GPC strips event properties, so vitals would be empty; ignored documents opt out.
+        if (!landing || signals().gpc || documentIgnored()) return;
+        for (const [metric, value] of values) {
+          if (value === undefined || !Number.isFinite(value) || value < 0 || value > MAX_VITAL_MS) continue;
+          enqueue({ id: id(), type: 'event', ...context(), url: landing, name: WEB_VITAL_EVENT, properties: { metric, value } });
+        }
+      };
+      listen(document, 'visibilitychange', () => { if (document.visibilityState === 'hidden') report(); });
+      listen(window, 'pagehide', () => { report(); void flush(); });
+    }
   }
 
   const onHidden = () => { if (document.visibilityState === 'hidden') void flush(); };
@@ -656,7 +791,7 @@ export function createTracker(options: TrackerOptions): Tracker {
     notFound,
     consent(value) {
       allowed = value === true || value === 'granted';
-      if (!allowed) { consentEpoch += 1; queue.length = 0; queuedIds.clear(); clearTimer(); }
+      if (!allowed) { cancelVitals?.(); consentEpoch += 1; queue.length = 0; queuedIds.clear(); clearTimer(); }
     },
     flush,
     destroy() {
@@ -690,13 +825,14 @@ export function trackerOptionsFromScript(script: HTMLScriptElement | null): Trac
     respectDnt: script.dataset.respectDnt !== 'false',
     gpcMode: script.dataset.gpcMode === 'deny' ? 'deny' : 'reduce',
     consent: script.dataset.consent === 'denied' ? 'denied' : 'granted',
-    ...autoEventOptionsFromScript(script)
+    ...autoEventOptionsFromScript(script),
+    ...webVitalsOptionsFromScript(script)
   };
 }
 
 if (typeof window !== 'undefined') {
   (window as typeof window & { Slimlytics?: unknown }).Slimlytics = {
-    init, page, event, consent, notFound, createTracker, isIgnored, autoEventOptionsFromScript
+    init, page, event, consent, notFound, createTracker, isIgnored, autoEventOptionsFromScript, webVitalsOptionsFromScript
   };
   const options = trackerOptionsFromScript(document.currentScript as HTMLScriptElement | null);
   if (options) init(options);

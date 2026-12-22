@@ -184,6 +184,39 @@
         }
       }
     },
+    "/api/sites/{siteId}/web-vitals": {
+      "get": {
+        "tags": ["Reporting"],
+        "summary": "Core Web Vitals: p75 LCP, INP and CLS with samples and coverage, by device, page and day",
+        "description": "Built from opt-in, sampled `web_vital` tracker events. p75 and rating are null when a metric has fewer than `minSamples` samples. `device` and `path` narrow every section, so `trend` becomes that device's or page's daily trend. See docs/WEB_VITALS.md.",
+        "operationId": "getWebVitals",
+        "parameters": [
+          {"name": "siteId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+          {"name": "from", "in": "query", "required": true, "schema": {"type": "string", "format": "date"}},
+          {"name": "to", "in": "query", "required": true, "schema": {"type": "string", "format": "date"}},
+          {"name": "device", "in": "query", "required": false, "schema": {"type": "string", "enum": ["desktop", "mobile", "tablet", "unknown"]}},
+          {"name": "path", "in": "query", "required": false, "schema": {"type": "string", "pattern": "^/", "maxLength": 1500}}
+        ],
+        "responses": {
+          "200": {"description": "Summaries; each metric is {metric, samples, p75, rating, sufficient}", "content": {"application/json": {"schema": {"type": "object", "required": ["minSamples", "pageViews", "coverage", "metrics", "devices", "pages", "trend"], "properties": {
+            "from": {"type": "string", "format": "date"},
+            "to": {"type": "string", "format": "date"},
+            "device": {"type": ["string", "null"]},
+            "path": {"type": ["string", "null"]},
+            "minSamples": {"type": "integer"},
+            "pageViews": {"type": "integer"},
+            "coverage": {"type": ["number", "null"], "description": "Share of page views with vitals (0-1)"},
+            "metrics": {"type": "array", "items": {"$ref": "#/components/schemas/WebVitalSummary"}},
+            "devices": {"type": "array", "items": {"type": "object", "properties": {"device": {"type": "string"}, "pageViews": {"type": "integer"}, "coverage": {"type": ["number", "null"]}, "metrics": {"type": "array", "items": {"$ref": "#/components/schemas/WebVitalSummary"}}}}},
+            "pages": {"type": "array", "maxItems": 25, "items": {"type": "object", "properties": {"path": {"type": "string"}, "pageViews": {"type": "integer"}, "coverage": {"type": ["number", "null"]}, "metrics": {"type": "array", "items": {"$ref": "#/components/schemas/WebVitalSummary"}}}}},
+            "trend": {"type": "array", "items": {"type": "object", "properties": {"date": {"type": "string", "format": "date"}, "metrics": {"type": "array", "items": {"$ref": "#/components/schemas/WebVitalSummary"}}}}}
+          }}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
     "/api/sites/{siteId}/alerts": {
       "get": {
         "tags": ["Sites"],
@@ -8883,6 +8916,17 @@
               "$ref": "#/components/schemas/HourTotal"
             }
           }
+        }
+      },
+      "WebVitalSummary": {
+        "type": "object",
+        "required": ["metric", "samples", "p75", "rating", "sufficient"],
+        "properties": {
+          "metric": {"type": "string", "enum": ["LCP", "INP", "CLS"]},
+          "samples": {"type": "integer"},
+          "p75": {"type": ["number", "null"], "description": "Milliseconds for LCP and INP; unitless for CLS. Null below minSamples."},
+          "rating": {"type": ["string", "null"], "enum": ["good", "needs-improvement", "poor", null]},
+          "sufficient": {"type": "boolean"}
         }
       },
       "Overview": {

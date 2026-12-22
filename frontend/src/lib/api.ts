@@ -362,6 +362,32 @@ export interface RevenueAttributionReport {
   byCurrency: RevenueCurrencyReport[];
   limits: string[];
 }
+export type WebVitalMetric = 'LCP' | 'INP' | 'CLS';
+export type WebVitalRating = 'good' | 'needs-improvement' | 'poor';
+export interface WebVitalSummary {
+  metric: WebVitalMetric;
+  samples: number;
+  /** Milliseconds for LCP and INP, unitless for CLS; null below `minSamples`. */
+  p75: number | null;
+  rating: WebVitalRating | null;
+  sufficient: boolean;
+}
+export interface WebVitalsBreakdown { pageViews: number; coverage: number | null; metrics: WebVitalSummary[] }
+export interface WebVitalsFilter { device?: string | null; path?: string | null }
+export interface WebVitalsReport {
+  from: string;
+  to: string;
+  device: string | null;
+  path: string | null;
+  minSamples: number;
+  pageViews: number;
+  /** Share (0–1) of page views that reported vitals; null when none did. */
+  coverage: number | null;
+  metrics: WebVitalSummary[];
+  devices: (WebVitalsBreakdown & { device: string })[];
+  pages: (WebVitalsBreakdown & { path: string })[];
+  trend: { date: string; metrics: WebVitalSummary[] }[];
+}
 export interface AiVisibilityReport {
   from: string;
   to: string;
@@ -904,6 +930,11 @@ export class ApiClient {
   seoTask(id: string, taskId: string) { return this.request<SeoTaskDetail>(`/sites/${id}/seo-tasks/${taskId}`); }
   updateSeoTask(id: string, taskId: string, update: { action: SeoTaskAction; days?: number; note?: string }) { return this.request<SeoTask>(`/sites/${id}/seo-tasks/${taskId}`, { method: 'PATCH', body: JSON.stringify(update) }); }
   revenueAttribution(id: string, period: Period = 28) { return this.request<RevenueAttributionReport>(`/sites/${id}/revenue-attribution?${dateQuery(period, this.zone(id))}`); }
+  webVitals(id: string, period: Period = 28, filter: WebVitalsFilter = {}) {
+    const device = filter.device ? `&device=${encodeURIComponent(filter.device)}` : '';
+    const path = filter.path ? `&path=${encodeURIComponent(filter.path)}` : '';
+    return this.request<WebVitalsReport>(`/sites/${id}/web-vitals?${dateQuery(period, this.zone(id))}${device}${path}`);
+  }
   setRevenueAttribution(id: string, enabled: boolean) { return this.request<{ enabled: boolean }>(`/sites/${id}/revenue-attribution`, { method: 'PUT', body: JSON.stringify({ enabled }) }); }
   aiVisibility(id: string, period: Period = 28) { return this.request<AiVisibilityReport>(`/sites/${id}/ai-visibility?${dateQuery(period, this.zone(id))}`); }
   searchLandings(id: string, period: Period = 28) { return this.request<SearchLandingsReport>(`/sites/${id}/reports/search-landings?${dateQuery(period, this.zone(id))}`); }

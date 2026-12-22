@@ -28,6 +28,7 @@ pub mod server_ingest;
 pub mod shares;
 pub mod site_icon;
 pub mod traffic;
+pub mod web_vitals;
 pub mod webhooks;
 
 pub use app::{app, AppState};

@@ -12,6 +12,8 @@ mod alert_routes;
 mod briefing_routes;
 #[path = "app/revenue_attribution.rs"]
 mod revenue_attribution_routes;
+#[path = "app/web_vitals.rs"]
+mod web_vitals_routes;
 pub use briefing_routes::{deliver_briefings, enqueue_briefings};
 #[path = "billing_routes.rs"]
 mod billing_routes;
@@ -641,6 +643,7 @@ pub fn app(state: AppState) -> Router {
         .merge(intelligence::routes())
         .merge(ai_visibility_routes::routes())
         .merge(revenue_attribution_routes::routes())
+        .merge(web_vitals_routes::routes())
         .merge(seo_task_routes::routes())
         .merge(alert_routes::routes())
         .merge(alert_destination_routes::routes())
