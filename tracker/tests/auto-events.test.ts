@@ -61,6 +61,39 @@ afterEach(() => {
 });
 
 describe('granular opt-ins', () => {
+  it('counts external files as outbound when downloads are off', async () => {
+    start({ autoEvents: { outbound: true } });
+    click(element('a', { href: 'https://outside.test/report.pdf' }));
+    await drain();
+    expect(named('outbound')).toHaveLength(1);
+    expect(named('download')).toHaveLength(0);
+  });
+
+  it('resolves relative links and actions against the document base', async () => {
+    start({ autoEvents: { outbound: true, forms: true } });
+    const base = element('base', { href: 'https://outside.test/public/' });
+    click(element('a', { href: 'info?private=yes' }));
+    element('form', { action: 'send#private' }).dispatchEvent(new Event('submit'));
+    base.remove();
+    await drain();
+    expect(named('outbound')[0]?.properties?.url).toBe('https://outside.test/public/info');
+    expect(named('form_submit')[0]?.properties?.action).toBe('https://outside.test/public/send');
+  });
+
+  it('counts return visits after private and consent-denied routes only once', async () => {
+    start();
+    for (const route of ['/reset/abc', '/denied']) {
+      tracker?.consent(route !== '/denied');
+      history.pushState({}, '', route);
+      await tick();
+      tracker?.consent(true);
+      history.pushState({}, '', '/start');
+      history.replaceState({}, '', '/start');
+      await drain();
+    }
+    expect(pages().map(page => page.url)).toEqual(Array(3).fill('https://site.test/start'));
+  });
+
   it('keeps every interaction off by default', async () => {
     start();
     click(element('a', { href: 'https://outside.test/x' }));

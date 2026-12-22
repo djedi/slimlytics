@@ -7,7 +7,7 @@ Pageviews remain automatic but no longer include document titles.
 
 | Key | Event name | Properties | Notes |
 | --- | --- | --- | --- |
-| `outbound` | `outbound` | `url` | Clicks on `http(s)` links to another origin. |
+| `outbound` | `outbound` | `url` | Clicks on `http(s)` links to another origin. When both options are enabled, matching files count only as downloads. |
 | `downloads` | `download` | `url`, `extension` | Links whose file extension is in `downloadExtensions` (PDF, ZIP, CSV, Office files, DMG, EXE, MP3, MP4 by default). |
 | `forms` | `form_submit` | `form`, `method`, `action` | `form` is the form's `id` or `name` attribute. A repeat submit of the same form within 2 s is ignored. |
 | `scroll` | `scroll_depth` | `depth` | Each threshold in `scrollThresholds` (default 25, 50, 75, 100) once per page. |

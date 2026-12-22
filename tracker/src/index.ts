@@ -139,7 +139,7 @@ const clip = (value: string, max = MAX_PROPERTY_LENGTH) => value.slice(0, max);
 function propertyUrl(value: string | null | undefined): string | undefined {
   if (!value) return undefined;
   try {
-    const url = new URL(value, typeof location === 'undefined' ? 'https://slimlytics.invalid' : location.href);
+    const url = new URL(value, typeof document === 'undefined' ? undefined : document.baseURI);
     if (!/^https?:$/.test(url.protocol)) return undefined;
     return clip(`${url.origin}${safePath(url.pathname)}`);
   } catch {
@@ -223,8 +223,8 @@ const MAX_RETRIES = 3;
 async function defaultTransport(url: string, payload: TrackerPayload, stillValid: () => boolean = () => true): Promise<boolean> {
   const results = await Promise.all(payload.events.map(async (event) => {
     const body = JSON.stringify(toCollectInput(event));
-    // Prefer fetch with keepalive: Safari sendBeacon has historically dropped or mishandled
-    // application/json Content-Type while still returning true.
+    // Only fetch supports both origin-only referrers and credential omission, including on retry.
+    if (!stillValid()) return false;
     if (typeof fetch === 'function') {
       try {
         const response = await fetch(url, {
@@ -239,18 +239,10 @@ async function defaultTransport(url: string, payload: TrackerPayload, stillValid
         // Non-retryable client error (e.g. forbidden origin, invalid payload): drop rather than retry forever.
         if (response.status >= 400 && response.status < 500 && response.status !== 429) return true;
       } catch {
-        /* fall through to sendBeacon */
+        /* let the bounded queue retry */
       }
     }
-    // The browser may have opted out (and possibly resumed) while the fetch was pending.
-    if (applyIgnoreToggle() || !stillValid()) return false;
-    if (typeof navigator !== 'undefined' && typeof navigator.sendBeacon === 'function') {
-      try {
-        return navigator.sendBeacon(url, new Blob([body], { type: 'application/json' }));
-      } catch {
-        return false;
-      }
-    }
+    applyIgnoreToggle();
     return false;
   }));
   return results.every(Boolean);
@@ -468,20 +460,19 @@ export function createTracker(options: TrackerOptions): Tracker {
     });
   }
   if (options.autoTrack !== false && typeof window !== 'undefined') {
-    let lastTrackedUrl = page() ? redactUrl(location.href) : undefined;
+    let observedUrl = redactUrl(location.href);
+    let recorded = Boolean(page());
     // Send the first pageview promptly so short visits are not lost waiting on the batch timer.
     void flush();
     const originalPush = history.pushState;
     const originalReplace = history.replaceState;
-    // Every navigation is compared with the last tracked (fragment-free) URL, so routers that push
-    // and then replace the same URL, re-push it, or change only the hash record one pageview.
+    // Even a rejected route separates visits. Retry it if consent changes before a repeat push.
     const trackNavigation = () => queueMicrotask(() => {
       applyIgnoreToggle();
       const nextUrl = redactUrl(location.href);
-      if (nextUrl === lastTrackedUrl) return;
-      // Only a recorded pageview counts: a URL first seen while ignored or without consent is
-      // still tracked once collection resumes.
-      if (page()) lastTrackedUrl = nextUrl;
+      if (nextUrl === observedUrl && recorded) return;
+      observedUrl = nextUrl;
+      recorded = Boolean(page());
     });
     const onPopState = () => trackNavigation();
     history.pushState = function (...args) { originalPush.apply(this, args); trackNavigation(); };
@@ -517,13 +508,13 @@ export function createTracker(options: TrackerOptions): Tracker {
         const anchor = click.target.closest('a[href]');
         if (!anchor || ignored(anchor)) return;
         let url: URL;
-        try { url = new URL(anchor.getAttribute('href') ?? '', location.href); } catch { return; }
+        try { url = new URL(anchor.getAttribute('href') ?? '', document.baseURI); } catch { return; }
         if (!/^https?:$/.test(url.protocol)) return;
         const extension = url.pathname.split('/').pop()?.split('.').slice(1).pop()?.toLowerCase();
         const href = propertyUrl(url.href);
         if (!href) return;
-        if (extension && (options.downloadExtensions ?? DEFAULT_DOWNLOADS).includes(extension)) {
-          if (on('downloads')) event('download', { url: href, extension: clip(extension, 16) });
+        if (on('downloads') && extension && (options.downloadExtensions ?? DEFAULT_DOWNLOADS).includes(extension)) {
+          event('download', { url: href, extension: clip(extension, 16) });
         } else if (url.origin !== location.origin && on('outbound')) {
           event('outbound', { url: href });
         }

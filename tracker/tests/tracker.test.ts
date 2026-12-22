@@ -322,6 +322,19 @@ describe('ignore my visits', () => {
     tracker.destroy();
   });
 
+  it('never retries via a beacon that can expose the full first-party Referer', async () => {
+    history.replaceState({}, '', '/start?token=private');
+    const beacon = vi.fn().mockReturnValue(true);
+    Object.defineProperty(navigator, 'sendBeacon', { value: beacon, configurable: true });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('offline'));
+    const tracker = createTracker({ writeKey: 'key', autoTrack: false, endpoint: '/collect' });
+    tracker.page();
+    await tracker.flush();
+    tracker.destroy();
+    expect(fetchSpy.mock.calls[0][1]?.referrerPolicy).toBe('origin');
+    expect(beacon).not.toHaveBeenCalled();
+  });
+
   it('does not fall back to sendBeacon after opting out mid-fetch', async () => {
     const beacon = vi.fn().mockReturnValue(true);
     Object.defineProperty(navigator, 'sendBeacon', { value: beacon, configurable: true });
