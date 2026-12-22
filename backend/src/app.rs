@@ -2,6 +2,8 @@
 mod account_security;
 #[path = "admin_routes.rs"]
 mod admin_routes;
+#[path = "app/ai_visibility.rs"]
+mod ai_visibility_routes;
 #[path = "app/alert_destinations.rs"]
 mod alert_destination_routes;
 #[path = "app/alerts.rs"]
@@ -578,6 +580,7 @@ pub fn app(state: AppState) -> Router {
         .merge(account_security::routes())
         .merge(admin_routes::routes())
         .merge(portfolio_routes::routes())
+        .merge(ai_visibility_routes::routes())
         .merge(seo_task_routes::routes())
         .merge(alert_routes::routes())
         .merge(alert_destination_routes::routes())

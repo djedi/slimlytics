@@ -61,6 +61,7 @@
     type Overview,
     type SiteOverview,
     type ReportRow,
+    type AiVisibilityReport,
     type ReportSubscription,
     type BingDimension,
     type BingRow,
@@ -135,6 +136,7 @@
     type TrafficView
   } from '#lib/traffic-view.ts';
   import InsightsView from '#lib/components/insights/InsightsView.svelte';
+  import AiVisibility from '#lib/components/insights/AiVisibility.svelte';
   import SearchConsoleView from '#lib/components/SearchConsoleView.svelte';
   import BingWebmasterView from '#lib/components/BingWebmasterView.svelte';
   import SeoOpportunities from '#lib/components/SeoOpportunities.svelte';
@@ -242,6 +244,8 @@
   let content = $state<ReportRow[]>([]);
   let aiReferrers = $state<ReportRow[]>([]);
   let aiCrawlers = $state<ReportRow[]>([]);
+  let aiVisibility = $state<AiVisibilityReport | null>(null);
+  let aiVisibilityFailed = $state(false);
   let collectionHealth = $state<CollectionHealth | null>(null);
   // Refresh only the counters, never the outbound installation probe or editable settings.
   $effect(() => {
@@ -938,7 +942,7 @@
     } else if (view === 'insights') {
       // Load sections independently so one failing query cannot blank the whole page.
       const id = site.id;
-      const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult] =
+      const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult, aiResult] =
         await Promise.allSettled([
           api.journeys(id, period),
           api.attribution(id, period),
@@ -951,9 +955,12 @@
             ['landing-pages', 'exit-pages', 'sources', 'content', 'ai-referrers', 'ai-crawlers'].map(
               (type) => api.report(id, type, period)
             )
-          )
+          ),
+          demo ? Promise.resolve(null) : api.aiVisibility(id, period)
         ]);
       if (!current()) return;
+      aiVisibility = aiResult.status === 'fulfilled' ? aiResult.value : null;
+      aiVisibilityFailed = aiResult.status === 'rejected';
       const failed = new Set<InsightSection>();
       if (journeysResult.status === 'fulfilled') journeys = journeysResult.value;
       else {
@@ -2096,6 +2103,14 @@
           failed={insightFailures}
           retry={() => void loadView()}
         />
+        {#if aiVisibility}
+          <AiVisibility report={aiVisibility} />
+        {:else if aiVisibilityFailed}
+          <div class="insight-error" role="alert">
+            AI visibility could not be loaded.
+            <button class="secondary button" onclick={() => void loadView()}>Retry</button>
+          </div>
+        {/if}
       {:else if
         [
           'pages',
