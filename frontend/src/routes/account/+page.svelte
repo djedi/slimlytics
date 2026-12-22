@@ -38,7 +38,7 @@
   let password = $state('');
   let porkbun = $state<PorkbunStatus | null>(null);
   // Sites for the alert settings; loaded separately so a failure never hides the rest.
-  let alertSites = $state<{ id: string; name: string }[]>([]);
+  let alertSites = $state<{ id: string; name: string; canManageKeys?: boolean }[]>([]);
   let porkbunKey = $state('');
   let porkbunSecret = $state('');
   // Hosted-plan billing; stays { enabled: false } on self-hosted installs.
@@ -88,7 +88,7 @@
       () => {}
     );
     void api.sites().then(
-      (sites) => (alertSites = sites.map((site) => ({ id: site.id, name: site.name }))),
+      (sites) => (alertSites = sites.map((site) => ({ id: site.id, name: site.name, canManageKeys: site.canManageKeys }))),
       () => {}
     );
     try {

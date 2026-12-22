@@ -92,6 +92,42 @@ fn retry_delay(value: &str, now: SystemTime) -> Option<u64> {
     Some(delay.as_secs() + u64::from(delay.subsec_nanos() != 0))
 }
 
+fn pinned_client(
+    host: &str,
+    addresses: &[std::net::SocketAddr],
+) -> Result<reqwest::Client, String> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(10))
+        .resolve_to_addrs(host, addresses)
+        .build()
+        .map_err(|_| "HTTP client unavailable".to_owned())
+}
+
+#[tokio::test]
+async fn pinned_client_falls_back_to_second_address() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let good = listener.local_addr().unwrap();
+    let bad = std::net::SocketAddr::new("::1".parse().unwrap(), good.port());
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        assert!(socket.read(&mut [0; 1024]).await.unwrap() > 0);
+        socket
+            .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let response = pinned_client("fixture.invalid", &[bad, good])
+        .unwrap()
+        .get(format!("http://fixture.invalid:{}/", good.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+}
+
 #[test]
 fn retry_after_accepts_seconds_and_http_dates() {
     let now = SystemTime::UNIX_EPOCH + Duration::from_millis(500);
@@ -125,13 +161,7 @@ pub async fn post_public_json(
     if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
         return Err("DNS resolved to a non-public address".into());
     }
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(Policy::none())
-        .timeout(Duration::from_secs(10))
-        .resolve(&host, addresses[0])
-        .build()
-        .map_err(|_| "HTTP client unavailable".to_owned())?;
+    let client = pinned_client(&host, &addresses)?;
     let mut request = client.post(url).body(body);
     for (name, value) in headers {
         request = request.header(name.as_str(), value.as_str());

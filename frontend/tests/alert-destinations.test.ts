@@ -114,11 +114,15 @@ describe('destination helpers', () => {
 describe('AlertDestinations', () => {
   it('adds a Slack destination with filters and never redisplays the URL', async () => {
     const { api, calls } = fakeApi([]);
-    render(AlertDestinations, { api, sites: [{ id: 'site-a', name: 'Fixture A' }] });
+    render(AlertDestinations, { api, sites: [
+      { id: 'site-a', name: 'Fixture A', canManageKeys: true },
+      { id: 'site-b', name: 'Viewer', canManageKeys: false }
+    ] });
     await screen.findByText(/No destinations yet/);
     const url = `https://hooks.slack.com/services/T${token(8)}/B${token(8)}/${token(24)}`;
     await fireEvent.input(screen.getByLabelText('Destination name'), { target: { value: 'Ops' } });
     await fireEvent.input(screen.getByLabelText('Slack webhook URL'), { target: { value: url } });
+    expect(screen.queryByLabelText('Only Viewer')).toBeNull();
     await fireEvent.click(screen.getByLabelText('Only Fixture A'));
     await fireEvent.click(screen.getByLabelText('Recoveries'));
     await fireEvent.click(screen.getByRole('button', { name: 'Add destination' }));

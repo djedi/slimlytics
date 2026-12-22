@@ -15,7 +15,8 @@
     type Transition
   } from '#lib/alertDestinations.ts';
 
-  let { api, sites }: { api: ApiClient; sites: { id: string; name: string }[] } = $props();
+  let { api, sites: accessibleSites }: { api: ApiClient; sites: { id: string; name: string; canManageKeys?: boolean }[] } = $props();
+  const sites = $derived(accessibleSites.filter((site) => site.canManageKeys));
 
   const KINDS: { kind: AlertKind; label: string }[] = [
     { kind: 'trafficSpike', label: 'Traffic spike' },
