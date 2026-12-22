@@ -53,6 +53,17 @@ function report(overrides: Partial<RevenueAttributionReport> = {}): RevenueAttri
 afterEach(cleanup);
 
 describe('RevenueAttribution', () => {
+  it('offers retry on load failure and flags retained results as stale', async () => {
+    const onRetry = vi.fn();
+    const props = { canEdit: false, onToggle: vi.fn(), loadFailed: true, onRetry };
+    const view = render(RevenueAttribution, { ...props, report: null });
+    expect(screen.getByRole('alert').textContent).toContain('Revenue by channel');
+    await fireEvent.click(screen.getByRole('button', { name: 'Retry' }));
+    expect(onRetry).toHaveBeenCalledOnce();
+    await view.rerender({ ...props, report: report() });
+    expect(screen.getByRole('alert').textContent).toContain('last successful');
+    expect(screen.getByRole('table', { name: /USD/ })).toBeTruthy();
+  });
   it('keeps a successful toggle across overlapping reads but accepts later changes', () => {
     const settings = new RevenueSettings();
     const pending = settings.beginRead('site-a');

@@ -4,8 +4,16 @@
   let {
     report,
     canEdit,
-    onToggle
-  }: { report: RevenueAttributionReport; canEdit: boolean; onToggle: (enabled: boolean) => Promise<void> } = $props();
+    onToggle,
+    loadFailed = false,
+    onRetry
+  }: {
+    report: RevenueAttributionReport | null;
+    canEdit: boolean;
+    onToggle: (enabled: boolean) => Promise<void>;
+    loadFailed?: boolean;
+    onRetry?: () => void;
+  } = $props();
 
   const labels: Record<RevenueChannel, string> = {
     ai: 'AI assistants',
@@ -22,6 +30,7 @@
   const count = (value: number | null) => (value === null ? '—' : value.toLocaleString());
 
   async function toggle() {
+    if (!report) return;
     saving = true;
     failed = false;
     try {
@@ -34,6 +43,14 @@
   }
 </script>
 
+{#if loadFailed}
+  <div class="panel insight-section" role="alert">
+    Revenue by channel could not be loaded.
+    {#if report}Showing the last successful report.{/if}
+    <button class="secondary button" onclick={onRetry}>Retry</button>
+  </div>
+{/if}
+{#if report}
 <section class="panel insight-section revenue-attribution" aria-labelledby="revenue-attribution-title">
   <div class="panel-head">
     <div>
@@ -117,3 +134,4 @@
     {#each report.limits as limit (limit)}<li>{limit}</li>{/each}
   </ul>
 </section>
+{/if}

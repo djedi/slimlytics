@@ -251,6 +251,8 @@
   let aiVisibilityFailed = $state(false);
   const revenueSettings = new RevenueSettings();
   let revenueAttribution = $state<RevenueAttributionReport | null>(null);
+  let revenueFailed = $state(false);
+  let revenueWindow = $state(0);
   let collectionHealth = $state<CollectionHealth | null>(null);
   // Refresh only the counters, never the outbound installation probe or editable settings.
   $effect(() => {
@@ -889,7 +891,7 @@
   let latestViewWindow = '';
   let viewRequests = 0;
   /** The request that began the current window. */
-  let viewWindowStart = 0;
+  let viewWindowStart = $state(0);
   /** The newest request whose results reached the screen, for `latestViewWindow`. */
   let appliedViewRequest = 0;
   async function refreshViewQuietly(resetStream = false) {
@@ -968,8 +970,13 @@
       if (!current()) return;
       aiVisibility = aiResult.status === 'fulfilled' ? aiResult.value : null;
       aiVisibilityFailed = aiResult.status === 'rejected';
-      revenueAttribution = revenueResult.status === 'fulfilled' && revenueResult.value
-        ? reconcileRevenue(revenueResult.value) : null;
+      revenueFailed = revenueResult.status === 'rejected';
+      if (revenueResult.status === 'fulfilled') {
+        revenueAttribution = revenueResult.value ? reconcileRevenue(revenueResult.value) : null;
+      } else if (revenueWindow !== viewWindowStart) {
+        revenueAttribution = null;
+      }
+      revenueWindow = viewWindowStart;
       const failed = new Set<InsightSection>();
       if (journeysResult.status === 'fulfilled') journeys = journeysResult.value;
       else {
@@ -2120,11 +2127,13 @@
             <button class="secondary button" onclick={() => void loadView()}>Retry</button>
           </div>
         {/if}
-        {#if revenueAttribution && site}
+        {#if (revenueAttribution || revenueFailed) && site && revenueWindow === viewWindowStart}
           {@const revenueSite = site.id}
           <RevenueAttribution
             report={revenueAttribution}
-            canEdit={revenueAttribution.canEdit}
+            canEdit={revenueAttribution?.canEdit ?? false}
+            loadFailed={revenueFailed}
+            onRetry={() => void loadView()}
             onToggle={async (enabled) => {
               await api.setRevenueAttribution(revenueSite, enabled);
               revenueSettings.saved(revenueSite, enabled);
