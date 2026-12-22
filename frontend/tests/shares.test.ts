@@ -153,6 +153,12 @@ describe('ShareLinksSettings', () => {
     expect(screen.getByText(/only time this link is shown/i)).toBeTruthy();
   });
 
+  it('clears a password with explicit null', async () => {
+    const { api, calls } = fakeApi([]);
+    await api.updateShareLink('site-a', 'link', { password: null });
+    expect(calls[0].body).toEqual({ password: null });
+  });
+
   it('revokes after confirmation', async () => {
     const existing = link();
     const { api, calls } = fakeApi([existing]);

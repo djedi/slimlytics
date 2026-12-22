@@ -129,7 +129,13 @@ async fn share_links_publish_only_chosen_aggregates_and_revoke_immediately() {
         assert!(!text.contains(private), "{private} leaked: {text}");
     }
 
-    sqlx::query("UPDATE sites SET excluded_paths=ARRAY['/pricing'] WHERE id=$1::uuid")
+    for i in 0..10 {
+        for _ in 0..2 {
+            pageview(&pool, &site, &visitor, &format!("/hidden/{i}"), None).await;
+        }
+    }
+    pageview(&pool, &site, &visitor, "/new", None).await;
+    sqlx::query("UPDATE sites SET excluded_paths=ARRAY['/pricing','/hidden/*'] WHERE id=$1::uuid")
         .bind(&site)
         .execute(&pool)
         .await
@@ -137,6 +143,8 @@ async fn share_links_publish_only_chosen_aggregates_and_revoke_immediately() {
     let (_, filtered) = get_shared(&router, &token, None).await;
     assert!(!filtered.to_string().contains("/pricing"));
     assert!(filtered.to_string().contains("/docs"));
+    assert!(filtered.to_string().contains("/new"));
+    assert!(!filtered.to_string().contains("/hidden/"));
 
     // --- Cache isolation: a second link on the same site sees only its own metrics, and an
     // edit to the first link is visible at once, never a stale cached payload.

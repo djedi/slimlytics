@@ -170,7 +170,7 @@ pub struct AppState {
     previous_visitors: Arc<DashMap<PreviousPeriodKey, (Instant, i64)>>,
     /// Share-link payloads keyed by (link id, link updated_at in microseconds), never by site,
     /// so two links on one site never see each other's metrics and an edit is never stale.
-    share_cache: Arc<DashMap<(Uuid, i64), (Instant, Value)>>,
+    share_cache: Arc<share_routes::ShareCache>,
     /// Full git commit id of the running release, reported by `/health` for deployment smoke checks.
     revision: Option<Arc<String>>,
     /// Email briefings (#145): whether an SMTP mailer and an optional AI summarizer are configured.
@@ -202,7 +202,7 @@ impl AppState {
             billing: None,
             http: reqwest::Client::new(),
             previous_visitors: Arc::new(DashMap::new()),
-            share_cache: Arc::new(DashMap::new()),
+            share_cache: Arc::default(),
             revision: None,
             briefing_email: None,
             briefing_ai: false,
@@ -3353,7 +3353,7 @@ async fn report(
     Query(q): Query<ReportQuery>,
 ) -> Result<Json<Vec<ReportRow>>, ApiError> {
     require_site(&s.pool, u, site, false).await?;
-    Ok(Json(report_rows(&s, site, &dimension, &q).await?))
+    Ok(Json(report_rows(&s, site, &dimension, &q, &[]).await?))
 }
 /// A dimension report for an already-authorized site (see `overview_data`).
 async fn report_rows(
@@ -3361,6 +3361,7 @@ async fn report_rows(
     site: Uuid,
     dimension: &str,
     q: &ReportQuery,
+    excluded_paths: &[String],
 ) -> Result<Vec<ReportRow>, ApiError> {
     let ((a, b, _), _) = bounds(&s.pool, site, q.from, q.to).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
@@ -3456,7 +3457,17 @@ async fn report_rows(
         }
         _ => return Err(ApiError::BadRequest("Invalid report focus".into())),
     };
-    let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND event_name='pageview' AND $5::text[] IS NOT NULL {extra_filter} AND ({predicate}) GROUP BY 1 ORDER BY views DESC LIMIT $4");
+    // Only '*' is a wildcard in site rules. Escape PostgreSQL LIKE metacharacters first.
+    let patterns: Vec<_> = excluded_paths
+        .iter()
+        .map(|p| {
+            p.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+                .replace('*', "%")
+        })
+        .collect();
+    let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND event_name='pageview' AND $5::text[] IS NOT NULL {extra_filter} AND ({predicate}) AND path NOT LIKE ALL($7::text[]) GROUP BY 1 ORDER BY views DESC LIMIT $4");
     let internal = internal_referrer_hosts(&s.pool, site).await?;
     Ok(sqlx::query_as(&q.traffic.apply(&sql))
         .bind(site)
@@ -3465,6 +3476,7 @@ async fn report_rows(
         .bind(limit)
         .bind(&internal)
         .bind(value)
+        .bind(patterns)
         .fetch_all(&s.pool)
         .await?)
 }

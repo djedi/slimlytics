@@ -308,8 +308,68 @@ async fn revoke_link(
     Ok(Json(row.owner_json()))
 }
 
+type Slot = Arc<tokio::sync::OnceCell<(Instant, Value)>>;
+pub(super) type ShareCache =
+    std::sync::Mutex<std::collections::HashMap<(Uuid, i64), (Vec<String>, Slot)>>;
+
+// Reserve one cell per link revision before awaiting SQL. Failed or cancelled fills can retry.
+fn cache_slot(
+    cache: &ShareCache,
+    key: (Uuid, i64),
+    exclusions: &[String],
+) -> Result<Slot, ApiError> {
+    let mut entries = cache.lock().map_err(|_| ApiError::Internal)?;
+    let fresh = |cell: &Slot| {
+        cell.get()
+            .is_none_or(|(at, _)| at.elapsed() < Duration::from_secs(CACHE_SECONDS))
+    };
+    if let Some((rules, cell)) = entries.get(&key) {
+        if rules == exclusions && fresh(cell) {
+            return Ok(cell.clone());
+        }
+    }
+    entries.remove(&key);
+    if entries.len() >= 10_000 {
+        entries.retain(|_, (_, cell)| {
+            Arc::strong_count(cell) > 1 || (cell.initialized() && fresh(cell))
+        });
+        if entries.len() >= 10_000 {
+            let victim = entries
+                .iter()
+                .find(|(_, (_, cell))| Arc::strong_count(cell) == 1)
+                .map(|(k, _)| *k)
+                .ok_or(ApiError::RateLimited)?;
+            entries.remove(&victim);
+        }
+    }
+    let cell = Slot::default();
+    entries.insert(key, (exclusions.to_vec(), cell.clone()));
+    Ok(cell)
+}
+
+#[tokio::test]
+async fn concurrent_readers_share_one_fill() {
+    let cache = ShareCache::default();
+    let key = (Uuid::new_v4(), 1);
+    let cache_ref = &cache;
+    let read = |value: i32| async move {
+        let cell = cache_slot(cache_ref, key, &[]).unwrap();
+        cell.get_or_init(|| async {
+            tokio::task::yield_now().await;
+            (Instant::now(), json!(value))
+        })
+        .await
+        .1
+        .clone()
+    };
+    let (a, b) = tokio::join!(read(1), read(2));
+    assert_eq!(a, b);
+}
+
 fn forget(state: &AppState, id: Uuid) {
-    state.share_cache.retain(|(link, _), _| *link != id);
+    if let Ok(mut entries) = state.share_cache.lock() {
+        entries.retain(|(link, _), _| *link != id);
+    }
 }
 
 /// Resolves a token to a live link. Unknown, malformed, revoked and expired tokens are all a
@@ -375,33 +435,23 @@ async fn view_shared(
             ));
         }
     }
-    let key = (link.id, link.updated_at.timestamp_micros());
-    let now = Instant::now();
-    let ttl = Duration::from_secs(CACHE_SECONDS);
-    let cached = state
-        .share_cache
-        .get(&key)
-        .filter(|entry| now.duration_since(entry.0) < ttl)
-        .map(|entry| entry.1.clone());
-    let mut body = match cached {
-        Some(body) => body,
-        None => {
+    let cell = cache_slot(
+        &state.share_cache,
+        (link.id, link.updated_at.timestamp_micros()),
+        &link.excluded_paths,
+    )?;
+    let mut body = cell
+        .get_or_try_init(|| async {
             let body = compute(&state, &link).await?;
-            if state.share_cache.len() >= 10_000 {
-                state
-                    .share_cache
-                    .retain(|_, (at, _)| now.duration_since(*at) < ttl);
-            }
-            if state.share_cache.len() < 10_000 {
-                state.share_cache.insert(key, (now, body.clone()));
-            }
             let _ = sqlx::query("UPDATE share_links SET last_viewed_at=now() WHERE id=$1")
                 .bind(link.id)
                 .execute(&state.pool)
                 .await;
-            body
-        }
-    };
+            Ok::<_, ApiError>((Instant::now(), body))
+        })
+        .await?
+        .1
+        .clone();
     // Reapply current exclusions even to historical rows on warm cache hits.
     if let Some(rows) = body
         .pointer_mut("/data/reports/pages")
@@ -456,6 +506,11 @@ async fn compute(state: &AppState, link: &LinkRow) -> Result<Value, ApiError> {
                 to,
                 limit: Some(REPORT_ROWS),
                 traffic: Default::default(),
+            },
+            if *name == "pages" {
+                &link.excluded_paths
+            } else {
+                &[]
             },
         )
         .await?;

@@ -692,7 +692,7 @@ export class ApiClient {
   createShareLink(siteId: string, input: ShareInput) {
     return this.request<ShareLink>(`/sites/${encodeURIComponent(siteId)}/shares`, { method: 'POST', body: JSON.stringify(input) });
   }
-  updateShareLink(siteId: string, id: string, input: Partial<Omit<ShareInput, 'kind'>> & { password?: string | null }) {
+  updateShareLink(siteId: string, id: string, input: Partial<Omit<ShareInput, 'kind' | 'password'>> & { password?: string | null }) {
     return this.request<ShareLink>(`/sites/${encodeURIComponent(siteId)}/shares/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) });
   }
   revokeShareLink(siteId: string, id: string) {
