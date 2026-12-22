@@ -63,6 +63,8 @@
     type ReportRow,
     type AiVisibilityReport,
     type RevenueAttributionReport,
+    type WebVitalsFilter,
+    type WebVitalsReport,
     type ReportSubscription,
     type BingDimension,
     type BingRow,
@@ -140,6 +142,7 @@
   import AiVisibility from '#lib/components/insights/AiVisibility.svelte';
   import { RevenueSettings } from '#lib/revenue-settings.ts';
   import RevenueAttribution from '#lib/components/insights/RevenueAttribution.svelte';
+  import WebVitals from '#lib/components/insights/WebVitals.svelte';
   import SearchConsoleView from '#lib/components/SearchConsoleView.svelte';
   import BingWebmasterView from '#lib/components/BingWebmasterView.svelte';
   import SeoOpportunities from '#lib/components/SeoOpportunities.svelte';
@@ -253,6 +256,28 @@
   let revenueAttribution = $state<RevenueAttributionReport | null>(null);
   let revenueFailed = $state(false);
   let revenueWindow = $state(0);
+  let webVitals = $state<WebVitalsReport | null>(null);
+  let webVitalsFailed = $state(false);
+  /** Device/page filter for the Web Vitals panel, kept per site while browsing. */
+  let webVitalsFilter = $state<{ site: string; device: string | null; path: string | null } | null>(null);
+  let webVitalsRequest = 0;
+  const vitalsFilterFor = (id: string): WebVitalsFilter =>
+    webVitalsFilter?.site === id ? { device: webVitalsFilter.device, path: webVitalsFilter.path } : {};
+  async function filterWebVitals(filter: Required<WebVitalsFilter>) {
+    if (!site) return;
+    const id = site.id;
+    webVitalsFilter = { site: id, device: filter.device, path: filter.path };
+    const span = dates(range.period, site.timezone);
+    const request = ++webVitalsRequest;
+    try {
+      const next = await api.webVitals(id, customPeriod(span.from, span.to), vitalsFilterFor(id));
+      if (request !== webVitalsRequest || site?.id !== id) return;
+      webVitals = next;
+      webVitalsFailed = false;
+    } catch {
+      if (request === webVitalsRequest && site?.id === id) webVitalsFailed = true;
+    }
+  }
   let collectionHealth = $state<CollectionHealth | null>(null);
   // Refresh only the counters, never the outbound installation probe or editable settings.
   $effect(() => {
@@ -950,7 +975,8 @@
       // Load sections independently so one failing query cannot blank the whole page.
       const id = site.id;
       const reconcileRevenue = revenueSettings.beginRead(id);
-      const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult, aiResult, revenueResult] =
+      const vitalsRequest = ++webVitalsRequest;
+      const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult, aiResult, revenueResult, vitalsResult] =
         await Promise.allSettled([
           api.journeys(id, period),
           api.attribution(id, period),
@@ -965,9 +991,16 @@
             )
           ),
           demo ? Promise.resolve(null) : api.aiVisibility(id, period),
-          demo ? Promise.resolve(null) : api.revenueAttribution(id, period)
+          demo ? Promise.resolve(null) : api.revenueAttribution(id, period),
+          demo ? Promise.resolve(null) : api.webVitals(id, period, vitalsFilterFor(id))
         ]);
       if (!current()) return;
+      // A newer filter change owns the panel; otherwise keep the last good report on failure.
+      if (vitalsRequest === webVitalsRequest) {
+        webVitalsFailed = vitalsResult.status === 'rejected';
+        if (vitalsResult.status === 'fulfilled') webVitals = vitalsResult.value;
+        else if (revenueWindow !== viewWindowStart) webVitals = null;
+      }
       aiVisibility = aiResult.status === 'fulfilled' ? aiResult.value : null;
       aiVisibilityFailed = aiResult.status === 'rejected';
       revenueFailed = revenueResult.status === 'rejected';
@@ -2139,6 +2172,14 @@
               revenueSettings.saved(revenueSite, enabled);
               if (site?.id === revenueSite && revenueAttribution) revenueAttribution = { ...revenueAttribution, enabled };
             }}
+          />
+        {/if}
+        {#if (webVitals || webVitalsFailed) && site && revenueWindow === viewWindowStart}
+          <WebVitals
+            report={webVitals}
+            loadFailed={webVitalsFailed}
+            onRetry={() => void loadView()}
+            onFilter={(filter) => void filterWebVitals(filter)}
           />
         {/if}
       {:else if

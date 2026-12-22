@@ -49,6 +49,7 @@ describe('automatic event opt-ins', () => {
   it('lets the bootstrap read opt-ins from the installed script tag', () => {
     const source = trackerBootstrapSource('/* tracker */', site.writeKey, config.beaconPath);
     expect(source).toContain('autoEventOptionsFromScript(document.currentScript)');
+    expect(source).toContain('webVitalsOptionsFromScript(document.currentScript)');
     expect(source).toContain('dataset.consent');
   });
 });

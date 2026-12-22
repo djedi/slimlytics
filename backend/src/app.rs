@@ -12,6 +12,8 @@ mod alert_routes;
 mod briefing_routes;
 #[path = "app/revenue_attribution.rs"]
 mod revenue_attribution_routes;
+#[path = "app/web_vitals.rs"]
+mod web_vitals_routes;
 pub use briefing_routes::{deliver_briefings, enqueue_briefings};
 #[path = "billing_routes.rs"]
 mod billing_routes;
@@ -641,6 +643,7 @@ pub fn app(state: AppState) -> Router {
         .merge(intelligence::routes())
         .merge(ai_visibility_routes::routes())
         .merge(revenue_attribution_routes::routes())
+        .merge(web_vitals_routes::routes())
         .merge(seo_task_routes::routes())
         .merge(alert_routes::routes())
         .merge(alert_destination_routes::routes())
@@ -2469,18 +2472,32 @@ async fn collect(
     // snapshot that sees the newly committed goal.
     let mut tx = state.pool.begin().await?;
     lock_site_goals(&mut tx, site, true).await?;
-    let (event_id, stream_id): (Uuid, i64) = sqlx::query_as(
+    // '/' separates browser keys from the server-ingest key alphabet. Never persist raw IDs.
+    let source_id = input
+        .event_id
+        .as_deref()
+        .filter(|id| {
+            input.name == crate::web_vitals::WEB_VITAL_EVENT && (1..=128).contains(&id.len())
+        })
+        .map(|id| {
+            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            use sha2::{Digest, Sha256};
+            let digest = Sha256::digest(format!("{site}:{id}"));
+            format!("vital/{}", STANDARD.encode(digest))
+        });
+    let inserted: Option<(Uuid, i64)> = sqlx::query_as(
         "WITH ev AS (
             INSERT INTO events(
               site_id,occurred_at,visitor_id,session_id,event_name,url,path,referrer,referrer_host,
               title,country_code,region,city,continent_code,device_type,browser,browser_version,os,
               os_version,utm_source,utm_medium,utm_campaign,utm_term,utm_content,revenue_amount,
               revenue_currency,content_id,content_type,content_author,automation_name,
-              automation_category,properties,traffic_class,privacy_mode,tracker_version,bot_reason
+              automation_category,properties,traffic_class,privacy_mode,tracker_version,bot_reason,source_event_id
             ) VALUES(
               $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,
-              $22,$23,$24,$25::numeric,$26,$27,$28,$29,$30,$31,$32,$33::traffic_class,$34,$35,$36
-            ) RETURNING id
+              $22,$23,$24,$25::numeric,$26,$27,$28,$29,$30,$31,$32,$33::traffic_class,$34,$35,$36,$38
+            ) ON CONFLICT(site_id,source_event_id) WHERE source_event_id IS NOT NULL
+              DO NOTHING RETURNING id
          ), _gc AS (
             INSERT INTO goal_completions(goal_id,event_id,site_id,visitor_id,occurred_at)
             SELECT g.id,ev.id,$1,$3,$2
@@ -2534,9 +2551,13 @@ async fn collect(
     .bind(tracker_version.as_deref())
     .bind(bot_reason)
     .bind(&payload)
-    .fetch_one(&mut *tx)
+    .bind(source_id)
+    .fetch_optional(&mut *tx)
     .await?;
     tx.commit().await?;
+    let Some((event_id, stream_id)) = inserted else {
+        return Ok((response_headers, StatusCode::ACCEPTED));
+    };
     record_collection_acceptance_by(&state.pool, site, 1, tracker_version.as_deref()).await;
     payload["id"] = json!(event_id);
     state.publish_stream(StreamMessage {

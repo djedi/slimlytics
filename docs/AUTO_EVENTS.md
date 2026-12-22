@@ -3,7 +3,8 @@
 The tracker (1.3.0+) can record common interactions without custom code. Each kind is a separate
 opt-in and **off** by default. Upgrade note: to retain pre-1.3 outbound and download tracking,
 add `data-auto-events="outbound,downloads"` or set both keys to `true` in `autoEvents`.
-Pageviews remain automatic but no longer include document titles.
+Pageviews remain automatic but no longer include document titles. Real-user Core Web Vitals
+(`web_vital`) are a separate, sampled opt-in; see [WEB_VITALS.md](WEB_VITALS.md).
 
 | Key | Event name | Properties | Notes |
 | --- | --- | --- | --- |

@@ -193,7 +193,7 @@ describe('default transport', () => {
     try {
       const mapped = toCollectInput({ id: 'event-3', type: 'page', timestamp: '2026-07-29T00:00:00Z', url: 'https://example.com/' });
       expect(mapped.webdriver).toBe(true);
-      expect(mapped.trackerVersion).toBe('1.3.0');
+      expect(mapped.trackerVersion).toBe('1.4.0');
     } finally {
       Object.defineProperty(navigator, 'webdriver', { value: false, configurable: true });
     }
