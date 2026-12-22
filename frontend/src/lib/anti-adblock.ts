@@ -56,7 +56,7 @@ export type AutoEvents = Partial<Record<AutoEventKey, boolean>>;
 export const AUTO_EVENT_OPTIONS: ReadonlyArray<{ key: AutoEventKey; label: string; hint: string; defaultOn: boolean }> = [
   { key: 'outbound', label: 'Outbound links', hint: 'Clicks to other sites (origin and path only).', defaultOn: false },
   { key: 'downloads', label: 'File downloads', hint: 'Clicks on PDF, ZIP, CSV and similar files.', defaultOn: false },
-  { key: 'forms', label: 'Form submissions', hint: 'Form id or name only, never field values.', defaultOn: false },
+  { key: 'forms', label: 'Form submissions', hint: 'Form ID or name, method and sanitized destination. Never field values.', defaultOn: false },
   { key: 'scroll', label: 'Scroll depth', hint: '25, 50, 75 and 100% once per page.', defaultOn: false },
   { key: 'cta', label: 'CTA clicks', hint: 'Elements marked data-slimlytics-cta="name".', defaultOn: false },
   { key: 'errors', label: 'JavaScript errors', hint: 'Error classes and locations, at most 5 per page.', defaultOn: false },

@@ -9,7 +9,7 @@ Pageviews remain automatic but no longer include document titles.
 | --- | --- | --- | --- |
 | `outbound` | `outbound` | `url` | Clicks on `http(s)` links to another origin. When both options are enabled, matching files count only as downloads. |
 | `downloads` | `download` | `url`, `extension` | Links whose file extension is in `downloadExtensions` (PDF, ZIP, CSV, Office files, DMG, EXE, MP3, MP4 by default). |
-| `forms` | `form_submit` | `form`, `method`, `action` | `form` is the form's `id` or `name` attribute. A repeat submit of the same form within 2 s is ignored. |
+| `forms` | `form_submit` | `form`, `method`, `action` | Uses the form's `id` or `name`, honoring the submit button's `formmethod`, `formaction` and ignore marker. Repeat submits of the same form within 2 s are ignored. |
 | `scroll` | `scroll_depth` | `depth` | Each threshold in `scrollThresholds` (default 25, 50, 75, 100) once per page. |
 | `cta` | `cta_click` | `cta`, `element` | Only elements marked `data-slimlytics-cta="name"`; `cta` is that attribute value. |
 | `errors` | `js_error` | `kind`, `message`, `source`, `line`, `column` | Uncaught errors and unhandled rejections; at most 5 distinct errors per page. |

@@ -546,16 +546,20 @@ export function createTracker(options: TrackerOptions): Tracker {
       listen(document, 'submit', (submit) => {
         const form = submit.target;
         if (!(form instanceof HTMLFormElement) || ignored(form)) return;
+        const submitter = (submit as SubmitEvent).submitter;
+        if (submitter && ignored(submitter)) return;
+        const effective = (key: 'method' | 'action') =>
+          (submitter ? attribute(submitter, `form${key}`) : null) ?? attribute(form, key);
         const now = Date.now();
         if (now - (lastSubmit.get(form) ?? -Infinity) < FORM_REPEAT_MS) return;
 
         const label = (attribute(form, 'id') || attribute(form, 'name') || '').trim();
-        const method = (attribute(form, 'method') ?? 'get').toLowerCase();
+        const method = (effective('method') ?? 'get').toLowerCase();
         const properties: EventProperties = {
           method: ['get', 'post', 'dialog'].includes(method) ? method : 'get'
         };
         if (label) properties.form = safeLabel(label);
-        const action = propertyUrl(attribute(form, 'action') || location.href);
+        const action = propertyUrl(effective('action') || location.href);
         if (action) properties.action = action;
         if (event('form_submit', properties)) lastSubmit.set(form, now);
       });

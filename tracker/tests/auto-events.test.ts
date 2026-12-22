@@ -182,6 +182,26 @@ describe('links and CTAs never collect DOM text or sensitive URLs', () => {
 });
 
 describe('form submissions', () => {
+  it('honors submitter overrides and ignores opted-out submitters without reading values', async () => {
+    start({ autoEvents: { forms: true } });
+    const form = element('form', { method: 'get', action: '/preview' });
+    const button = element('button', {
+      formmethod: 'POST', formaction: 'https://outside.test/send?private=yes#secret',
+      value: 'private', 'data-slimlytics-ignore': ''
+    });
+    form.append(button);
+    const send = () => form.dispatchEvent(new SubmitEvent('submit', { submitter: button }));
+    send();
+    await drain();
+    expect(named('form_submit')).toHaveLength(0);
+    button.removeAttribute('data-slimlytics-ignore');
+    send();
+    await drain();
+    expect(named('form_submit').map(e => e.properties)).toEqual([
+      { method: 'post', action: 'https://outside.test/send' }
+    ]);
+  });
+
   it.each(['getAttribute', 'closest'])('handles a control shadowing %s without bypassing ignore', async (key) => {
     start({ autoEvents: { forms: true } });
     const form = element('form', { name: 'join', method: 'post', action: '/join?private=yes' });
