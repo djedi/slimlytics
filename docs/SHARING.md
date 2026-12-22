@@ -4,6 +4,9 @@ Site owners and admins can publish a **revocable, read-only** view of a site's a
 This is Option A of the [public dashboard design note](PUBLIC_DASHBOARD.md), extended with
 client links, embeds, passwords and expiry (#147).
 
+Shared totals, comparisons, trends and reports omit historical events matching the site’s
+current path exclusions. Changing those rules invalidates cached results on the next read.
+
 | Link type | URL | Use it for |
 | --- | --- | --- |
 | Public stats page | `/share/{token}` | An open "our numbers" page. |

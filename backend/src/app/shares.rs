@@ -133,6 +133,22 @@ async fn require_manager(pool: &PgPool, user: Uuid, site: Uuid) -> Result<(), Ap
     }
 }
 
+// Recheck after slow work and hold the role stable through the mutation's commit.
+async fn lock_manager(tx: &mut sqlx::PgConnection, user: Uuid, site: Uuid) -> Result<(), ApiError> {
+    let role: String = sqlx::query_scalar(
+        "SELECT role::text FROM site_memberships WHERE site_id=$1 AND user_id=$2 FOR SHARE",
+    )
+    .bind(site)
+    .bind(user)
+    .fetch_optional(tx)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+    if !role_manages_site(&role) {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(())
+}
+
 async fn fetch_link(pool: &PgPool, site: Uuid, id: Uuid) -> Result<LinkRow, ApiError> {
     sqlx::query_as(&format!(
         "SELECT {LINK_COLUMNS} FROM share_links WHERE id=$1 AND site_id=$2"
@@ -196,6 +212,7 @@ async fn create_link(
         .bind(site)
         .execute(&mut *tx)
         .await?;
+    lock_manager(&mut tx, caller.user_id, site).await?;
     let active: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM share_links WHERE site_id=$1 AND revoked_at IS NULL
            AND (expires_at IS NULL OR expires_at > now())",
@@ -265,6 +282,8 @@ async fn update_link(
         Some(None) => None,
         None => current.password_hash.clone(),
     };
+    let mut tx = state.pool.begin().await?;
+    lock_manager(&mut tx, caller.user_id, site).await?;
     // updated_at is part of the cache key, so the next view recomputes with the new settings.
     let row: LinkRow = sqlx::query_as(&format!(
         "UPDATE share_links SET label=$3,metrics=$4,range_days=$5,expires_at=$6,password_hash=$7,
@@ -281,9 +300,10 @@ async fn update_link(
     .bind(&password_hash)
     .bind(input.attribution.unwrap_or(current.attribution))
     .bind(current.updated_at)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| bad("link changed or expired; reload before editing".into()))?;
+    tx.commit().await?;
     forget(&state, id);
     Ok(Json(row.owner_json()))
 }
@@ -294,16 +314,18 @@ async fn revoke_link(
     caller: Caller,
     Path((site, id)): Path<(Uuid, Uuid)>,
 ) -> Result<Json<Value>, ApiError> {
-    require_manager(&state.pool, caller.user_id, site).await?;
+    let mut tx = state.pool.begin().await?;
+    lock_manager(&mut tx, caller.user_id, site).await?;
     let row: LinkRow = sqlx::query_as(&format!(
         "UPDATE share_links SET revoked_at=COALESCE(revoked_at,now()),updated_at=clock_timestamp()
          WHERE id=$1 AND site_id=$2 RETURNING {LINK_COLUMNS}"
     ))
     .bind(id)
     .bind(site)
-    .fetch_optional(&state.pool)
+    .fetch_optional(&mut *tx)
     .await?
     .ok_or(ApiError::NotFound)?;
+    tx.commit().await?;
     forget(&state, id);
     Ok(Json(row.owner_json()))
 }
@@ -479,6 +501,7 @@ async fn compute(state: &AppState, link: &LinkRow) -> Result<Value, ApiError> {
         link.range_days,
         Utc::now().with_timezone(&zone).date_naive(),
     );
+    let patterns = exclusion_patterns(&link.excluded_paths);
     let overview = overview_data(
         state,
         link.site_id,
@@ -488,6 +511,7 @@ async fn compute(state: &AppState, link: &LinkRow) -> Result<Value, ApiError> {
             compare: Default::default(),
             traffic: Default::default(),
         },
+        &patterns,
     )
     .await?;
     let overview = serde_json::to_value(overview).map_err(|_| ApiError::Internal)?;
@@ -507,11 +531,7 @@ async fn compute(state: &AppState, link: &LinkRow) -> Result<Value, ApiError> {
                 limit: Some(REPORT_ROWS),
                 traffic: Default::default(),
             },
-            if *name == "pages" {
-                &link.excluded_paths
-            } else {
-                &[]
-            },
+            &patterns,
         )
         .await?;
         reports.insert(

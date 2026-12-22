@@ -2780,18 +2780,33 @@ async fn bounds(
         date_bounds(from, to, &timezone).map_err(|message| ApiError::BadRequest(message.into()))?;
     Ok((bounds, timezone))
 }
+fn exclusion_patterns(excluded_paths: &[String]) -> Vec<String> {
+    // Only '*' is a wildcard in site rules. Escape PostgreSQL LIKE metacharacters first.
+    excluded_paths
+        .iter()
+        .map(|p| {
+            p.replace('\\', "\\\\")
+                .replace('%', "\\%")
+                .replace('_', "\\_")
+                .replace('*', "%")
+        })
+        .collect()
+}
+
 async fn counts(
     pool: &PgPool,
     site: Uuid,
     a: DateTime<Utc>,
     b: DateTime<Utc>,
     view: TrafficView,
+    patterns: &[String],
 ) -> Result<(i64, i64, i64, i64), ApiError> {
-    let sql = view.apply("SELECT count(*) FILTER(WHERE event_name='pageview'),count(DISTINCT visitor_id),count(DISTINCT session_id),count(*) FILTER(WHERE event_name<>'pageview') FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human'");
+    let sql = view.apply("SELECT count(*) FILTER(WHERE event_name='pageview'),count(DISTINCT visitor_id),count(DISTINCT session_id),count(*) FILTER(WHERE event_name<>'pageview') FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND path NOT LIKE ALL($4::text[])");
     Ok(sqlx::query_as(&sql)
         .bind(site)
         .bind(a)
         .bind(b)
+        .bind(patterns)
         .fetch_one(pool)
         .await?)
 }
@@ -2813,11 +2828,16 @@ async fn overview(
     Query(q): Query<RangeQuery>,
 ) -> Result<Json<Overview>, ApiError> {
     require_site(&s.pool, u, site, false).await?;
-    Ok(Json(overview_data(&s, site, &q).await?))
+    Ok(Json(overview_data(&s, site, &q, &[]).await?))
 }
 /// The overview of a site the caller is already authorized for (a member, or a share link
 /// resolved to its site), so every surface computes it the same way.
-async fn overview_data(s: &AppState, site: Uuid, q: &RangeQuery) -> Result<Overview, ApiError> {
+async fn overview_data(
+    s: &AppState,
+    site: Uuid,
+    q: &RangeQuery,
+    patterns: &[String],
+) -> Result<Overview, ApiError> {
     let ((a, b, _), timezone) = bounds(&s.pool, site, q.from, q.to).await?;
     let (pa, pb, _) = compare_bounds(q.from, q.to, &timezone, q.compare, Utc::now())
         .map_err(|message| ApiError::BadRequest(message.into()))?;
@@ -2837,11 +2857,13 @@ async fn overview_data(s: &AppState, site: Uuid, q: &RangeQuery) -> Result<Overv
              EXTRACT(EPOCH FROM max(occurred_at)-min(occurred_at)) duration_seconds \
            FROM events \
            WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' \
-           GROUP BY session_id \
+           AND path NOT LIKE ALL($4::text[]) GROUP BY session_id \
          ) sessions WHERE page_views > 0",
     );
     // Daily rollups hold human counts only; other views group raw events by local day.
-    let trend_sql = if view == TrafficView::Human {
+    // Site rollups cannot subtract excluded historical paths.
+    let use_rollups = view == TrafficView::Human && patterns.is_empty();
+    let trend_sql = if use_rollups {
         std::borrow::Cow::Borrowed(
             "SELECT day::date date, \
          COALESCE(r.visitors,live.visitors,0)::bigint visitors, \
@@ -2868,14 +2890,14 @@ async fn overview_data(s: &AppState, site: Uuid, q: &RangeQuery) -> Result<Overv
                  count(DISTINCT visitor_id) visitors, \
                  count(*) FILTER(WHERE event_name='pageview') page_views \
                FROM events WHERE site_id=$1 AND occurred_at >= $5 AND occurred_at < $6 \
-                 AND {} GROUP BY 1 \
+                 AND {} AND path NOT LIKE ALL($7::text[]) GROUP BY 1 \
              ) t ON t.local_day=day::date \
              ORDER BY day",
             view.predicate()
         ))
     };
-    let c_fut = counts(&s.pool, site, a, b, view);
-    let old_fut = counts(&s.pool, site, pa, pb, view);
+    let c_fut = counts(&s.pool, site, a, b, view, patterns);
+    let old_fut = counts(&s.pool, site, pa, pb, view, patterns);
     let online_fut = async {
         sqlx::query_scalar::<_, i64>(&current_online_sql)
             .bind(site)
@@ -2888,21 +2910,23 @@ async fn overview_data(s: &AppState, site: Uuid, q: &RangeQuery) -> Result<Overv
             .bind(site)
             .bind(a)
             .bind(b)
+            .bind(patterns)
             .fetch_one(&s.pool)
             .await
             .map_err(ApiError::from)
     };
     let trend_fut = async {
-        sqlx::query_as::<_, TrendPoint>(&trend_sql)
+        let mut query = sqlx::query_as::<_, TrendPoint>(&trend_sql)
             .bind(site)
             .bind(q.from)
             .bind(q.to)
             .bind(&timezone)
             .bind(a)
-            .bind(b)
-            .fetch_all(&s.pool)
-            .await
-            .map_err(ApiError::from)
+            .bind(b);
+        if !use_rollups {
+            query = query.bind(patterns);
+        }
+        query.fetch_all(&s.pool).await.map_err(ApiError::from)
     };
     let hourly_fut = async {
         if q.from == q.to {
@@ -3361,7 +3385,7 @@ async fn report_rows(
     site: Uuid,
     dimension: &str,
     q: &ReportQuery,
-    excluded_paths: &[String],
+    patterns: &[String],
 ) -> Result<Vec<ReportRow>, ApiError> {
     let ((a, b, _), _) = bounds(&s.pool, site, q.from, q.to).await?;
     let limit = q.limit.unwrap_or(100).clamp(1, 500);
@@ -3457,16 +3481,6 @@ async fn report_rows(
         }
         _ => return Err(ApiError::BadRequest("Invalid report focus".into())),
     };
-    // Only '*' is a wildcard in site rules. Escape PostgreSQL LIKE metacharacters first.
-    let patterns: Vec<_> = excluded_paths
-        .iter()
-        .map(|p| {
-            p.replace('\\', "\\\\")
-                .replace('%', "\\%")
-                .replace('_', "\\_")
-                .replace('*', "%")
-        })
-        .collect();
     let sql=format!("SELECT {column}::text value,count(*) views,count(DISTINCT visitor_id) visitors FROM events WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3 AND traffic_class='human' AND event_name='pageview' AND $5::text[] IS NOT NULL {extra_filter} AND ({predicate}) AND path NOT LIKE ALL($7::text[]) GROUP BY 1 ORDER BY views DESC LIMIT $4");
     let internal = internal_referrer_hosts(&s.pool, site).await?;
     Ok(sqlx::query_as(&q.traffic.apply(&sql))

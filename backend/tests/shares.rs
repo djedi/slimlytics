@@ -63,6 +63,41 @@ async fn share_links_publish_only_chosen_aggregates_and_revoke_immediately() {
     );
     let (status, _) = call(&router, "POST", &shares, Some(&viewer), input.clone()).await;
     assert_eq!(status, StatusCode::FORBIDDEN, "viewers cannot publish");
+    // Hold the quota lock until the request has passed its initial admin check.
+    sqlx::query("UPDATE site_memberships SET role='admin' WHERE site_id=$1::uuid AND user_id=$2")
+        .bind(&site)
+        .bind(viewer_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT id FROM sites WHERE id=$1::uuid FOR UPDATE")
+        .bind(&site)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let downgrade = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while !sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT FROM pg_stat_activity WHERE pg_backend_pid() = ANY(pg_blocking_pids(pid)))")
+                .fetch_one(&mut *tx).await.unwrap() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        sqlx::query(
+            "UPDATE site_memberships SET role='viewer' WHERE site_id=$1::uuid AND user_id=$2",
+        )
+        .bind(&site)
+        .bind(viewer_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    };
+    let ((pending, _), ()) = tokio::join!(
+        call(&router, "POST", &shares, Some(&viewer), input.clone()),
+        downgrade
+    );
+    assert_eq!(pending, StatusCode::FORBIDDEN);
     let (status, _) = call(&router, "GET", &shares, Some(&viewer), json!({})).await;
     assert_eq!(
         status,
@@ -145,6 +180,16 @@ async fn share_links_publish_only_chosen_aggregates_and_revoke_immediately() {
     assert!(filtered.to_string().contains("/docs"));
     assert!(filtered.to_string().contains("/new"));
     assert!(!filtered.to_string().contains("/hidden/"));
+    assert_eq!(filtered["data"]["stats"]["pageViews"]["current"], 2);
+    assert_eq!(
+        filtered["data"]["trend"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|day| day["pageViews"].as_i64().unwrap())
+            .sum::<i64>(),
+        2
+    );
 
     // --- Cache isolation: a second link on the same site sees only its own metrics, and an
     // edit to the first link is visible at once, never a stale cached payload.
@@ -161,7 +206,7 @@ async fn share_links_publish_only_chosen_aggregates_and_revoke_immediately() {
     assert_eq!(body2["kind"], "embed");
     assert_eq!(body2["attribution"], false);
     assert_eq!(body2["data"]["stats"], json!({}));
-    assert!(body2["data"]["reports"]["referrers"]
+    assert!(!body2["data"]["reports"]["referrers"]
         .as_array()
         .unwrap()
         .iter()
