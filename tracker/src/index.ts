@@ -365,7 +365,10 @@ export function createTracker(options: TrackerOptions): Tracker {
   };
 
   const on = (key: AutoEventKey) => options.autoEvents?.[key] === true;
-  const ignored = (element: Element) => element.closest('[data-slimlytics-ignore]') !== null;
+  // Named form controls can shadow even DOM methods on forms (including CTA ancestors).
+  const closest = (element: Element, selector: string) => Element.prototype.closest.call(element, selector);
+  const attribute = (element: Element, key: string) => Element.prototype.getAttribute.call(element, key);
+  const ignored = (element: Element) => closest(element, '[data-slimlytics-ignore]') !== null;
   const documentIgnored = () => typeof document !== 'undefined' && ignored(document.body ?? document.documentElement);
   // Per-page dedupe state, reset whenever the (redacted, fragment-free) URL changes, so SPA
   // navigations start fresh while repeated signals on one page are reported once.
@@ -515,14 +518,14 @@ export function createTracker(options: TrackerOptions): Tracker {
     if (on('outbound') || on('downloads') || on('cta')) {
       listen(document, 'click', (click) => {
         if (!(click.target instanceof Element) || ignored(click.target)) return;
-        const cta = on('cta') ? click.target.closest('[data-slimlytics-cta]') : null;
+        const cta = on('cta') ? closest(click.target, '[data-slimlytics-cta]') : null;
         if (cta && !ignored(cta)) {
           event('cta_click', {
-            cta: safeLabel(cta.getAttribute('data-slimlytics-cta')?.trim() ?? ''),
-            element: clip(cta.tagName.toLowerCase(), 32)
+            cta: safeLabel(attribute(cta, 'data-slimlytics-cta')?.trim() ?? ''),
+            element: cta instanceof HTMLFormElement ? 'form' : clip(cta.tagName.toLowerCase(), 32)
           });
         }
-        const anchor = click.target.closest('a[href]');
+        const anchor = closest(click.target, 'a[href]');
         if (!anchor || ignored(anchor)) return;
         let url: URL;
         try { url = new URL(anchor.getAttribute('href') ?? '', document.baseURI); } catch { return; }
@@ -546,14 +549,13 @@ export function createTracker(options: TrackerOptions): Tracker {
         const now = Date.now();
         if (now - (lastSubmit.get(form) ?? -Infinity) < FORM_REPEAT_MS) return;
 
-        // getAttribute, not form.id/form.action: named inputs can shadow those properties.
-        const label = (form.getAttribute('id') || form.getAttribute('name') || '').trim();
-        const method = (form.getAttribute('method') ?? 'get').toLowerCase();
+        const label = (attribute(form, 'id') || attribute(form, 'name') || '').trim();
+        const method = (attribute(form, 'method') ?? 'get').toLowerCase();
         const properties: EventProperties = {
           method: ['get', 'post', 'dialog'].includes(method) ? method : 'get'
         };
         if (label) properties.form = safeLabel(label);
-        const action = propertyUrl(form.getAttribute('action') || location.href);
+        const action = propertyUrl(attribute(form, 'action') || location.href);
         if (action) properties.action = action;
         if (event('form_submit', properties)) lastSubmit.set(form, now);
       });

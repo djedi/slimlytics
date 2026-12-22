@@ -182,6 +182,27 @@ describe('links and CTAs never collect DOM text or sensitive URLs', () => {
 });
 
 describe('form submissions', () => {
+  it.each(['getAttribute', 'closest'])('handles a control shadowing %s without bypassing ignore', async (key) => {
+    start({ autoEvents: { forms: true } });
+    const form = element('form', { name: 'join', method: 'post', action: '/join?private=yes' });
+    const input = document.createElement('input');
+    input.name = key;
+    input.value = secret();
+    form.append(input);
+    // JSDOM does not implement named control shadowing.
+    Object.defineProperty(form, key, { value: input });
+    form.setAttribute('data-slimlytics-ignore', '');
+    form.dispatchEvent(new Event('submit'));
+    await drain();
+    expect(named('form_submit')).toHaveLength(0);
+    form.removeAttribute('data-slimlytics-ignore');
+    form.dispatchEvent(new Event('submit'));
+    await drain();
+    expect(named('form_submit').map(e => e.properties)).toEqual([
+      { form: 'join', method: 'post', action: `${location.origin}/join` }
+    ]);
+  });
+
   it('records the form identifier but never field values', async () => {
     const value = secret();
     start({ autoEvents: { forms: true } });
