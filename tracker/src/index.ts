@@ -452,9 +452,12 @@ export function createTracker(options: TrackerOptions): Tracker {
     if (!changes || changes.some(change => change.target === meta || Array.from(change.addedNodes).includes(meta))) notFound();
   };
 
+  let initialPageTime: string | undefined;
   const recordPage = (properties?: EventProperties) => {
+    const pageContext = context(true);
+    initialPageTime ??= pageContext.timestamp;
     const sent = enqueue({
-      id: id(), type: 'page', ...context(true),
+      id: id(), type: 'page', ...pageContext,
       referrer: typeof document === 'undefined' || !document.referrer ? undefined : propertyUrl(document.referrer),
       properties
     });
@@ -706,6 +709,7 @@ export function createTracker(options: TrackerOptions): Tracker {
     if (vitalsSampled(options.webVitals) && typeof PerformanceObserver !== 'undefined' && enabled() && !signals().gpc && !documentIgnored()) {
       const supported = (PerformanceObserver as { supportedEntryTypes?: readonly string[] }).supportedEntryTypes ?? [];
       const landing = pageUrl(false);
+      const timestamp = initialPageTime ?? new Date().toISOString();
       const observers: PerformanceObserver[] = [];
       const drains: Array<() => void> = [];
       const addShift = clsWindow();
@@ -771,6 +775,7 @@ export function createTracker(options: TrackerOptions): Tracker {
       for (const type of ['keydown', 'pointerdown']) listen(window, type, closeLcp);
 
       const report = () => {
+        applyIgnoreToggle();
         discardIfIgnored();
         if (reported) return;
         drains.forEach((drain) => drain());
@@ -785,11 +790,26 @@ export function createTracker(options: TrackerOptions): Tracker {
         ];
         stop();
         // GPC strips event properties, so vitals would be empty; ignored documents opt out.
-        if (!landing || signals().gpc || documentIgnored()) return;
+        if (!landing || landing.length > 2048) return;
+        const epoch = optOutGeneration;
+        const consentAtSend = consentEpoch;
+        const valid = () => epoch === optOutGeneration && consentAtSend === consentEpoch
+          && enabled() && !signals().gpc && !documentIgnored();
+        if (!valid()) return;
+        const events: TrackerEvent[] = [];
         for (const [metric, value] of values) {
-          if (value === undefined || !Number.isFinite(value) || value < 0 || value > MAX_VITAL_MS) continue;
-          enqueue({ id: id(), type: 'event', ...context(), url: landing, name: WEB_VITAL_EVENT, properties: { metric, value } });
+          if (value === undefined || !Number.isFinite(value) || value < 0 || value > (metric === 'CLS' ? 100 : MAX_VITAL_MS)) continue;
+          events.push({ id: id(), type: 'event', timestamp, url: landing, name: WEB_VITAL_EVENT, properties: { metric, value } });
         }
+        if (!events.length) return;
+        // Start keepalive requests synchronously, even if a pageview is still in flight.
+        const deliver = async () => {
+          try {
+            if (await transport(endpoint, { sentAt: new Date().toISOString(), events }, valid)) return;
+          } catch { /* retry through the normal bounded queue if still permitted */ }
+          if (valid()) events.forEach(enqueue);
+        };
+        void deliver();
       };
       listen(document, 'visibilitychange', () => { if (document.visibilityState === 'hidden') report(); });
       listen(window, 'pagehide', () => { report(); void flush(); });

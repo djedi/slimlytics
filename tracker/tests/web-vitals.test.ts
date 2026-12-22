@@ -113,6 +113,47 @@ describe('web vitals collection', () => {
     expect(vitals()).toHaveLength(3);
   });
 
+  it('dispatches all vitals immediately while the initial pageview is pending', async () => {
+    let finish!: (ok: boolean) => void;
+    const pending = new Promise<boolean>((resolve) => { finish = resolve; });
+    start({ webVitals: true, autoTrack: true, batchSize: 1, transport: async (_, payload) => {
+      sent.push(...payload.events);
+      return payload.events[0].type === 'page' ? pending : true;
+    } });
+    emit('largest-contentful-paint', [{ startTime: 900 }]);
+    emit('event', [{ interactionId: 7, duration: 88 }]);
+    hide();
+    window.dispatchEvent(new Event('pagehide'));
+    finish(true);
+    expect(byMetric()).toEqual({ LCP: 900, INP: 88, CLS: 0 });
+    await tracker!.flush();
+    await tracker!.flush();
+    expect(vitals()).toHaveLength(3);
+  });
+
+  it('does not retry failed lifecycle delivery across consent revocation', async () => {
+    const transport = vi.fn(async () => false);
+    start({ webVitals: true, transport });
+    hide();
+    tracker!.consent('denied');
+    tracker!.consent('granted');
+    await tick();
+    await tracker!.flush();
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the initial pageview timestamp across midnight', async () => {
+    vi.useFakeTimers();
+    try {
+      vi.setSystemTime(new Date('2026-12-20T23:59:50Z'));
+      start({ webVitals: true, autoTrack: true });
+      await tracker!.flush();
+      vi.setSystemTime(new Date('2026-12-21T00:01:00Z'));
+      hide();
+      expect(vitals()[0]?.timestamp).toBe('2026-12-20T23:59:50.000Z');
+    } finally { vi.useRealTimers(); }
+  });
+
   it('reports on pagehide as well and stops observing afterwards', async () => {
     start({ webVitals: true });
     emit('largest-contentful-paint', [{ startTime: 900 }]);

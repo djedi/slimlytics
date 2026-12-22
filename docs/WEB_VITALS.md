@@ -61,7 +61,9 @@ modified tracker cannot store extra data.
   late), plus two passive input listeners and a `visibilitychange` / `pagehide` hook. They are
   disconnected after the report and on `destroy()`.
 - Each document reports once. SPA route changes do not create new reports because browsers do
-  not emit LCP for soft navigations. Metrics stay attributed to the landing page.
+  not emit LCP for soft navigations. Metrics use the landing URL and initial pageview time
+  (tracker initialization time for manual tracking), even across midnight. Delivery starts
+  immediately at first hide without waiting for a pending pageview request.
 - Only the 500 slowest interaction candidates are retained, including late interactions.
 
 ## Privacy and consent
