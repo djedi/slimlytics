@@ -332,6 +332,35 @@ export interface AiPlatformVisibility {
   topPages: AiPage[];
   crawledPages: { path: string; crawls: number }[];
 }
+export type RevenueChannel = 'ai' | 'search' | 'direct' | 'other' | 'unknown';
+export interface RevenueChannelRow {
+  channel: RevenueChannel;
+  /** Null for the unknown channel, which has no sessions. */
+  visitors: number | null;
+  customers: number;
+  conversions: number;
+  grossRevenue: number;
+  refunds: number;
+  netRevenue: number;
+  revenuePerVisitor: number | null;
+}
+export interface RevenueCurrencyReport {
+  currency: string;
+  channels: RevenueChannelRow[];
+  total: Omit<RevenueChannelRow, 'channel'>;
+  events: { eventName: string; goal: string | null; conversions: number; netRevenue: number }[];
+}
+export interface RevenueAttributionReport {
+  from: string;
+  to: string;
+  enabled: boolean;
+  /** Whether the caller may change the opt-in (viewers may not). */
+  canEdit: boolean;
+  visitors: number;
+  currencies: string[];
+  byCurrency: RevenueCurrencyReport[];
+  limits: string[];
+}
 export interface AiVisibilityReport {
   from: string;
   to: string;
@@ -865,6 +894,8 @@ export class ApiClient {
   refreshSeoTasks(id: string, period: Period = 28) { return this.request<SeoTaskList>(`/sites/${id}/seo-tasks/refresh?${dateQuery(period, this.zone(id))}`, { method: 'POST' }); }
   seoTask(id: string, taskId: string) { return this.request<SeoTaskDetail>(`/sites/${id}/seo-tasks/${taskId}`); }
   updateSeoTask(id: string, taskId: string, update: { action: SeoTaskAction; days?: number; note?: string }) { return this.request<SeoTask>(`/sites/${id}/seo-tasks/${taskId}`, { method: 'PATCH', body: JSON.stringify(update) }); }
+  revenueAttribution(id: string, period: Period = 28) { return this.request<RevenueAttributionReport>(`/sites/${id}/revenue-attribution?${dateQuery(period, this.zone(id))}`); }
+  setRevenueAttribution(id: string, enabled: boolean) { return this.request<{ enabled: boolean }>(`/sites/${id}/revenue-attribution`, { method: 'PUT', body: JSON.stringify({ enabled }) }); }
   aiVisibility(id: string, period: Period = 28) { return this.request<AiVisibilityReport>(`/sites/${id}/ai-visibility?${dateQuery(period, this.zone(id))}`); }
   searchLandings(id: string, period: Period = 28) { return this.request<SearchLandingsReport>(`/sites/${id}/reports/search-landings?${dateQuery(period, this.zone(id))}`); }
   searchConsoleReport(id: string, dimension: SearchConsoleDimension = 'query', period: Period = 28) { return this.request<SearchConsoleRow[]>(`/sites/${id}/reports/search-console?${dateQuery(period, this.zone(id))}&dimension=${dimension}`, {}, () => demoSearchConsole(dimension, periodDays(period))); }

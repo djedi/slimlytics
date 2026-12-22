@@ -146,8 +146,9 @@ pub async fn classify_rapid_visitors(pool: &PgPool, days: i64) -> Result<u64, sq
     Ok(changed)
 }
 
-/// Delete at most `batch_size` raw events that have exceeded their site's retention period.
-/// Related stream and goal-completion rows are removed by foreign-key cascades.
+/// Delete at most `batch_size` raw events, and at most `batch_size` server-reported
+/// conversions, that have exceeded their site's retention period. Related stream and
+/// goal-completion rows are removed by foreign-key cascades.
 pub async fn prune_expired_events(pool: &PgPool, batch_size: i64) -> Result<u64, sqlx::Error> {
     let limit = batch_size.clamp(1, 10_000);
     let result = sqlx::query(
@@ -167,7 +168,18 @@ pub async fn prune_expired_events(pool: &PgPool, batch_size: i64) -> Result<u64,
     .bind(limit)
     .execute(pool)
     .await?;
-    Ok(result.rows_affected())
+    // Server-reported conversions follow the same retention; refunds of an expired sale
+    // cascade with it.
+    let conversions = sqlx::query(
+        "DELETE FROM revenue_conversions c WHERE c.id IN (
+           SELECT c2.id FROM revenue_conversions c2 JOIN sites s ON s.id=c2.site_id
+           WHERE c2.occurred_at < now() - make_interval(days => s.retention_days)
+           LIMIT $1)",
+    )
+    .bind(limit)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() + conversions.rows_affected())
 }
 
 /// Remove OAuth state that can no longer be used: expired authorization codes, refresh
