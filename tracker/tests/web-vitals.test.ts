@@ -261,6 +261,33 @@ describe('web vitals collection', () => {
     expect(vitals()).toHaveLength(0);
   });
 
+  it('counts fast interactions that did not produce event entries', async () => {
+    start({ webVitals: true });
+    vi.stubGlobal('performance', { interactionCount: 100 });
+    emit('event', [600, 320, 80].map((duration, i) => ({ interactionId: i + 1, duration })));
+    hide();
+    await tick();
+    expect(byMetric().INP).toBe(80);
+  });
+
+  it('does not substitute a lone outlier for an unobserved rank', async () => {
+    start({ webVitals: true });
+    vi.stubGlobal('performance', { interactionCount: 100 });
+    emit('event', [{ interactionId: 7, duration: 600 }]);
+    hide();
+    await tick();
+    expect(byMetric().INP).toBeUndefined();
+  });
+
+  it('keeps late slow interactions and estimates total count from ID gaps', async () => {
+    start({ webVitals: true });
+    emit('event', Array.from({ length: 500 }, (_, i) => ({ interactionId: 7 * (i + 1), duration: 48 })));
+    emit('event', Array.from({ length: 20 }, (_, i) => ({ interactionId: 7 * (600 - i), duration: 2000 - i * 8 })));
+    hide();
+    await tick();
+    expect(byMetric().INP).toBe(1904);
+  });
+
   it('omits INP when there were no interactions', async () => {
     start({ webVitals: true });
     emit('largest-contentful-paint', [{ startTime: 800 }]);

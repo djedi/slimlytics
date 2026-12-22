@@ -77,10 +77,11 @@ export function computeCls(shifts: ReadonlyArray<{ startTime: number; value: num
 }
 
 /** INP approximation: the worst interaction, skipping one per 50 interactions (≈ p98). */
-export function computeInp(durations: readonly number[]): number | undefined {
+export function computeInp(durations: readonly number[], total = durations.length): number | undefined {
   if (durations.length === 0) return undefined;
   const sorted = [...durations].sort((a, b) => b - a);
-  return sorted[Math.min(sorted.length - 1, Math.floor(sorted.length / 50))];
+  // If the requested rank wasn't observed, don't substitute a slower outlier.
+  return sorted[Math.floor(Math.max(total, sorted.length) / 50)];
 }
 
 /** Web vitals options from `data-web-vitals="true"` and `data-web-vitals-sample="0.25"`. */
@@ -710,6 +711,8 @@ export function createTracker(options: TrackerOptions): Tracker {
       const addShift = clsWindow();
       let cls = 0;
       const interactions = new Map<number, number>();
+      let minId = Infinity;
+      let maxId = 0;
       // LCP is meaningless for a page that loaded in the background, and final after input.
       let lcpOpen = document.visibilityState !== 'hidden';
       let lcp: number | undefined;
@@ -745,10 +748,21 @@ export function createTracker(options: TrackerOptions): Tracker {
       });
       const onInteraction = (entry: PerformanceEntry & Record<string, unknown>) => {
         const key = Number(entry.interactionId);
-        if (!(key > 0) || (!interactions.has(key) && interactions.size >= MAX_INTERACTIONS)) return;
+        if (!(key > 0)) return;
+        minId = Math.min(minId, key);
+        maxId = Math.max(maxId, key);
+        if (!interactions.has(key) && interactions.size >= MAX_INTERACTIONS) {
+          let fastest = key;
+          let shortest = entry.duration;
+          for (const [id, duration] of interactions) {
+            if (duration < shortest) { fastest = id; shortest = duration; }
+          }
+          if (fastest === key) return;
+          interactions.delete(fastest);
+        }
         interactions.set(key, Math.max(interactions.get(key) ?? 0, entry.duration));
       };
-      observe('event', onInteraction, { durationThreshold: 40 });
+      observe('event', onInteraction, { durationThreshold: 16 });
       observe('first-input', onInteraction);
       const closeLcp = () => {
         if (lcpOpen) drains.forEach((drain) => drain());
@@ -760,7 +774,10 @@ export function createTracker(options: TrackerOptions): Tracker {
         discardIfIgnored();
         if (reported) return;
         drains.forEach((drain) => drain());
-        const inp = computeInp([...interactions.values()]);
+        // Older Chromium lacks interactionCount but increments interaction IDs by seven.
+        const total = (performance as Performance & { interactionCount?: number }).interactionCount
+          ?? (maxId ? 1 + Math.round((maxId - minId) / 7) : 0);
+        const inp = computeInp([...interactions.values()], total);
         const values: Array<[WebVitalMetric, number | undefined]> = [
           ['LCP', lcp === undefined ? undefined : Math.round(lcp)],
           ['INP', inp === undefined ? undefined : Math.round(inp)],

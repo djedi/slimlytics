@@ -47,9 +47,10 @@ modified tracker cannot store extra data.
 
 - **LCP**: the last `largest-contentful-paint` entry before the first key press or pointer
   down. It is not reported for pages loaded in a background tab.
-- **INP**: the slowest interaction (grouped by `interactionId`, from `event` entries ≥ 40 ms and
-  `first-input`), skipping one per 50 interactions (≈ p98), like the `web-vitals` library. It is
-  **omitted** when the visitor did not interact.
+- **INP**: group `event` entries (16 ms threshold) and `first-input` by `interactionId` and
+  skip one slowest interaction per 50 document interactions (≈ p98). We use the browser's
+  `performance.interactionCount` or estimate from ID gaps assuming Chromium's step of seven.
+  INP is omitted if there was no interaction or the requested rank wasn't captured.
 - **CLS**: the largest session window of layout shifts not caused by recent input (shifts < 1 s
   apart, window ≤ 5 s). It is reported as `0` when the browser supports layout-shift but nothing
   moved.
@@ -61,7 +62,7 @@ modified tracker cannot store extra data.
   disconnected after the report and on `destroy()`.
 - Each document reports once. SPA route changes do not create new reports because browsers do
   not emit LCP for soft navigations. Metrics stay attributed to the landing page.
-- Interaction tracking is capped at 500 distinct interactions per page.
+- Only the 500 slowest interaction candidates are retained, including late interactions.
 
 ## Privacy and consent
 
