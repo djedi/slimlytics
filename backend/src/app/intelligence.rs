@@ -55,7 +55,7 @@ fn description(tool: &str) -> &'static str {
     match tool {
         "portfolio_overview" => "Visitors and page views for every site you can see over the last 7, 14 or 28 complete days, compared with the period before, with each site's firing alerts.",
         "portfolio_attention" => "Ranked problems and opportunities across your sites (tracking outages, unusual traffic, new referrals, declining organic pages, device conversion drops, AI referral changes), each with evidence, a recommendation and a link.",
-        "seo_opportunities" => "Search Console and Bing quick wins (queries ranking 4-20 with a click-through gap) and rising queries across your sites, ranked by potential clicks. Sites without a connected search engine are listed in coverage.",
+        "seo_opportunities" => "Search Console and Bing quick wins (queries ranking 4-20 with a click-through gap) and rising queries across your sites, ranked by estimated potential clicks per covered day. Sites without a connected search engine are listed in coverage.",
         "content_decay" => "Pages losing traffic across your sites: declining organic landing pages from first-party analytics and decaying or inactive pages from Search Console and Bing, ranked by traffic lost.",
         "traffic_changes" => "Significant site-wide traffic changes, new referring sites and AI assistant referral changes across your sites.",
         "conversion_opportunities" => "Conversion problems across your sites: device conversion-rate drops and goals whose completions fell sharply or stopped.",
@@ -460,10 +460,10 @@ async fn overview(
         let (split, end, start) = window.bounds;
         let counts: Result<(i64, i64, i64, i64), _> = sqlx::query_as(
             "SELECT count(DISTINCT visitor_id) FILTER (WHERE occurred_at >= $2), \
-               count(*) FILTER (WHERE occurred_at >= $2), \
+               count(*) FILTER (WHERE occurred_at >= $2 AND event_name='pageview'), \
                count(DISTINCT visitor_id) FILTER (WHERE occurred_at < $2), \
-               count(*) FILTER (WHERE occurred_at < $2) \
-             FROM events WHERE site_id=$1 AND traffic_class='human' AND event_name='pageview' \
+               count(*) FILTER (WHERE occurred_at < $2 AND event_name='pageview') \
+             FROM events WHERE site_id=$1 AND traffic_class='human' \
                AND occurred_at >= $3 AND occurred_at < $4",
         )
         .bind(site.id)
@@ -657,6 +657,19 @@ fn merge_partial(partial: &mut Vec<Value>, more: Vec<Value>) {
     }
 }
 
+/// Rising-query growth is impressions/day, not clicks. Estimate clicks at observed CTR.
+fn daily_potential(entry: &Value, covered_days: i64) -> f64 {
+    let days = covered_days.max(1) as f64;
+    if let Some(total) = entry["potentialClicks"].as_f64() {
+        return total / days;
+    }
+    let clicks = entry["clicks"].as_f64().unwrap_or_default();
+    match entry["increasePerDay"].as_f64() {
+        Some(gain) => gain * clicks / entry["impressions"].as_f64().unwrap_or_default().max(1.0),
+        None => clicks / days, // Newly reported query, no baseline.
+    }
+}
+
 /// SEO quick wins and rising queries (or, for content decay, decaying and inactive pages) from
 /// each connected search engine. Sites with no connected engine are `notConnected`.
 async fn seo(
@@ -727,7 +740,14 @@ async fn seo(
                     // A comparable "size" for ranking across kinds.
                     let key = if decay { "lost" } else { "potential" };
                     // An inactive page lost all its clicks: spread them over the period.
-                    let size = if kind == "searchInactive" {
+                    let size = if !decay {
+                        daily_potential(
+                            entry,
+                            source["coverage"]["current"]["coveredDays"]
+                                .as_i64()
+                                .unwrap_or(days),
+                        )
+                    } else if kind == "searchInactive" {
                         value
                             / source["coverage"]["previous"]["coveredDays"]
                                 .as_f64()
@@ -1181,6 +1201,15 @@ mod tests {
         assert_eq!(kept[0]["n"], 0);
         let (kept, total, truncated) = bounded(items, 50);
         assert_eq!((kept.len(), total, truncated), (12, 12, false));
+    }
+
+    #[test]
+    fn seo_scores_are_clicks_per_covered_day() {
+        let rising = json!({"increasePerDay":50,"impressions":1000,"clicks":100});
+        assert_eq!(daily_potential(&rising, 20), 5.0);
+        assert_eq!(daily_potential(&json!({"potentialClicks":20}), 20), 1.0);
+        let new_query = json!({"increasePerDay":null,"impressions":100,"clicks":40});
+        assert_eq!(daily_potential(&new_query, 20), 2.0);
     }
 
     #[test]

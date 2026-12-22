@@ -11,9 +11,9 @@ match the dashboard.
 
 | Tool | What it answers | Built from |
 | --- | --- | --- |
-| `portfolio_overview` | Visitors and page views per site vs the previous period, plus each site's firing alerts | Human page views |
+| `portfolio_overview` | Visitors and page views per site vs the previous period, plus each site's firing alerts | Distinct visitors across all human events; only pageview events count as views |
 | `portfolio_attention` | Ranked problems and opportunities | [Needs attention](ATTENTION.md) |
-| `seo_opportunities` | Quick wins and rising queries, by potential clicks | [SEO opportunities](SEO_OPPORTUNITIES.md) (Search Console, Bing) |
+| `seo_opportunities` | Quick wins and rising queries, by estimated clicks per covered day (`potential`): quick-win totals divided by covered days, rising impression gains per day times observed CTR, or current clicks per covered day for newly reported queries | [SEO opportunities](SEO_OPPORTUNITIES.md) (Search Console, Bing) |
 | `content_decay` | Pages losing traffic, by traffic lost per day | Attention `organicDecline`, plus SEO decaying and inactive pages |
 | `traffic_changes` | Big site-wide traffic changes, new referrers, AI referral changes | Attention |
 | `conversion_opportunities` | Device conversion-rate drops; goals that fell 40% or more (from at least 5 completions) or stopped | Attention, goal completions |

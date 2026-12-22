@@ -221,6 +221,9 @@ async fn portfolio_intelligence_is_equivalent_over_api_and_mcp() {
     pageviews(&pool, shop, 2, 40, Some("news.example")).await;
     pageviews(&pool, blog, 10, 30, None).await;
     pageviews(&pool, blog, 2, 30, None).await;
+    sqlx::query("INSERT INTO events(site_id,occurred_at,visitor_id,session_id,event_name,url,path,device_type)
+        SELECT $1,now()-n*interval '1 day','custom-only','custom-only','signup','https://example.test/','/','desktop' FROM (VALUES (2),(10)) AS t(n)")
+        .bind(blog).execute(&pool).await.unwrap();
     pageviews(&pool, foreign, 2, 300, Some("secret-partner.example")).await;
     // A firing alert on Shop, and an unread notification for it.
     let rule: Uuid = sqlx::query_scalar(
@@ -403,6 +406,12 @@ async fn portfolio_intelligence_is_equivalent_over_api_and_mcp() {
     assert_eq!(status, StatusCode::OK, "{narrowed}");
     assert_eq!(narrowed["coverage"]["sitesInScope"], 1);
     assert_eq!(narrowed["alerts"]["firing"], 0);
+    for row in [&weekly["items"][0], &narrowed["items"][0]] {
+        assert_eq!(row["visitors"], 31);
+        assert_eq!(row["previousVisitors"], 31);
+    }
+    assert_eq!(narrowed["items"][0]["pageViews"], 30);
+    assert_eq!(narrowed["items"][0]["previousPageViews"], 30);
     let mcp_narrowed = mcp(
         &router,
         &reader,
