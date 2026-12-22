@@ -32,8 +32,8 @@ Viewers on a site can't see, create or revoke links. A site can have at most 50 
 
 Counts compare with the preceding period. Charts and tables include both visitors and views.
 Check the site name, page paths and campaign labels for private information before publishing.
-Current site path exclusions also suppress historical top-page rows on cached reads; they do not
-retroactively change totals. Configure reverse proxies to omit or redact `/share/`, `/embed/`
+Exclusions change shared totals and rankings without deleting the underlying events.
+Configure reverse proxies to omit or redact `/share/`, `/embed/`
 and `/api/shared/` URLs from access logs. The frontend skips its analytics script on these pages.
 
 ## What is never shared
