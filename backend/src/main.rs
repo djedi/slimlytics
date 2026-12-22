@@ -454,6 +454,30 @@ async fn main() -> Result<()> {
             }
         }
     });
+    // Alert destinations (Slack, Discord, Telegram, signed webhooks): fan out and deliver.
+    let destination_pool = pool.clone();
+    let destination_identity_secret = report_identity_secret.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            interval.tick().await;
+            match slimlytics_backend::destinations::deliver_destinations(
+                &destination_pool,
+                &destination_identity_secret,
+                &slimlytics_backend::destinations::HttpTransport,
+                chrono::Utc::now(),
+            )
+            .await
+            {
+                Ok(summary) if summary != Default::default() => {
+                    tracing::info!(?summary, "alert destinations processed")
+                }
+                Ok(_) => {}
+                Err(error) => tracing::error!(%error, "alert destination delivery failed"),
+            }
+        }
+    });
     let report_pool = pool;
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));

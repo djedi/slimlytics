@@ -141,6 +141,106 @@
         }
       }
     },
+    "/api/account/alert-destinations": {
+      "get": {
+        "tags": ["Account"],
+        "summary": "The caller's Slack, Discord, Telegram and webhook alert destinations",
+        "description": "Session only. Credentials are never returned; `target` is a non-secret hint. Each destination lists its five most recent deliveries.",
+        "operationId": "listAlertDestinations",
+        "responses": {
+          "200": {"description": "Destinations and the per-user limit", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      },
+      "post": {
+        "tags": ["Account"],
+        "summary": "Add an alert destination",
+        "description": "Session only. `kind` is slack, discord, telegram or webhook. Slack and Discord need their incoming webhook `url`; Telegram needs `botToken` and `chatId`; webhooks need a public https `url`. Optional filters: `siteIds` (sites you own or administer; empty = all), `kinds` (alert kinds; empty = all), `transitions` (triggered/recovered). Webhooks return `signingSecret` once.",
+        "operationId": "createAlertDestination",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["kind", "name"], "properties": {
+          "kind": {"type": "string", "enum": ["slack", "discord", "telegram", "webhook"]},
+          "name": {"type": "string", "minLength": 1, "maxLength": 80},
+          "url": {"type": "string", "format": "uri", "writeOnly": true},
+          "botToken": {"type": "string", "writeOnly": true},
+          "chatId": {"type": "string"},
+          "siteIds": {"type": "array", "items": {"type": "string", "format": "uuid"}},
+          "kinds": {"type": "array", "items": {"type": "string"}},
+          "transitions": {"type": "array", "items": {"type": "string", "enum": ["triggered", "recovered"]}, "minItems": 1}
+        }}}}},
+        "responses": {
+          "201": {"description": "The destination (webhooks include signingSecret once)", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"$ref": "#/components/responses/Forbidden"}
+        }
+      }
+    },
+    "/api/account/alert-destinations/{destinationId}": {
+      "patch": {
+        "tags": ["Account"],
+        "summary": "Rename, re-filter, replace the credential of, pause (enabled=false) or resume an alert destination",
+        "description": "Session only. Pausing cancels queued deliveries; resuming forwards only notifications created afterwards. Revoked destinations return 400.",
+        "operationId": "updateAlertDestination",
+        "parameters": [{"name": "destinationId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object"}}}},
+        "responses": {
+          "200": {"description": "The destination", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"$ref": "#/components/responses/Forbidden"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      },
+      "delete": {
+        "tags": ["Account"],
+        "summary": "Delete an alert destination and its delivery history",
+        "operationId": "deleteAlertDestination",
+        "parameters": [{"name": "destinationId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "204": {"description": "Deleted"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/account/alert-destinations/{destinationId}/test": {
+      "post": {
+        "tags": ["Account"],
+        "summary": "Queue a test delivery (one attempt, sent within a minute)",
+        "operationId": "testAlertDestination",
+        "parameters": [{"name": "destinationId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "202": {"description": "Queued", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "429": {"description": "A test is already queued"}
+        }
+      }
+    },
+    "/api/account/alert-destinations/{destinationId}/rotate-secret": {
+      "post": {
+        "tags": ["Account"],
+        "summary": "Rotate a webhook destination's signing secret (returned once)",
+        "operationId": "rotateAlertDestinationSecret",
+        "parameters": [{"name": "destinationId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "200": {"description": "The destination with its new signingSecret", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/account/alert-destinations/{destinationId}/revoke": {
+      "post": {
+        "tags": ["Account"],
+        "summary": "Permanently revoke a destination: erase its credential and cancel queued deliveries",
+        "operationId": "revokeAlertDestination",
+        "parameters": [{"name": "destinationId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "200": {"description": "The revoked destination", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
     "/api/account/briefings/verification": {
       "post": {
         "tags": ["Account"],

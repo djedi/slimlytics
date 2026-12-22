@@ -22,6 +22,90 @@ When you save a webhook alert, the response shows its signing secret once. Each 
 JSON `POST` with `x-slimlytics-signature: sha256=<base64url HMAC-SHA256 of the body>`. Webhook
 URLs must be public `https://` hosts on port 443 (the same rules as scheduled report webhooks).
 
+## Destinations: Slack, Discord, Telegram and webhooks
+
+Besides each rule's own channel, you can forward your alerts to chat apps or your own endpoint.
+Open **Account → Alert destinations** and add one:
+
+| Type | What to paste | Where to get it |
+| --- | --- | --- |
+| Slack | Incoming webhook URL `https://hooks.slack.com/services/…` | Slack app → *Incoming Webhooks* |
+| Discord | Webhook URL `https://discord.com/api/webhooks/<id>/<token>` | Channel settings → *Integrations → Webhooks* |
+| Telegram | Bot token `123456:ABC…` and a chat id (`-100…` or `@channel`) | @BotFather; add the bot to the chat |
+| Webhook | Any public `https://` URL on port 443 | Your service |
+
+**Filters.** Each destination receives the alerts you have turned on that match all of its filters:
+*sites* (none ticked = every site you own or administer), *alert types* (none = all) and *send*
+(alerts, recoveries or both). Changing filters or replacing credentials starts a new delivery
+window: older notifications, including pending retries, are not sent under the new settings.
+
+**Who can send.** Destinations are personal and need a signed-in session (API tokens cannot list or
+change them, since they hold credentials). Because they send site figures outside Slimlytics, only
+alerts for sites where you are an **owner or admin** are forwarded; a site filter may only name such
+sites, and the check is repeated at delivery time, so losing the role stops delivery.
+
+**Validation.** Slack and Discord URLs must be their services' webhook endpoints, Telegram tokens
+and chat ids must have the right shape, and webhook URLs must be public HTTPS hosts (loopback,
+private, link-local and IPv6-literal private addresses are refused, and DNS is re-checked before
+each request; redirects are not followed).
+
+**Secrets.** URLs and bot tokens are encrypted (AES-256-GCM) and never returned by the API; the
+list shows only a hint such as `hooks.slack.com` or `bot 123456 → chat -100…`. Stored errors are
+redacted of the credential and of any token-like string.
+
+**Test delivery.** *Send test* queues one `slimlytics.test` message (one attempt, sent within a
+minute under normal load); use *Refresh deliveries* to see its result. One test may be outstanding at a time (`429`).
+
+**Delivery, rate limits and retries.** Every minute the worker (`destinations::deliver_destinations`)
+copies new notifications into a per-destination queue, at most once each, then sends them in order.
+`429` responses wait for `Retry-After` (header, or Telegram/Discord body field), capped at one
+hour; timeouts, network errors, `408`, `425` and `5xx` back off 1, 4, 16 and 64 minutes. After 5
+attempts the delivery is `failed`. Other `4xx` responses fail at once. `401`, `403`, `404` or `410`
+(a deleted webhook or revoked token) **pause the destination** immediately, as do 3 consecutive
+failed deliveries; fix it and press **Resume**.
+
+**Pause, rotate, revoke, delete.** *Pause* cancels queued deliveries; *Resume* forwards only alerts
+raised afterwards. *Rotate secret* (webhooks) issues a new signing secret and invalidates the old one.
+Retryable requests keep their backoff and attempt count across rotation and use the new key on retry.
+*Revoke* erases the stored credential, cancels queued deliveries and cannot be undone; a revoked
+destination can only be deleted. Chat messages contain one line (site name, domain and alert
+title) with Slack control characters escaped, Discord mentions disabled and Telegram sent as
+plain text.
+
+### Verifying generic webhooks
+
+Each request carries:
+
+```
+x-slimlytics-delivery: <uuid>              # stable across retries; deduplicate on it
+x-slimlytics-timestamp: <unix seconds>
+x-slimlytics-signature: v1=<base64url(HMAC-SHA256(secret, "<timestamp>.<raw body>"))>
+```
+
+Recompute the signature over the raw body, compare in constant time and reject timestamps more
+than five minutes old. The body is the alert payload below plus `deliveryId`. (Rule-level webhooks
+from the *Send to* setting keep their original `sha256=` body signature.)
+
+```python
+import base64, hashlib, hmac, time
+def verify(secret: str, headers, body: bytes) -> bool:
+    ts = headers["x-slimlytics-timestamp"]
+    mac = hmac.new(secret.encode(), f"{ts}.".encode() + body, hashlib.sha256).digest()
+    expected = "v1=" + base64.urlsafe_b64encode(mac).rstrip(b"=").decode()
+    return hmac.compare_digest(expected, headers["x-slimlytics-signature"]) and abs(time.time() - int(ts)) < 300
+```
+
+### Destination API
+
+Session only; see `docs/openapi.json`.
+
+* `GET /api/account/alert-destinations` — destinations with their five latest deliveries.
+* `POST /api/account/alert-destinations` — `{ kind, name, url | botToken+chatId, siteIds, kinds, transitions }`
+  → `201` (webhooks include `signingSecret` once). At most 20 per user.
+* `PATCH /api/account/alert-destinations/{id}` — any of `name`, `enabled`, filters, or a replacement credential.
+* `POST …/{id}/test` → `202`; `POST …/{id}/rotate-secret`; `POST …/{id}/revoke`; `DELETE …/{id}` → `204`.
+* Changes to revoked destinations, and tests of paused ones, return `400`.
+
 ## Alert kinds
 
 | Kind | Threshold (default) | Fires when | Available when |
@@ -113,6 +197,14 @@ Example webhook payload:
 cargo test --manifest-path backend/Cargo.toml --lib alerts          # decisions, thresholds, backoff
 TEST_DATABASE_URL=postgres://… cargo test --manifest-path backend/Cargo.toml --test alerts -- --include-ignored
 cd frontend && npx vitest run tests/alerts.test.ts
+
+# Destinations (#146)
+cargo test --manifest-path backend/Cargo.toml --lib destinations   # validation, signing, redaction, 429/5xx/4xx
+TEST_DATABASE_URL=postgres://… cargo test --manifest-path backend/Cargo.toml --test alert_destinations -- --include-ignored
+cd frontend && npx vitest run tests/alert-destinations.test.ts
 ```
 
-The integration test uses only generated users, passwords and sites in a disposable database.
+The integration tests use only generated users, passwords and sites in a disposable database. The
+destination test never opens a network connection: a local scripted transport records each request
+and answers with success, `429` + `Retry-After`, `5xx`, `404` or a connection error, and every
+webhook URL and bot token in it is generated at runtime.

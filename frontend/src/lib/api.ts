@@ -3,6 +3,7 @@ import { trafficQuery, type TrafficView } from './traffic-view';
 import { EMPTY_PORTFOLIO, type Portfolio, type PortfolioGroup } from './portfolio';
 import type { BriefingCadence, BriefingDelivery, BriefingInput, BriefingPreview, BriefingSettings, BriefingSubscription } from './briefings';
 import type { AlertKind, AlertNotification, AlertRule, AlertRuleInput, AlertRuleList, NotificationList } from './alerts';
+import type { AlertDestination, DestinationInput, DestinationList } from './alertDestinations';
 import { EMPTY_ATTENTION, type AttentionDays, type AttentionReport, type AttentionSort } from './attention';
 
 export interface TrendPoint { date: string; visitors: number; pageViews: number }
@@ -665,6 +666,26 @@ export class ApiClient {
   notifications(limit = 50) { return this.request<NotificationList>(`/account/notifications?limit=${limit}`, {}, () => ({ notifications: [], unread: 0 })); }
   retryNotification(id: string) { return this.request<AlertNotification>(`/account/notifications/${encodeURIComponent(id)}/retry`, { method: 'POST' }); }
   readNotification(id: string) { return this.request<AlertNotification>(`/account/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }); }
+  /** The caller's Slack, Discord, Telegram and webhook alert destinations. Credentials are write-only. */
+  alertDestinations() { return this.request<DestinationList>('/account/alert-destinations', {}, () => ({ destinations: [], limit: 20 })); }
+  createAlertDestination(input: DestinationInput) {
+    return this.request<AlertDestination>('/account/alert-destinations', { method: 'POST', body: JSON.stringify(input) });
+  }
+  updateAlertDestination(id: string, input: DestinationInput) {
+    return this.request<AlertDestination>(`/account/alert-destinations/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify(input) });
+  }
+  testAlertDestination(id: string) {
+    return this.request<{ deliveryId: string; status: string }>(`/account/alert-destinations/${encodeURIComponent(id)}/test`, { method: 'POST' });
+  }
+  rotateAlertDestinationSecret(id: string) {
+    return this.request<AlertDestination>(`/account/alert-destinations/${encodeURIComponent(id)}/rotate-secret`, { method: 'POST' });
+  }
+  revokeAlertDestination(id: string) {
+    return this.request<AlertDestination>(`/account/alert-destinations/${encodeURIComponent(id)}/revoke`, { method: 'POST' });
+  }
+  deleteAlertDestination(id: string) {
+    return this.request<void>(`/account/alert-destinations/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
   /** The caller's daily briefing and weekly report settings and recent deliveries. */
   briefings() {
     return this.request<BriefingSettings>('/account/briefings', {}, () => ({ email: '', emailAvailable: false, emailVerified: false, aiAvailable: false, subscriptions: [], deliveries: [] }));
