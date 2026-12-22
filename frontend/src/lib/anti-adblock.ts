@@ -49,9 +49,39 @@ function regexEscape(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
-export function antiAdblockSnippet(jsPath: string): string {
+/** Automatic tracker events, mirroring the tracker's `AutoEventKey`. */
+export type AutoEventKey = 'outbound' | 'downloads' | 'forms' | 'scroll' | 'cta' | 'errors' | 'notFound' | 'video';
+export type AutoEvents = Partial<Record<AutoEventKey, boolean>>;
+
+export const AUTO_EVENT_OPTIONS: ReadonlyArray<{ key: AutoEventKey; label: string; hint: string; defaultOn: boolean }> = [
+  { key: 'outbound', label: 'Outbound links', hint: 'Clicks to other sites (origin and path only).', defaultOn: false },
+  { key: 'downloads', label: 'File downloads', hint: 'Clicks on PDF, ZIP, CSV and similar files.', defaultOn: false },
+  { key: 'forms', label: 'Form submissions', hint: 'Form id or name only, never field values.', defaultOn: false },
+  { key: 'scroll', label: 'Scroll depth', hint: '25, 50, 75 and 100% once per page.', defaultOn: false },
+  { key: 'cta', label: 'CTA clicks', hint: 'Elements marked data-slimlytics-cta="name".', defaultOn: false },
+  { key: 'errors', label: 'JavaScript errors', hint: 'Error classes and locations, at most 5 per page.', defaultOn: false },
+  { key: 'notFound', label: '404 pages', hint: 'Pages with <meta name="slimlytics-status" content="404">; feeds 404 spike alerts.', defaultOn: false },
+  { key: 'video', label: 'Video engagement', hint: 'Play, 25/50/75% progress and completion.', defaultOn: false }
+];
+
+/** The `data-auto-events` value for `selected`, listing only differences from the defaults. */
+export function autoEventsAttribute(selected: AutoEvents = {}): string {
+  const enabled: string[] = [];
+  const disabled: string[] = [];
+  for (const option of AUTO_EVENT_OPTIONS) {
+    const value = selected[option.key];
+    if (value === undefined || value === option.defaultOn) continue;
+    (value ? enabled : disabled).push(value ? option.key : `-${option.key}`);
+  }
+  return [...enabled, ...disabled].join(',');
+}
+
+export function antiAdblockSnippet(jsPath: string, autoEvents?: AutoEvents): string {
   if (!validAntiAdblockPath(jsPath, 'js')) throw new Error('Invalid JavaScript path');
-  return `<script async src="${jsPath}"></script>`;
+  const attribute = autoEventsAttribute(autoEvents);
+  return attribute
+    ? `<script async src="${jsPath}" data-auto-events="${attribute}"></script>`
+    : `<script async src="${jsPath}"></script>`;
 }
 
 export function proxyConfig(config: AntiAdblockConfig, site: ProxySite, analyticsOrigin: string): string {
@@ -162,5 +192,6 @@ export function trackerBootstrapSource(trackerSource: string, writeKey: string, 
   const config: AntiAdblockConfig = { serverType: 'caddy', jsPath: '/proxyx.js', beaconPath };
   assertConfig(config, writeKey);
   const options = JSON.stringify({ writeKey, endpoint: beaconPath, appendWriteKey: false });
-  return `${trackerSource}\n;window.Slimlytics.init(${options});\n`;
+  // `data-auto-events` / `data-scroll-thresholds` on the installed script tag choose automatic events.
+  return `${trackerSource}\n;window.Slimlytics.init(Object.assign(${options}, { consent: document.currentScript?.dataset.consent === "denied" ? "denied" : "granted", gpcMode: document.currentScript?.dataset.gpcMode === "deny" ? "deny" : "reduce", autoTrack: document.currentScript?.dataset.autoTrack !== "false" }, window.Slimlytics.autoEventOptionsFromScript ? window.Slimlytics.autoEventOptionsFromScript(document.currentScript) : {}));\n`;
 }

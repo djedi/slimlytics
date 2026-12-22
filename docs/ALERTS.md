@@ -121,7 +121,7 @@ Session only; see `docs/openapi.json`.
 | `googleAuthFailure` | — | The Search Console connection's last error is an authorization error (expired, revoked, reconnect needed) | Search Console connected |
 | `bingAuthFailure` | — | Same for Bing Webmaster Tools | Bing connected |
 | `newReferrer` | visitors (10) | A referrer host not seen in the previous 30 days sends that many visitors in 24 h (own and internal domains excluded) | ≥31 days of history and retention |
-| `notFoundSpike` | % increase (100) | Custom events named `404`, `notFound`, `not_found`, `pageNotFound` or `page_not_found` (≥10 in 24 h) exceed the daily average | the site sends such custom events (for example from its error page) |
+| `notFoundSpike` | % increase (100) | Custom events named `404`, `notFound`, `not_found`, `pageNotFound` or `page_not_found` (≥10 in 24 h) exceed the daily average | the site sends such custom events (for example from its error page, or the tracker's `notFound` automatic event; see [AUTO_EVENTS.md](AUTO_EVENTS.md#404-pages)) |
 
 A signal that is not available is shown on the rule as *Not available for this site yet*; it never
 fires an alert.

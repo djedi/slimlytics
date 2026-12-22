@@ -33,11 +33,28 @@ export interface TrackerOptions {
   consent?: Consent;
   transport?: Transport;
   downloadExtensions?: string[];
+  /**
+   * Granular interaction tracking, disabled until explicitly enabled.
+   */
+  autoEvents?: AutoEvents;
+  /** Scroll depth percentages (1–100) reported once per page when `autoEvents.scroll` is on. */
+  scrollThresholds?: number[];
 }
+
+export type AutoEventKey = 'outbound' | 'downloads' | 'forms' | 'scroll' | 'cta' | 'errors' | 'notFound' | 'video';
+export type AutoEvents = Partial<Record<AutoEventKey, boolean>>;
+export const AUTO_EVENT_KEYS: readonly AutoEventKey[] = ['outbound', 'downloads', 'forms', 'scroll', 'cta', 'errors', 'notFound', 'video'];
 
 const SENSITIVE = /^(token|access_token|auth|authorization|password|passwd|secret|api_?key|email|phone|session|code|signature)$/i;
 const DEFAULT_DOWNLOADS = ['pdf', 'zip', 'csv', 'doc', 'docx', 'xls', 'xlsx', 'ppt', 'pptx', 'dmg', 'exe', 'mp3', 'mp4'];
-export const TRACKER_VERSION = '1.2.0';
+const DEFAULT_SCROLL_THRESHOLDS = [25, 50, 75, 100];
+const VIDEO_MILESTONES = [25, 50, 75];
+const MAX_ERRORS_PER_PAGE = 5;
+const FORM_REPEAT_MS = 2_000;
+/** Longest string any automatic event property may carry. */
+const MAX_PROPERTY_LENGTH = 200;
+const safeLabel = (value: string) => /^[a-z0-9_-]{1,80}$/i.test(value) ? value : 'unnamed';
+export const TRACKER_VERSION = '1.3.0';
 export const IGNORE_STORAGE_KEY = 'slimlytics_ignore';
 const IGNORE_FRAGMENT = /^#slimlytics-ignore(?:=(on|off|true|false))?$/i;
 
@@ -116,6 +133,76 @@ export function redactUrl(value: string): string {
   }
 }
 
+const clip = (value: string, max = MAX_PROPERTY_LENGTH) => value.slice(0, max);
+
+/** Origin and path only: event properties never carry query strings, fragments or non-web URLs. */
+function propertyUrl(value: string | null | undefined): string | undefined {
+  if (!value) return undefined;
+  try {
+    const url = new URL(value, typeof location === 'undefined' ? 'https://slimlytics.invalid' : location.href);
+    if (!/^https?:$/.test(url.protocol)) return undefined;
+    return clip(`${url.origin}${safePath(url.pathname)}`);
+  } catch {
+    return undefined;
+  }
+}
+
+// Never serialize exception text: it can contain arbitrary form values or DOM text.
+export function sanitizeErrorMessage(message: unknown): string {
+  return typeof message === 'string'
+    ? /^(?:Uncaught )?(TypeError|ReferenceError|SyntaxError|RangeError|URIError|EvalError)\b/.exec(message.slice(0, 40))?.[1] ?? 'Error'
+    : 'Error';
+}
+
+function safePath(path: string): string {
+  return path.split('/').some((part) => !/^[a-z0-9._-]{0,32}$/i.test(part)
+    || /reset|password|token|invite|verify|auth|secret|magic/i.test(part)) ? '/' : path;
+}
+
+function pageUrl(campaigns: boolean): string {
+  if (typeof location === 'undefined') return '';
+  const url = new URL(location.href);
+  if (!/^https?:$/.test(url.protocol)) return '';
+  const result = new URL(url.origin);
+  // A masked page could evade a site's path exclusions and inflate home-page traffic.
+  if (safePath(url.pathname) !== url.pathname || url.pathname.length > 1500) return '';
+  result.pathname = url.pathname;
+  if (campaigns) {
+    for (const key of ['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'utm_term']) {
+      const value = url.searchParams.get(key);
+      if (value && /^[a-z0-9 _.-]{1,80}$/i.test(value)) result.searchParams.set(key, value);
+    }
+  }
+  return result.href;
+}
+
+/** Parses `data-auto-events="forms,scroll,-outbound"`; unknown names are ignored. */
+export function parseAutoEvents(value: string | null | undefined): AutoEvents {
+  const result: AutoEvents = {};
+  for (const raw of (value ?? '').split(',')) {
+    const token = raw.trim();
+    const off = token.startsWith('-');
+    const key = (off ? token.slice(1) : token) as AutoEventKey;
+    if (AUTO_EVENT_KEYS.includes(key)) result[key] = !off;
+  }
+  return result;
+}
+
+function parseThresholds(value: string): number[] {
+  const numbers = value.split(',').map((part) => Number(part.trim()))
+    .filter((n) => Number.isInteger(n) && n >= 1 && n <= 100);
+  return [...new Set(numbers)].sort((a, b) => a - b);
+}
+
+/** Automatic-event options from `data-auto-events` and `data-scroll-thresholds`. */
+export function autoEventOptionsFromScript(script: HTMLScriptElement | null | undefined): Pick<TrackerOptions, 'autoEvents' | 'scrollThresholds'> {
+  const result: Pick<TrackerOptions, 'autoEvents' | 'scrollThresholds'> = {};
+  if (!script) return result;
+  if (script.dataset.autoEvents) result.autoEvents = parseAutoEvents(script.dataset.autoEvents);
+  if (script.dataset.scrollThresholds) result.scrollThresholds = parseThresholds(script.dataset.scrollThresholds);
+  return result;
+}
+
 function id(): string {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID();
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}-${Math.random().toString(36).slice(2)}`;
@@ -145,6 +232,7 @@ async function defaultTransport(url: string, payload: TrackerPayload, stillValid
           headers: { 'content-type': 'application/json' },
           body,
           keepalive: true,
+          referrerPolicy: 'origin',
           credentials: 'omit'
         });
         if (response.ok) return true;
@@ -200,6 +288,8 @@ function collectorUrl(endpoint: string, writeKey: string, appendWriteKey = true)
 export interface Tracker {
   page(properties?: EventProperties): string | undefined;
   event(name: string, properties?: EventProperties): string | undefined;
+  /** Records a `404` event for the current page (once per page) when `autoEvents.notFound` is on. */
+  notFound(): string | undefined;
   consent(value: Consent): void;
   flush(): Promise<boolean>;
   destroy(): void;
@@ -214,6 +304,7 @@ export function createTracker(options: TrackerOptions): Tracker {
   const disposers: Array<() => void> = [];
   const batchSize = Math.max(1, options.batchSize ?? 10);
   const batchInterval = Math.max(50, options.batchInterval ?? 5_000);
+  let consentEpoch = 0;
   let allowed = options.consent !== false && options.consent !== 'denied';
   let destroyed = false;
   let sending: Promise<boolean> | undefined;
@@ -258,32 +349,61 @@ export function createTracker(options: TrackerOptions): Tracker {
     // Pick up fragments set via History API navigation, which fires no hashchange (e.g. autoTrack: false).
     if (typeof window !== 'undefined') applyIgnoreToggle();
     discardIfIgnored();
-    if (!enabled() || queuedIds.has(event.id)) return undefined;
+    if (!enabled() || !event.url || event.url.length > 2048 || queuedIds.has(event.id)) return undefined;
     if (queue.length >= MAX_QUEUE_SIZE) {
       const dropped = queue.shift();
       if (dropped) queuedIds.delete(dropped.id);
     }
     queuedIds.add(event.id);
+    if (event.privacyControl === 'gpc') event.properties = {};
     queue.push(event);
     if (queue.length >= batchSize) void flush();
     else scheduleFlush();
     return event.id;
   };
-  const context = () => ({
+  const context = (campaigns = false) => ({
     timestamp: new Date().toISOString(),
-    url: redactUrl(typeof location === 'undefined' ? '' : location.href),
+    url: pageUrl(campaigns && !signals().gpc),
     privacyControl: signals().gpc ? 'gpc' as const : undefined
   });
 
-  const page = (properties?: EventProperties) => enqueue({
-    id: id(), type: 'page', ...context(),
-    title: typeof document === 'undefined' ? undefined : document.title.slice(0, 500),
-    referrer: typeof document === 'undefined' || !document.referrer ? undefined : redactUrl(document.referrer),
-    properties
-  });
   const event = (name: string, properties?: EventProperties) => {
     if (!name?.trim()) throw new Error('Slimlytics: event name is required');
     return enqueue({ id: id(), type: 'event', ...context(), name: name.slice(0, 120), properties });
+  };
+
+  const on = (key: AutoEventKey) => options.autoEvents?.[key] === true;
+  // Per-page dedupe state, reset whenever the (redacted, fragment-free) URL changes, so SPA
+  // navigations start fresh while repeated signals on one page are reported once.
+  let pageState = { key: '', scroll: new Set<number>(), errors: new Set<string>(), notFound: false };
+  const currentPage = () => {
+    const key = typeof location === 'undefined' ? '' : redactUrl(location.href);
+    if (key !== pageState.key) pageState = { key, scroll: new Set(), errors: new Set(), notFound: false };
+    return pageState;
+  };
+  const notFound = () => {
+    if (!on('notFound') || typeof location === 'undefined') return undefined;
+    const state = currentPage();
+    if (state.notFound) return undefined;
+    const sent = event('404', { path: clip(safePath(location.pathname)) });
+    if (sent) state.notFound = true;
+    return sent;
+  };
+  const detectNotFound = () => {
+    if (typeof document === 'undefined') return;
+    const meta = document.querySelector('meta[name="slimlytics-status"]');
+    if (meta?.getAttribute('content')?.trim() === '404') notFound();
+  };
+
+  const page = (properties?: EventProperties) => {
+    const sent = enqueue({
+      id: id(), type: 'page', ...context(true),
+      referrer: typeof document === 'undefined' || !document.referrer ? undefined : propertyUrl(document.referrer),
+      properties
+    });
+    currentPage();
+    if (on('notFound')) detectNotFound();
+    return sent;
   };
   const flush = async (): Promise<boolean> => {
     // Before the in-flight early return, so a pending opt-out invalidates the batch being sent.
@@ -294,9 +414,11 @@ export function createTracker(options: TrackerOptions): Tracker {
     if (!enabled() || queue.length === 0) return false;
     const events = queue.splice(0, batchSize);
     const epoch = optOutGeneration;
+    const consentAtSend = consentEpoch;
+    const valid = () => epoch === optOutGeneration && consentAtSend === consentEpoch && enabled();
     const requeue = () => {
       consecutiveFailures += 1;
-      if (discardIfIgnored() || epoch !== optOutGeneration || consecutiveFailures > MAX_RETRIES) {
+      if (discardIfIgnored() || !valid() || consecutiveFailures > MAX_RETRIES) {
         events.forEach((item) => queuedIds.delete(item.id));
         if (consecutiveFailures > MAX_RETRIES) consecutiveFailures = 0;
       } else {
@@ -307,7 +429,7 @@ export function createTracker(options: TrackerOptions): Tracker {
         scheduleFlush(batchInterval * Math.min(8, 2 ** (consecutiveFailures - 1)));
       }
     };
-    sending = Promise.resolve(transport(endpoint, { sentAt: new Date().toISOString(), events }, () => epoch === optOutGeneration))
+    sending = Promise.resolve(transport(endpoint, { sentAt: new Date().toISOString(), events }, valid))
       .then((ok) => {
         if (ok) {
           consecutiveFailures = 0;
@@ -346,43 +468,163 @@ export function createTracker(options: TrackerOptions): Tracker {
     });
   }
   if (options.autoTrack !== false && typeof window !== 'undefined') {
-    let lastTrackedUrl = redactUrl(location.href);
-    page();
+    let lastTrackedUrl = page() ? redactUrl(location.href) : undefined;
     // Send the first pageview promptly so short visits are not lost waiting on the batch timer.
     void flush();
     const originalPush = history.pushState;
     const originalReplace = history.replaceState;
-    const trackNavigation = (dedupe = false) => queueMicrotask(() => {
+    // Every navigation is compared with the last tracked (fragment-free) URL, so routers that push
+    // and then replace the same URL, re-push it, or change only the hash record one pageview.
+    const trackNavigation = () => queueMicrotask(() => {
       applyIgnoreToggle();
       const nextUrl = redactUrl(location.href);
-      if (dedupe && nextUrl === lastTrackedUrl) return;
-      lastTrackedUrl = nextUrl;
-      page();
+      if (nextUrl === lastTrackedUrl) return;
+      // Only a recorded pageview counts: a URL first seen while ignored or without consent is
+      // still tracked once collection resumes.
+      if (page()) lastTrackedUrl = nextUrl;
     });
-    const onPopState = () => trackNavigation(false);
-    history.pushState = function (...args) { originalPush.apply(this, args); trackNavigation(false); };
-    history.replaceState = function (...args) { originalReplace.apply(this, args); trackNavigation(true); };
+    const onPopState = () => trackNavigation();
+    history.pushState = function (...args) { originalPush.apply(this, args); trackNavigation(); };
+    history.replaceState = function (...args) { originalReplace.apply(this, args); trackNavigation(); };
     addEventListener('popstate', onPopState);
     disposers.push(() => {
       history.pushState = originalPush;
       history.replaceState = originalReplace;
       removeEventListener('popstate', onPopState);
     });
+  }
 
-    const onClick = (click: MouseEvent) => {
-      const target = click.target instanceof Element ? click.target.closest('a[href]') as HTMLAnchorElement | null : null;
-      if (!target || target.hasAttribute('data-slimlytics-ignore')) return;
-      let url: URL;
-      try { url = new URL(target.href, location.href); } catch { return; }
-      const extension = url.pathname.split('.').pop()?.toLowerCase();
-      if (extension && (options.downloadExtensions ?? DEFAULT_DOWNLOADS).includes(extension)) {
-        event('download', { url: redactUrl(url.href), label: (target.textContent ?? '').trim().slice(0, 120) });
-      } else if (/^https?:$/.test(url.protocol) && url.origin !== location.origin) {
-        event('outbound', { url: redactUrl(url.href), label: (target.textContent ?? '').trim().slice(0, 120) });
-      }
+  // Automatic events. Listeners are attached once per tracker (never per navigation) and read
+  // only URLs, attributes the site author sets for analytics, and numeric positions: never form
+  // values, DOM text, query strings or fragments.
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    const listen = (target: EventTarget, type: string, handler: (event: Event) => void, capture = true) => {
+      target.addEventListener(type, handler, { capture, passive: true });
+      disposers.push(() => target.removeEventListener(type, handler, capture));
     };
-    document.addEventListener('click', onClick, { capture: true, passive: true });
-    disposers.push(() => document.removeEventListener('click', onClick, true));
+    const ignored = (element: Element) => element.closest('[data-slimlytics-ignore]') !== null;
+
+    if (on('outbound') || on('downloads') || on('cta')) {
+      listen(document, 'click', (click) => {
+        if (!(click.target instanceof Element) || ignored(click.target)) return;
+        const cta = on('cta') ? click.target.closest('[data-slimlytics-cta]') : null;
+        if (cta && !ignored(cta)) {
+          event('cta_click', {
+            cta: safeLabel(cta.getAttribute('data-slimlytics-cta')?.trim() ?? ''),
+            element: clip(cta.tagName.toLowerCase(), 32)
+          });
+        }
+        const anchor = click.target.closest('a[href]');
+        if (!anchor || ignored(anchor)) return;
+        let url: URL;
+        try { url = new URL(anchor.getAttribute('href') ?? '', location.href); } catch { return; }
+        if (!/^https?:$/.test(url.protocol)) return;
+        const extension = url.pathname.split('/').pop()?.split('.').slice(1).pop()?.toLowerCase();
+        const href = propertyUrl(url.href);
+        if (!href) return;
+        if (extension && (options.downloadExtensions ?? DEFAULT_DOWNLOADS).includes(extension)) {
+          if (on('downloads')) event('download', { url: href, extension: clip(extension, 16) });
+        } else if (url.origin !== location.origin && on('outbound')) {
+          event('outbound', { url: href });
+        }
+      });
+    }
+
+    if (on('forms')) {
+      const lastSubmit = new WeakMap<HTMLFormElement, number>();
+      listen(document, 'submit', (submit) => {
+        const form = submit.target;
+        if (!(form instanceof HTMLFormElement) || ignored(form)) return;
+        const now = Date.now();
+        if (now - (lastSubmit.get(form) ?? -Infinity) < FORM_REPEAT_MS) return;
+
+        // getAttribute, not form.id/form.action: named inputs can shadow those properties.
+        const label = (form.getAttribute('id') || form.getAttribute('name') || '').trim();
+        const method = (form.getAttribute('method') ?? 'get').toLowerCase();
+        const properties: EventProperties = {
+          method: ['get', 'post', 'dialog'].includes(method) ? method : 'get'
+        };
+        if (label) properties.form = safeLabel(label);
+        const action = propertyUrl(form.getAttribute('action') || location.href);
+        if (action) properties.action = action;
+        if (event('form_submit', properties)) lastSubmit.set(form, now);
+      });
+    }
+
+    if (on('scroll')) {
+      const thresholds = (options.scrollThresholds ?? DEFAULT_SCROLL_THRESHOLDS)
+        .filter((n) => Number.isInteger(n) && n > 0 && n <= 100)
+        .sort((a, b) => a - b);
+      listen(window, 'scroll', () => {
+        const height = document.documentElement.scrollHeight;
+        if (!height) return;
+        const depth = Math.min(100, ((window.scrollY + window.innerHeight) / height) * 100);
+        const state = currentPage();
+        for (const threshold of thresholds) {
+          if (depth + 0.5 < threshold || state.scroll.has(threshold)) continue;
+          if (event('scroll_depth', { depth: threshold })) state.scroll.add(threshold);
+        }
+      }, false);
+    }
+
+    if (on('errors')) {
+      const report = (properties: EventProperties) => {
+        const state = currentPage();
+        const signature = `${properties.kind}|${properties.message}|${properties.source ?? ''}|${properties.line ?? ''}`;
+        if (state.errors.size >= MAX_ERRORS_PER_PAGE || state.errors.has(signature)) return;
+        if (event('js_error', properties)) state.errors.add(signature);
+      };
+      listen(window, 'error', (error) => {
+        if (!(error instanceof ErrorEvent)) return;
+        const properties: EventProperties = {
+          kind: 'error',
+          message: sanitizeErrorMessage(error.message)
+        };
+        const source = propertyUrl(error.filename);
+        if (source) properties.source = source;
+        if (error.lineno > 0) properties.line = error.lineno;
+        if (error.colno > 0) properties.column = error.colno;
+        report(properties);
+      }, false);
+      listen(window, 'unhandledrejection', (rejection) => {
+        const reason = (rejection as PromiseRejectionEvent).reason;
+        const message = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '';
+        report({ kind: 'unhandledrejection', message: sanitizeErrorMessage(message) });
+      }, false);
+    }
+
+    if (on('video')) {
+      const videos = new WeakMap<HTMLVideoElement, { src?: string; played: boolean; milestones: Set<number>; complete: boolean }>();
+      const details = (video: HTMLVideoElement): EventProperties => {
+        const properties: EventProperties = {};
+        const src = propertyUrl(video.currentSrc || video.getAttribute('src'));
+        if (src) properties.src = src;
+        if (Number.isFinite(video.duration) && video.duration > 0) properties.duration = Math.round(video.duration);
+        return properties;
+      };
+      const onMedia = (media: Event) => {
+        const video = media.target;
+        if (!(video instanceof HTMLVideoElement) || ignored(video)) return;
+        let state = videos.get(video);
+        const src = propertyUrl(video.currentSrc || video.getAttribute('src'));
+        if (!state || state.src !== src) {
+          state = { src, played: false, milestones: new Set(), complete: false };
+          videos.set(video, state);
+        }
+        if (media.type === 'play' && !state.played) {
+          if (event('video', { action: 'play', ...details(video) })) state.played = true;
+        } else if (media.type === 'timeupdate' && video.duration > 0 && Number.isFinite(video.duration)) {
+          const progress = (video.currentTime / video.duration) * 100;
+          for (const milestone of VIDEO_MILESTONES) {
+            if (progress < milestone || state.milestones.has(milestone)) continue;
+            if (event('video', { action: 'progress', progress: milestone, ...details(video) })) state.milestones.add(milestone);
+          }
+        } else if (media.type === 'ended' && !state.complete) {
+          if (event('video', { action: 'complete', ...details(video) })) state.complete = true;
+        }
+      };
+      for (const type of ['play', 'timeupdate', 'ended']) listen(document, type, onMedia);
+    }
   }
 
   const onHidden = () => { if (document.visibilityState === 'hidden') void flush(); };
@@ -394,9 +636,10 @@ export function createTracker(options: TrackerOptions): Tracker {
   return {
     page,
     event,
+    notFound,
     consent(value) {
       allowed = value === true || value === 'granted';
-      if (!allowed) { queue.length = 0; queuedIds.clear(); clearTimer(); }
+      if (!allowed) { consentEpoch += 1; queue.length = 0; queuedIds.clear(); clearTimer(); }
     },
     flush,
     destroy() {
@@ -418,6 +661,7 @@ export function init(options: TrackerOptions): Tracker {
 export const page = (properties?: EventProperties) => singleton?.page(properties);
 export const event = (name: string, properties?: EventProperties) => singleton?.event(name, properties);
 export const consent = (value: Consent) => singleton?.consent(value);
+export const notFound = () => singleton?.notFound();
 
 export function trackerOptionsFromScript(script: HTMLScriptElement | null): TrackerOptions | undefined {
   const writeKey = script?.dataset.writeKey?.trim();
@@ -428,12 +672,15 @@ export function trackerOptionsFromScript(script: HTMLScriptElement | null): Trac
     autoTrack: script.dataset.autoTrack !== 'false',
     respectDnt: script.dataset.respectDnt !== 'false',
     gpcMode: script.dataset.gpcMode === 'deny' ? 'deny' : 'reduce',
-    consent: script.dataset.consent === 'denied' ? 'denied' : 'granted'
+    consent: script.dataset.consent === 'denied' ? 'denied' : 'granted',
+    ...autoEventOptionsFromScript(script)
   };
 }
 
 if (typeof window !== 'undefined') {
-  (window as typeof window & { Slimlytics?: unknown }).Slimlytics = { init, page, event, consent, createTracker, isIgnored };
+  (window as typeof window & { Slimlytics?: unknown }).Slimlytics = {
+    init, page, event, consent, notFound, createTracker, isIgnored, autoEventOptionsFromScript
+  };
   const options = trackerOptionsFromScript(document.currentScript as HTMLScriptElement | null);
   if (options) init(options);
 }

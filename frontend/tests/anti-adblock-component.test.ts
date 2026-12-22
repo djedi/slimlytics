@@ -37,4 +37,16 @@ describe('AntiAdblockSettings', () => {
     expect(save).toHaveBeenCalledWith({ serverType: 'nginx', jsPath: '/newscript123.js', beaconPath: '/newbeacon123' });
     expect(await view.findByText('Configuration saved.')).toBeInTheDocument();
   });
+
+  it('adds opted-in automatic events to the tracking code, with every interaction off by default', async () => {
+    const view = render(AntiAdblockSettings, { site, analyticsOrigin: 'https://slimlytics.com', save: vi.fn() });
+    expect(view.getByLabelText('Outbound links')).not.toBeChecked();
+    expect(view.getByLabelText('File downloads')).not.toBeChecked();
+    expect(view.getByLabelText('404 pages')).not.toBeChecked();
+    await fireEvent.click(view.getByLabelText('Form submissions'));
+    await fireEvent.click(view.getByLabelText('404 pages'));
+    await fireEvent.click(view.getByLabelText('Outbound links'));
+    expect(view.getByText('<script async src="/456bbb63bb86.js" data-auto-events="outbound,forms,notFound"></script>'))
+      .toBeInTheDocument();
+  });
 });

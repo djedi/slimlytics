@@ -88,7 +88,7 @@ describe('tracker', () => {
 
   it('tracks SPA navigation, downloads and outbound links without form values', async () => {
     const send = vi.fn().mockResolvedValue(true);
-    const tracker = createTracker({ writeKey: 'wk', transport: send, autoTrack: true, batchInterval: 10_000 });
+    const tracker = createTracker({ writeKey: 'wk', transport: send, autoTrack: true, autoEvents: { outbound: true, downloads: true }, batchInterval: 10_000 });
     // Auto-track flushes the first pageview immediately.
     await tick();
     expect(send).toHaveBeenCalled();
@@ -193,7 +193,7 @@ describe('default transport', () => {
     try {
       const mapped = toCollectInput({ id: 'event-3', type: 'page', timestamp: '2026-07-29T00:00:00Z', url: 'https://example.com/' });
       expect(mapped.webdriver).toBe(true);
-      expect(mapped.trackerVersion).toBe('1.2.0');
+      expect(mapped.trackerVersion).toBe('1.3.0');
     } finally {
       Object.defineProperty(navigator, 'webdriver', { value: false, configurable: true });
     }

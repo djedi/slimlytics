@@ -165,9 +165,10 @@ The global tracker provides:
 - `page(properties?)`
 - `event(name, properties?)`
 - `consent(granted)`
+- `notFound()`
 - `flush()`
 
-Initialization options include the collector endpoint, site write key, batching interval, automatic SPA/page tracking, outbound/download tracking, DNT/GPC behavior, and initial consent state.
+Initialization options include the collector endpoint, site write key, batching interval, automatic SPA/page tracking, granular automatic events (`autoEvents`, `scrollThresholds`), DNT/GPC behavior, and initial consent state. See [Automatic events](AUTO_EVENTS.md) for the opt-ins, event names, properties and privacy rules.
 
 ### Ignore my visits
 
