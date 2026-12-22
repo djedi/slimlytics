@@ -58,6 +58,29 @@ fn collector_drops_invalid_vitals_entirely() {
 }
 
 #[test]
+fn report_requires_analytics_not_sites_scope() {
+    use slimlytics_backend::agent::{required_scope, ANALYTICS_READ, SITES_READ};
+    let path = format!("/api/sites/{}/web-vitals", Uuid::new_v4());
+    let required = required_scope("GET", &path);
+    assert!(![SITES_READ].contains(&required));
+    assert!([ANALYTICS_READ].contains(&required));
+}
+
+#[test]
+fn ratings_use_unrounded_percentiles() {
+    for (metric, raw, display, expected) in [
+        ("INP", 200.25, 200.0, "needs-improvement"),
+        ("INP", 500.25, 500.0, "poor"),
+        ("LCP", 2500.25, 2500.0, "needs-improvement"),
+        ("CLS", 0.250025, 0.25, "poor"),
+    ] {
+        let result = summary(metric, MIN_SAMPLES, Some(raw));
+        assert_eq!(result["p75"], display);
+        assert_eq!(result["rating"], expected);
+    }
+}
+
+#[test]
 fn ratings_follow_core_web_vitals_thresholds() {
     assert_eq!(rating("LCP", 2500.0), "good");
     assert_eq!(rating("LCP", 2501.0), "needs-improvement");

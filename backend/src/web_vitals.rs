@@ -54,11 +54,11 @@ fn round(metric: &str, value: f64) -> f64 {
 /// One metric's summary. `p75` and `rating` are null when samples are insufficient.
 pub fn summary(metric: &str, samples: i64, p75: Option<f64>) -> Value {
     let sufficient = samples >= MIN_SAMPLES;
-    let p75 = p75.filter(|_| sufficient).map(|v| round(metric, v));
+    let p75 = p75.filter(|_| sufficient);
     json!({
         "metric": metric,
         "samples": samples,
-        "p75": p75,
+        "p75": p75.map(|v| round(metric, v)),
         "rating": p75.map(|v| rating(metric, v)),
         "sufficient": sufficient,
     })

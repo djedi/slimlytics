@@ -92,13 +92,13 @@ or Firefox visitors.
 ## Reading the report
 
 `GET /api/sites/{siteId}/web-vitals?from=YYYY-MM-DD&to=YYYY-MM-DD` (any site member, including
-viewers). Optional `device=desktop|mobile|tablet|unknown` and `path=/some/page` narrow every
+viewers; API tokens need `analytics:read`). Optional `device=desktop|mobile|tablet|unknown` and `path=/some/page` narrow every
 section, so `trend` becomes that device's or page's daily trend. In the dashboard, use the
 **Device** selector or click a page.
 
 - **p75** is the 75th percentile (`percentile_cont`) of human-traffic samples. Ratings use
   Google's thresholds: LCP ≤ 2.5 s good, > 4 s poor; INP ≤ 200 ms good, > 500 ms poor; CLS ≤ 0.1
-  good, > 0.25 poor.
+  good, > 0.25 poor. Ratings use the unrounded percentile, before display rounding.
 - **Insufficient samples**: with fewer than **20** samples for a metric (overall, per device,
   per page or per day), `p75` and `rating` are `null` and `sufficient` is `false`. The dashboard
   shows "Not enough samples (n of 20 needed)" or `—`.
