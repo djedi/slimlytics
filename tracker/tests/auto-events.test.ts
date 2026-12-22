@@ -263,6 +263,17 @@ describe('SPA navigation', () => {
 });
 
 describe('sanitized JavaScript errors', () => {
+  it('classifies rejected errors by name without trusting message text', async () => {
+    start({ autoEvents: { errors: true } });
+    const value = secret();
+    for (const reason of [new TypeError(value), new RangeError(value), new Error(`SyntaxError: ${value}`)]) {
+      window.dispatchEvent(Object.assign(new Event('unhandledrejection'), { reason }));
+    }
+    await drain();
+    expect(named('js_error').map(e => e.properties?.message)).toEqual(['TypeError', 'RangeError', 'Error']);
+    expect(JSON.stringify(sent)).not.toContain(value);
+  });
+
   it.each(['html', 'body'])('respects %s opt-out without consuming errors or 404s', async (tag) => {
     const root = document.querySelector(tag)!;
     element('meta', { name: 'slimlytics-status', content: '404' });
@@ -319,6 +330,19 @@ describe('sanitized JavaScript errors', () => {
 });
 
 describe('404 pages', () => {
+  it('detects initial and rendered SPA markers without automatic pageviews', async () => {
+    const meta = document.createElement('meta');
+    meta.name = 'slimlytics-status';
+    meta.content = '404';
+    document.head.append(meta);
+    start({ autoTrack: false, autoEvents: { notFound: true } });
+    history.pushState({}, '', '/other');
+    meta.content = '404';
+    await drain();
+    expect(pages()).toEqual([]);
+    expect(named('404').map(e => e.properties?.path)).toEqual(['/start', '/other']);
+  });
+
   it('waits for SPA status writes instead of inheriting the previous view', async () => {
     const meta = document.createElement('meta');
     meta.name = 'slimlytics-status';

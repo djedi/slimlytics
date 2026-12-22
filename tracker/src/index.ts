@@ -467,15 +467,18 @@ export function createTracker(options: TrackerOptions): Tracker {
       removeEventListener('storage', onStorage);
     });
   }
-  if (options.autoTrack !== false && typeof window !== 'undefined') {
-    let observedUrl = redactUrl(location.href);
-    let recorded = Boolean(page());
+  if (on('notFound') && typeof document !== 'undefined') {
+    if (options.autoTrack === false) detectNotFound();
     // History may change long before the destination renders. Trust only fresh status writes.
-    if (on('notFound') && document.head && typeof MutationObserver !== 'undefined') {
+    if (document.head && typeof MutationObserver !== 'undefined') {
       const observer = new MutationObserver(detectNotFound);
       observer.observe(document.head, { childList: true, subtree: true, attributeFilter: ['name', 'content'] });
       disposers.push(() => observer.disconnect());
     }
+  }
+  if (options.autoTrack !== false && typeof window !== 'undefined') {
+    let observedUrl = redactUrl(location.href);
+    let recorded = Boolean(page());
     // Send the first pageview promptly so short visits are not lost waiting on the batch timer.
     void flush();
     const originalPush = history.pushState;
@@ -595,7 +598,7 @@ export function createTracker(options: TrackerOptions): Tracker {
       }, false);
       listen(window, 'unhandledrejection', (rejection) => {
         const reason = (rejection as PromiseRejectionEvent).reason;
-        const message = reason instanceof Error ? reason.message : typeof reason === 'string' ? reason : '';
+        const message = reason instanceof Error ? reason.name : typeof reason === 'string' ? reason : '';
         report({ kind: 'unhandledrejection', message: sanitizeErrorMessage(message) });
       }, false);
     }
