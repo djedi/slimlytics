@@ -138,6 +138,7 @@
   } from '#lib/traffic-view.ts';
   import InsightsView from '#lib/components/insights/InsightsView.svelte';
   import AiVisibility from '#lib/components/insights/AiVisibility.svelte';
+  import { RevenueSettings } from '#lib/revenue-settings.ts';
   import RevenueAttribution from '#lib/components/insights/RevenueAttribution.svelte';
   import SearchConsoleView from '#lib/components/SearchConsoleView.svelte';
   import BingWebmasterView from '#lib/components/BingWebmasterView.svelte';
@@ -248,6 +249,7 @@
   let aiCrawlers = $state<ReportRow[]>([]);
   let aiVisibility = $state<AiVisibilityReport | null>(null);
   let aiVisibilityFailed = $state(false);
+  const revenueSettings = new RevenueSettings();
   let revenueAttribution = $state<RevenueAttributionReport | null>(null);
   let collectionHealth = $state<CollectionHealth | null>(null);
   // Refresh only the counters, never the outbound installation probe or editable settings.
@@ -945,6 +947,7 @@
     } else if (view === 'insights') {
       // Load sections independently so one failing query cannot blank the whole page.
       const id = site.id;
+      const reconcileRevenue = revenueSettings.beginRead(id);
       const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult, aiResult, revenueResult] =
         await Promise.allSettled([
           api.journeys(id, period),
@@ -965,7 +968,8 @@
       if (!current()) return;
       aiVisibility = aiResult.status === 'fulfilled' ? aiResult.value : null;
       aiVisibilityFailed = aiResult.status === 'rejected';
-      revenueAttribution = revenueResult.status === 'fulfilled' ? revenueResult.value : null;
+      revenueAttribution = revenueResult.status === 'fulfilled' && revenueResult.value
+        ? reconcileRevenue(revenueResult.value) : null;
       const failed = new Set<InsightSection>();
       if (journeysResult.status === 'fulfilled') journeys = journeysResult.value;
       else {
@@ -2123,6 +2127,7 @@
             canEdit={revenueAttribution.canEdit}
             onToggle={async (enabled) => {
               await api.setRevenueAttribution(revenueSite, enabled);
+              revenueSettings.saved(revenueSite, enabled);
               if (site?.id === revenueSite && revenueAttribution) revenueAttribution = { ...revenueAttribution, enabled };
             }}
           />

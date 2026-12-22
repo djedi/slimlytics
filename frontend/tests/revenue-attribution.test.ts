@@ -1,3 +1,4 @@
+import { RevenueSettings } from '../src/lib/revenue-settings.ts';
 import { cleanup, fireEvent, render, screen, within } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import RevenueAttribution from '../src/lib/components/insights/RevenueAttribution.svelte';
@@ -52,6 +53,15 @@ function report(overrides: Partial<RevenueAttributionReport> = {}): RevenueAttri
 afterEach(cleanup);
 
 describe('RevenueAttribution', () => {
+  it('keeps a successful toggle across overlapping reads but accepts later changes', () => {
+    const settings = new RevenueSettings();
+    const pending = settings.beginRead('site-a');
+    const other = settings.beginRead('site-b');
+    settings.saved('site-a', false);
+    expect(pending(report())).toEqual(report({ enabled: false }));
+    expect(other(report()).enabled).toBe(true);
+    expect(settings.beginRead('site-a')(report()).enabled).toBe(true);
+  });
   it('reports each currency separately with refunds and unknown attribution', () => {
     render(RevenueAttribution, { report: report(), canEdit: false, onToggle: vi.fn() });
     const usd = screen.getByRole('table', { name: /USD/ });
