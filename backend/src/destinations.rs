@@ -610,6 +610,7 @@ pub async fn deliver_destinations(
         if started.elapsed().as_secs() >= 40 {
             break;
         }
+        let attempt_started = std::time::Instant::now();
         let now = now + Duration::milliseconds(started.elapsed().as_millis() as i64);
         let lease = now + Duration::minutes(2);
         // Within a destination, deliveries go out in order; tests jump the queue.
@@ -751,7 +752,8 @@ pub async fn deliver_destinations(
                 .bind(id)
                 .bind(attempts)
                 .bind(redacted(&error))
-                .bind(now + after)
+                // Retry-After runs from the response, not the pre-request lease claim.
+                .bind(now + Duration::milliseconds(attempt_started.elapsed().as_millis() as i64) + after)
                 .bind(lease)
                 .execute(&mut *tx)
                 .await?;

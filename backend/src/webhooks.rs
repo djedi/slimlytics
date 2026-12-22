@@ -3,7 +3,10 @@ use hmac::{Hmac, KeyInit, Mac};
 use reqwest::{redirect::Policy, StatusCode};
 use serde_json::Value;
 use sha2::Sha256;
-use std::{net::IpAddr, time::Duration};
+use std::{
+    net::IpAddr,
+    time::{Duration, SystemTime},
+};
 use url::Url;
 
 pub fn validate_webhook_url(value: &str) -> Result<Url, &'static str> {
@@ -76,6 +79,31 @@ pub fn signing_secret(identity_secret: &[u8], subscription_id: uuid::Uuid) -> St
     URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
 }
 
+fn retry_delay(value: &str, now: SystemTime) -> Option<u64> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse() {
+        return Some(seconds);
+    }
+    let delay = httpdate::parse_http_date(value)
+        .ok()?
+        .duration_since(now)
+        .unwrap_or_default();
+    // Round up so a fractional second never advances the requested retry time.
+    Some(delay.as_secs() + u64::from(delay.subsec_nanos() != 0))
+}
+
+#[test]
+fn retry_after_accepts_seconds_and_http_dates() {
+    let now = SystemTime::UNIX_EPOCH + Duration::from_millis(500);
+    assert_eq!(retry_delay(" 42 ", now), Some(42));
+    assert_eq!(retry_delay("invalid", now), None);
+    assert_eq!(
+        retry_delay("Thu, 01 Jan 1970 00:30:00 GMT", now),
+        Some(1800)
+    );
+    assert_eq!(retry_delay("Thu, 01 Jan 1970 00:00:00 GMT", now), Some(0));
+}
+
 /// POSTs a body to a public HTTPS URL (validated and DNS-checked like [`send_signed_json`]) and
 /// returns the status, any `Retry-After` seconds and up to 4 KiB of the response body.
 /// Errors never include the URL, whose path may be a credential.
@@ -123,7 +151,7 @@ pub async fn post_public_json(
         .headers()
         .get(reqwest::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.trim().parse::<u64>().ok());
+        .and_then(|value| retry_delay(value, SystemTime::now()));
     let mut text = Vec::new();
     let mut response = response;
     while let Ok(Some(chunk)) = response.chunk().await {
