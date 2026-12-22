@@ -75,6 +75,10 @@ services:
       BING_CLIENT_ID: ${BING_CLIENT_ID:-}
       BING_CLIENT_SECRET: ${BING_CLIENT_SECRET:-}
       BING_REDIRECT_URI: ${BING_REDIRECT_URI:-}
+      SMTP_URL: ${SMTP_URL:-}
+      EMAIL_FROM: ${EMAIL_FROM:-}
+      BRIEFING_AI_URL: ${BRIEFING_AI_URL:-}
+      BRIEFING_AI_TOKEN: ${BRIEFING_AI_TOKEN:-}
       RUST_LOG: ${RUST_LOG:-slimlytics=info,tower_http=info}
     volumes:
       - ./data/geoip:/data/geoip:ro

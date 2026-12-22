@@ -364,7 +364,7 @@ async fn get_attention(
 }
 
 /// Human page views from $2 to $5, split at $3, with each one's channel (internal hosts at $4).
-fn attention_events() -> String {
+pub(super) fn attention_events() -> String {
     format!(
         "WITH e AS (SELECT visitor_id, occurred_at >= $3 AS cur, \
            coalesce(nullif(rtrim(path,'/'),''),'/') AS path, \

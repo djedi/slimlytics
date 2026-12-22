@@ -4,8 +4,19 @@ use sqlx::PgPool;
 /// Rebuild completed local calendar days. The current day remains raw so dashboards include
 /// newly collected events immediately without maintaining approximate distinct counters.
 pub async fn refresh_daily_rollups(pool: &PgPool, days: i64) -> Result<u64, sqlx::Error> {
+    Ok(refresh_daily_rollups_with_cutoff(pool, days).await?.0)
+}
+
+/// Return the PostgreSQL clock used for site-local date boundaries only after commit.
+pub async fn refresh_daily_rollups_with_cutoff(
+    pool: &PgPool,
+    days: i64,
+) -> Result<(u64, DateTime<Utc>), sqlx::Error> {
     let days = days.clamp(2, 3660) as i32;
     let mut tx = pool.begin().await?;
+    let cutoff = sqlx::query_scalar("SELECT now()")
+        .fetch_one(&mut *tx)
+        .await?;
     sqlx::query(
         "DELETE FROM daily_site_rollups r USING sites s
          WHERE r.site_id=s.id
@@ -48,7 +59,7 @@ pub async fn refresh_daily_rollups(pool: &PgPool, days: i64) -> Result<u64, sqlx
     .await?
     .rows_affected();
     tx.commit().await?;
-    Ok(inserted)
+    Ok((inserted, cutoff))
 }
 
 /// A visitor-day (visitor ids rotate at UTC midnight) is automated when it loads at least

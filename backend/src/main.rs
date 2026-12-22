@@ -1,9 +1,11 @@
 use anyhow::{Context, Result};
 use base64::Engine;
 use slimlytics_backend::alerts::{deliver_due, evaluate_alerts, WebhookSender};
+use slimlytics_backend::app::{deliver_briefings, enqueue_briefings};
 use slimlytics_backend::bing_webmaster::{
     BingConfig, BingOAuthConfig, BING_API_BASE, BING_OAUTH_BASE,
 };
+use slimlytics_backend::briefings::{HttpSummarizer, SmtpConfig, SmtpMailer};
 use slimlytics_backend::porkbun::{PorkbunConfig, PORKBUN_API_BASE};
 use slimlytics_backend::search_console::SearchConsoleConfig;
 use slimlytics_backend::{
@@ -12,12 +14,33 @@ use slimlytics_backend::{
     enrichment::{AsnDb, GeoIp},
     maintenance::{
         classify_rapid_visitors, prune_auth_state, prune_expired_events, prune_oauth_state,
-        prune_stream_events, refresh_daily_rollups,
+        prune_stream_events, refresh_daily_rollups_with_cutoff,
     },
 };
 use sqlx::postgres::PgPoolOptions;
+
 use std::{env, net::SocketAddr};
 use tracing_subscriber::EnvFilter;
+
+// Due selection and report dates must both stay behind the last committed refresh.
+fn briefing_cutoff(
+    now: chrono::DateTime<chrono::Utc>,
+    refresh: chrono::DateTime<chrono::Utc>,
+) -> chrono::DateTime<chrono::Utc> {
+    now.min(refresh)
+}
+
+#[test]
+fn midnight_schedule_waits_for_post_midnight_rollup() {
+    let midnight = "2026-01-02T07:00:00Z"
+        .parse::<chrono::DateTime<chrono::Utc>>()
+        .unwrap();
+    let before = midnight - chrono::Duration::minutes(3);
+    let after = midnight + chrono::Duration::minutes(2);
+    assert!(briefing_cutoff(after, before) < midnight);
+    assert_eq!(briefing_cutoff(after, midnight), midnight);
+    assert_eq!(briefing_cutoff(midnight, after), midnight);
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -105,6 +128,7 @@ async fn main() -> Result<()> {
         }
     });
     let rollup_pool = pool.clone();
+    let (ready_tx, rollup_cutoff) = tokio::sync::watch::channel(None);
     tokio::spawn(async move {
         // Run full-history backfill as the first step of the rollup worker so deploys bind
         // immediately without overlapping the periodic rollup refreshes.
@@ -117,8 +141,11 @@ async fn main() -> Result<()> {
                 tracing::error!(%error, "startup rapid-browsing classification failed")
             }
         }
-        if let Err(error) = refresh_daily_rollups(&rollup_pool, 3660).await {
-            tracing::error!(%error, "startup daily analytics rollup refresh failed");
+        match refresh_daily_rollups_with_cutoff(&rollup_pool, 3660).await {
+            Err(error) => tracing::error!(%error, "startup daily analytics rollup refresh failed"),
+            Ok((_, cutoff)) => {
+                ready_tx.send_replace(Some(cutoff));
+            }
         }
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -132,8 +159,17 @@ async fn main() -> Result<()> {
             if let Err(error) = classify_rapid_visitors(&rollup_pool, 2).await {
                 tracing::error!(%error, "rapid-browsing classification failed");
             }
-            if let Err(error) = refresh_daily_rollups(&rollup_pool, 8).await {
-                tracing::error!(%error, "daily analytics rollup refresh failed");
+            // Retry the full backfill before allowing snapshots, including record history.
+            let days = if ready_tx.receiver_count() == 0 || ready_tx.borrow().is_some() {
+                8
+            } else {
+                3660
+            };
+            match refresh_daily_rollups_with_cutoff(&rollup_pool, days).await {
+                Err(error) => tracing::error!(%error, "daily analytics rollup refresh failed"),
+                Ok((_, cutoff)) => {
+                    ready_tx.send_replace(Some(cutoff));
+                }
             }
         }
     });
@@ -329,6 +365,56 @@ async fn main() -> Result<()> {
             }
         }
     });
+    // Email briefings (#145): opt-in, only when SMTP is configured; AI summaries need their own
+    // opt-in endpoint and receive aggregate figures only.
+    let smtp = match env::var("SMTP_URL").ok().filter(|v| !v.trim().is_empty()) {
+        Some(url) => Some(
+            SmtpConfig::parse(
+                &url,
+                &env::var("EMAIL_FROM").context("EMAIL_FROM is required with SMTP_URL")?,
+            )
+            .map_err(anyhow::Error::msg)?,
+        ),
+        None => None,
+    };
+    let summarizer = match env::var("BRIEFING_AI_URL")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+    {
+        Some(url) => Some(
+            HttpSummarizer::new(&url, env::var("BRIEFING_AI_TOKEN").ok())
+                .map_err(anyhow::Error::msg)?,
+        ),
+        None => None,
+    };
+    state = state.with_briefing_features(smtp.clone(), summarizer.is_some());
+    if let Some(config) = smtp {
+        let briefing_state = state.clone();
+        tokio::spawn(async move {
+            let mailer = SmtpMailer { config };
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                interval.tick().await;
+                let refresh = *rollup_cutoff.borrow();
+                if let Some(refresh) = refresh {
+                    let cutoff = briefing_cutoff(chrono::Utc::now(), refresh);
+                    match enqueue_briefings(&briefing_state, &summarizer, cutoff).await {
+                        Ok(count) if count > 0 => tracing::info!(count, "briefings queued"),
+                        Ok(_) => {}
+                        Err(error) => tracing::error!(%error, "briefing scheduling failed"),
+                    }
+                }
+                match deliver_briefings(&briefing_state, &mailer, chrono::Utc::now()).await {
+                    Ok(summary) if summary != Default::default() => {
+                        tracing::info!(?summary, "briefing emails processed")
+                    }
+                    Ok(_) => {}
+                    Err(error) => tracing::error!(%error, "briefing delivery failed"),
+                }
+            }
+        });
+    }
     // Alerts: evaluate every five minutes, drain the notification queue every minute.
     let alert_pool = pool.clone();
     tokio::spawn(async move {

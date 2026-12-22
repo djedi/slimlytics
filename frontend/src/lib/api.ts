@@ -1,6 +1,7 @@
 import { DEFAULT_RANGE, periodDates, periodDays, type DateRange, type Period } from './app-routes';
 import { trafficQuery, type TrafficView } from './traffic-view';
 import { EMPTY_PORTFOLIO, type Portfolio, type PortfolioGroup } from './portfolio';
+import type { BriefingCadence, BriefingDelivery, BriefingInput, BriefingPreview, BriefingSettings, BriefingSubscription } from './briefings';
 import type { AlertKind, AlertNotification, AlertRule, AlertRuleInput, AlertRuleList, NotificationList } from './alerts';
 import { EMPTY_ATTENTION, type AttentionDays, type AttentionReport, type AttentionSort } from './attention';
 
@@ -103,7 +104,7 @@ export function tokenSubject(token: string): string | undefined {
 
 // Requests that must never trigger a refresh-and-retry. Single-use WebAuthn ceremonies
 // return 401 for a failed or expired assertion, which says nothing about the session.
-const sessionlessPaths = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout', '/auth/passkey/', '/auth/mfa/finish', '/account/passkeys/register/finish'];
+const sessionlessPaths = ['/auth/login', '/auth/register', '/auth/refresh', '/auth/logout', '/auth/passkey/', '/auth/mfa/finish', '/account/passkeys/register/finish', '/briefings/unsubscribe'];
 /** How long to wait for another tab's refresh to land when Web Locks are unavailable. */
 export const sessionTiming = { settleMs: 1500 };
 export interface ReportRow { label: string; value: number; visitors?: number; secondary?: string; change?: number }
@@ -664,6 +665,22 @@ export class ApiClient {
   notifications(limit = 50) { return this.request<NotificationList>(`/account/notifications?limit=${limit}`, {}, () => ({ notifications: [], unread: 0 })); }
   retryNotification(id: string) { return this.request<AlertNotification>(`/account/notifications/${encodeURIComponent(id)}/retry`, { method: 'POST' }); }
   readNotification(id: string) { return this.request<AlertNotification>(`/account/notifications/${encodeURIComponent(id)}/read`, { method: 'POST' }); }
+  /** The caller's daily briefing and weekly report settings and recent deliveries. */
+  briefings() {
+    return this.request<BriefingSettings>('/account/briefings', {}, () => ({ email: '', emailAvailable: false, emailVerified: false, aiAvailable: false, subscriptions: [], deliveries: [] }));
+  }
+  verifyBriefingEmail(code?: string) {
+    return this.request<{ verified: boolean }>('/account/briefings/verification', { method: 'POST', body: JSON.stringify({ code }) });
+  }
+  saveBriefing(cadence: BriefingCadence, input: BriefingInput) {
+    return this.request<BriefingSubscription>(`/account/briefings/${cadence}`, { method: 'PUT', body: JSON.stringify(input) });
+  }
+  previewBriefing(cadence: BriefingCadence) { return this.request<BriefingPreview>(`/account/briefings/${cadence}/preview`); }
+  retryBriefing(id: string) { return this.request<{ id: string; status: BriefingDelivery['status'] }>(`/account/briefings/deliveries/${encodeURIComponent(id)}/retry`, { method: 'POST' }); }
+  /** One-click unsubscribe from an email link; needs no session. */
+  unsubscribeBriefing(token: string) {
+    return this.request<{ unsubscribed: boolean; cadence: BriefingCadence }>(`/briefings/unsubscribe?token=${encodeURIComponent(token)}`, { method: 'POST' });
+  }
   setFavorite(siteId: string, pinned: boolean) { return this.request<void>(`/sites/${siteId}/favorite`, { method: pinned ? 'PUT' : 'DELETE' }, () => undefined); }
   createPortfolioGroup(name: string, siteIds: string[]) { return this.request<PortfolioGroup>('/portfolios', { method: 'POST', body: JSON.stringify({ name, siteIds }) }); }
   updatePortfolioGroup(id: string, changes: { name?: string; siteIds?: string[] }) { return this.request<PortfolioGroup>(`/portfolios/${id}`, { method: 'PATCH', body: JSON.stringify(changes) }); }
