@@ -7,6 +7,7 @@ pub mod billing;
 pub mod bing_webmaster;
 pub mod briefings;
 pub mod briefs;
+pub mod destinations;
 pub mod enrichment;
 pub mod error;
 pub mod goals;

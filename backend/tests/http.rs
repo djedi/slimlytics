@@ -179,6 +179,22 @@ async fn openapi_document_covers_every_public_backend_route() {
         ("/api/account/notifications", "get"),
         ("/api/account/notifications/{notificationId}/retry", "post"),
         ("/api/account/notifications/{notificationId}/read", "post"),
+        ("/api/account/alert-destinations", "get"),
+        ("/api/account/alert-destinations", "post"),
+        ("/api/account/alert-destinations/{destinationId}", "patch"),
+        ("/api/account/alert-destinations/{destinationId}", "delete"),
+        (
+            "/api/account/alert-destinations/{destinationId}/test",
+            "post",
+        ),
+        (
+            "/api/account/alert-destinations/{destinationId}/rotate-secret",
+            "post",
+        ),
+        (
+            "/api/account/alert-destinations/{destinationId}/revoke",
+            "post",
+        ),
         ("/api/account/briefings", "get"),
         ("/api/account/briefings/{cadence}", "put"),
         ("/api/account/briefings/{cadence}/preview", "get"),

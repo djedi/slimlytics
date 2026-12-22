@@ -20,9 +20,16 @@ pub fn validate_webhook_url(value: &str) -> Result<Url, &'static str> {
         );
     }
     let host = url.host_str().expect("checked host");
-    if host.eq_ignore_ascii_case("localhost")
-        || host.ends_with(".localhost")
-        || host.parse::<IpAddr>().is_ok_and(|ip| !is_public_ip(ip))
+    // `host_str` keeps IPv6 brackets, so classify literal addresses from the parsed host.
+    let literal = match url.host() {
+        Some(url::Host::Ipv4(ip)) => Some(IpAddr::V4(ip)),
+        Some(url::Host::Ipv6(ip)) => Some(IpAddr::V6(ip)),
+        _ => None,
+    };
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "localhost"
+        || host_lower.ends_with(".localhost")
+        || literal.is_some_and(|ip| !is_public_ip(ip))
     {
         return Err("webhookUrl must use a public host");
     }
@@ -67,6 +74,70 @@ pub fn signing_secret(identity_secret: &[u8], subscription_id: uuid::Uuid) -> St
     mac.update(b"slimlytics-report-webhook|");
     mac.update(subscription_id.as_bytes());
     URL_SAFE_NO_PAD.encode(mac.finalize().into_bytes())
+}
+
+/// POSTs a body to a public HTTPS URL (validated and DNS-checked like [`send_signed_json`]) and
+/// returns the status, any `Retry-After` seconds and up to 4 KiB of the response body.
+/// Errors never include the URL, whose path may be a credential.
+pub async fn post_public_json(
+    destination: &str,
+    headers: &[(String, String)],
+    body: Vec<u8>,
+) -> Result<(u16, Option<u64>, String), String> {
+    let url = validate_webhook_url(destination).map_err(str::to_owned)?;
+    let host = url.host_str().expect("validated host").to_owned();
+    let addresses: Vec<_> = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host.trim_matches(['[', ']']), 443)),
+    )
+    .await
+    .map_err(|_| "DNS lookup timed out".to_owned())?
+    .map_err(|_| "DNS lookup failed".to_owned())?
+    .collect();
+    if addresses.is_empty() || addresses.iter().any(|address| !is_public_ip(address.ip())) {
+        return Err("DNS resolved to a non-public address".into());
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .timeout(Duration::from_secs(10))
+        .resolve(&host, addresses[0])
+        .build()
+        .map_err(|_| "HTTP client unavailable".to_owned())?;
+    let mut request = client.post(url).body(body);
+    for (name, value) in headers {
+        request = request.header(name.as_str(), value.as_str());
+    }
+    let response = request.send().await.map_err(|error| {
+        let error = error.without_url();
+        if error.is_timeout() {
+            "timed out".to_owned()
+        } else if error.is_connect() {
+            "connection failed".to_owned()
+        } else {
+            "request failed".to_owned()
+        }
+    })?;
+    let status = response.status().as_u16();
+    let retry_after = response
+        .headers()
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.trim().parse::<u64>().ok());
+    let mut text = Vec::new();
+    let mut response = response;
+    while let Ok(Some(chunk)) = response.chunk().await {
+        text.extend_from_slice(&chunk);
+        if text.len() >= 4096 {
+            text.truncate(4096);
+            break;
+        }
+    }
+    Ok((
+        status,
+        retry_after,
+        String::from_utf8_lossy(&text).into_owned(),
+    ))
 }
 
 pub async fn send_signed_json(

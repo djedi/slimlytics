@@ -18,6 +18,7 @@
   import ConsoleBar from '#lib/components/account/ConsoleBar.svelte';
   import PlanCard from '#lib/components/billing/PlanCard.svelte';
   import AlertSettings from '#lib/components/account/AlertSettings.svelte';
+  import AlertDestinations from '#lib/components/account/AlertDestinations.svelte';
   import BriefingSettings from '#lib/components/account/BriefingSettings.svelte';
 
   const api = new ApiClient(PUBLIC_API_BASE_URL || '/api', fetch, false);
@@ -321,6 +322,7 @@
 
     {#if account}
       <AlertSettings {api} sites={alertSites} />
+      <AlertDestinations {api} sites={alertSites} />
       <BriefingSettings {api} />
     {/if}
 
