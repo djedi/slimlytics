@@ -155,7 +155,12 @@ pub struct ApiTokenInput {
     pub expires_in_days: Option<i64>,
     #[serde(default = "default_api_scopes")]
     pub scopes: Vec<String>,
+    /// The sites this key may reach. Required unless `all_sites` is true.
+    pub site_ids: Option<Vec<Uuid>>,
+    /// Explicit opt-in to every site the account can access, now and later.
+    pub all_sites: Option<bool>,
 }
+/// New keys are read-only unless write scopes are listed explicitly.
 fn default_api_scopes() -> Vec<String> {
     vec!["sites:read".into(), "analytics:read".into()]
 }
@@ -167,6 +172,9 @@ pub struct ApiTokenSummary {
     pub name: String,
     pub token_prefix: String,
     pub scopes: Vec<String>,
+    /// `None` for account-wide keys, including every key created before site selection.
+    pub site_ids: Option<Vec<Uuid>>,
+    pub all_sites: bool,
     pub last_used_at: Option<DateTime<Utc>>,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,
@@ -179,6 +187,8 @@ pub struct ApiTokenCreated {
     pub name: String,
     pub token_prefix: String,
     pub scopes: Vec<String>,
+    pub site_ids: Option<Vec<Uuid>>,
+    pub all_sites: bool,
     pub token: String,
     pub expires_at: DateTime<Utc>,
     pub created_at: DateTime<Utc>,

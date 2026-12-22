@@ -177,7 +177,7 @@ async fn plans_limit_sites_and_stripe_subscriptions_drive_the_plan() {
     assert_eq!(status["plans"][1]["intervals"], json!(["month", "year"]));
 
     // Agent/API tokens cannot reach billing.
-    let api_token = body(call(&router, "POST", "/api/account/tokens", Some(&token), json!({"name":"agent","expiresInDays":1,"scopes":["sites:read","sites:write","analytics:read"]})).await).await["token"]
+    let api_token = body(call(&router, "POST", "/api/account/tokens", Some(&token), json!({"name":"agent","expiresInDays":1,"allSites":true,"scopes":["sites:read","sites:write","analytics:read"]})).await).await["token"]
         .as_str()
         .unwrap()
         .to_owned();

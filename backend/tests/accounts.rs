@@ -579,7 +579,7 @@ async fn admin_portal_requires_admin_role_and_passkey_mfa() {
         "POST",
         "/api/account/tokens",
         Some(&admin_token),
-        Some(json!({"name": "cli", "scopes": ["sites:read"]})),
+        Some(json!({"name": "cli", "allSites": true, "scopes": ["sites:read"]})),
     )
     .await;
     let (status, _) = call(

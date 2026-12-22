@@ -171,6 +171,7 @@ async fn openapi_document_covers_every_public_backend_route() {
         ("/api/account/tokens", "post"),
         ("/api/account/tokens/current", "delete"),
         ("/api/account/tokens/{tokenId}", "delete"),
+        ("/api/account/tokens/{tokenId}/activity", "get"),
         ("/api/account/integrations/porkbun", "get"),
         ("/api/account/integrations/porkbun", "put"),
         ("/api/account/integrations/porkbun", "delete"),

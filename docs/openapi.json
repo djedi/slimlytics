@@ -2655,6 +2655,58 @@
         ]
       }
     },
+    "/api/account/tokens/{tokenId}/activity": {
+      "get": {
+        "tags": [
+          "API tokens"
+        ],
+        "summary": "Read a personal API token's redacted activity history",
+        "operationId": "apiTokenActivity",
+        "description": "Requires a session JWT; API tokens cannot read activity. Covers revoked keys too. Returns the latest 200 events, newest first. Argument values, query strings and the key itself are never returned.",
+        "responses": {
+          "200": {
+            "description": "Recent activity for the key",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiTokenActivity"}}}
+          },
+          "400": {
+            "description": "Invalid request",
+            "content": {
+              "application/json": {"schema": {"$ref": "#/components/schemas/Error"}},
+              "text/plain": {"schema": {"type": "string"}, "example": "Failed to deserialize path parameters"}
+            }
+          },
+          "401": {
+            "description": "Authentication required, invalid/expired credential, or an API token was used",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "404": {
+            "description": "No such token on this account",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          },
+          "500": {
+            "description": "Internal service error",
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "parameters": [
+          {
+            "name": "tokenId",
+            "in": "path",
+            "required": true,
+            "description": "Personal API token UUID",
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          }
+        ]
+      }
+    },
     "/api/sites": {
       "get": {
         "tags": [
@@ -8098,9 +8150,23 @@
                 "integrations:write"
               ]
             },
-            "default": ["sites:read", "analytics:read"]
+            "default": ["sites:read", "analytics:read"],
+            "description": "Defaults to read-only. Write scopes must be listed explicitly."
+          },
+          "siteIds": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 200,
+            "uniqueItems": true,
+            "items": {"type": "string", "format": "uuid"},
+            "description": "Sites this key may reach; each must be a site you can access. Required unless allSites is true."
+          },
+          "allSites": {
+            "type": "boolean",
+            "description": "Explicit opt-in to every site the account can access, now and later. Cannot be combined with siteIds."
           }
         },
+        "description": "New keys must choose sites: siteIds, or allSites: true. A request with neither is refused with 400.",
         "additionalProperties": false
       },
       "ApiTokenSummary": {
@@ -8110,6 +8176,8 @@
           "name",
           "tokenPrefix",
           "scopes",
+          "siteIds",
+          "allSites",
           "expiresAt",
           "createdAt"
         ],
@@ -8128,6 +8196,14 @@
           "scopes": {
             "type": "array",
             "items": {"type": "string"}
+          },
+          "siteIds": {
+            "type": ["array", "null"],
+            "items": {"type": "string", "format": "uuid"},
+            "description": "null for account-wide keys, including every key created before site selection existed."
+          },
+          "allSites": {
+            "type": "boolean"
           },
           "lastUsedAt": {
             "type": [
@@ -8165,6 +8241,38 @@
             }
           }
         ]
+      },
+      "ApiTokenActivity": {
+        "type": "object",
+        "required": ["tokenId", "name", "revoked", "events"],
+        "properties": {
+          "tokenId": {"type": "string", "format": "uuid"},
+          "name": {"type": "string"},
+          "revoked": {"type": "boolean"},
+          "revokedAt": {"type": ["string", "null"], "format": "date-time"},
+          "events": {
+            "type": "array",
+            "maxItems": 200,
+            "items": {
+              "type": "object",
+              "required": ["at", "action", "outcome", "argumentKeys"],
+              "properties": {
+                "at": {"type": "string", "format": "date-time"},
+                "action": {
+                  "type": "string",
+                  "description": "MCP tool name, or REST method and path with IDs replaced by {id}. Query strings are never recorded."
+                },
+                "siteId": {"type": ["string", "null"], "format": "uuid"},
+                "outcome": {"type": "string", "enum": ["allowed", "denied", "success", "error"]},
+                "argumentKeys": {
+                  "type": "array",
+                  "items": {"type": "string"},
+                  "description": "Names of MCP tool arguments; values are never returned."
+                }
+              }
+            }
+          }
+        }
       },
       "SiteInput": {
         "type": "object",

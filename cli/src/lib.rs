@@ -286,6 +286,8 @@ impl ApiClient {
             name: &'a str,
             expires_in_days: i64,
             scopes: [&'a str; 6],
+            // The CLI acts for the signed-in user across every site, so it opts in explicitly.
+            all_sites: bool,
         }
         self.request(
             Method::POST,
@@ -301,6 +303,7 @@ impl ApiClient {
                     "integrations:read",
                     "integrations:write",
                 ],
+                all_sites: true,
             }),
             Some(session_token),
         )

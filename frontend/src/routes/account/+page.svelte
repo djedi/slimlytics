@@ -20,6 +20,7 @@
   import AlertSettings from '#lib/components/account/AlertSettings.svelte';
   import AlertDestinations from '#lib/components/account/AlertDestinations.svelte';
   import BriefingSettings from '#lib/components/account/BriefingSettings.svelte';
+  import AgentKeys from '#lib/components/account/AgentKeys.svelte';
 
   const api = new ApiClient(PUBLIC_API_BASE_URL || '/api', fetch, false);
   api.onUnauthorized = () => {
@@ -324,6 +325,7 @@
       <AlertSettings {api} sites={alertSites} />
       <AlertDestinations {api} sites={alertSites} />
       <BriefingSettings {api} />
+      <AgentKeys {api} sites={alertSites} />
     {/if}
 
     <section class="console-card" aria-labelledby="devices-title">

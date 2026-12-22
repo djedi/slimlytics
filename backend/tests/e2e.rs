@@ -51,6 +51,7 @@ async fn auth_site_goal_and_collection_flow() {
             json!({
                 "name":"e2e agent",
                 "expiresInDays":30,
+                "allSites":true,
                 "scopes":[
                     "sites:read","sites:write","analytics:read","analytics:write",
                     "integrations:read","integrations:write"
@@ -91,7 +92,7 @@ async fn auth_site_goal_and_collection_flow() {
             "POST",
             "/api/account/tokens",
             Some(&session_token),
-            json!({"name":"expiry test","expiresInDays":1}),
+            json!({"name":"expiry test","expiresInDays":1,"allSites":true}),
         ))
         .await
         .unwrap();
@@ -1091,7 +1092,7 @@ async fn agent_sets_up_goals_and_reads_conversions_over_mcp() {
                     "POST",
                     "/api/account/tokens",
                     Some(&session),
-                    json!({"name":"goal agent","expiresInDays":1,"scopes":scopes}),
+                    json!({"name":"goal agent","expiresInDays":1,"allSites":true,"scopes":scopes}),
                 ))
                 .await
                 .unwrap();
