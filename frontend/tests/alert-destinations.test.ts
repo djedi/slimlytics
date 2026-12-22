@@ -112,6 +112,20 @@ describe('destination helpers', () => {
 });
 
 describe('AlertDestinations', () => {
+  it('blocks creation until the initial list arrives', async () => {
+    const { api } = fakeApi([]);
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => { release = resolve; });
+    const list = api.alertDestinations.bind(api);
+    vi.spyOn(api, 'alertDestinations').mockImplementationOnce(() => pending.then(list));
+    render(AlertDestinations, { api, sites: [] });
+    const add = screen.getByRole('button', { name: 'Add destination' });
+    expect(add).toBeDisabled();
+    release();
+    await screen.findByText(/No destinations yet/);
+    expect(add).toBeEnabled();
+  });
+
   it('adds a Slack destination with filters and never redisplays the URL', async () => {
     const { api, calls } = fakeApi([]);
     render(AlertDestinations, { api, sites: [

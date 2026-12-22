@@ -239,7 +239,13 @@ pub fn validate(
                 return Err("url is too long".into());
             }
             let parsed = validate_webhook_url(&raw).map_err(|m| m.replace("webhookUrl", "url"))?;
-            let host = parsed.host_str().unwrap_or_default().to_owned();
+            // URL hosts are ASCII. Keep the domain suffix within target_hint's 200 characters.
+            let host = parsed.host_str().unwrap_or_default();
+            let host = if host.len() > 190 {
+                format!("…{}", &host[host.len() - 189..])
+            } else {
+                host.to_owned()
+            };
             Ok((
                 Credential {
                     url: Some(raw),
@@ -897,6 +903,11 @@ mod tests {
         let hook = format!("https://hooks.example.com/in/{token}");
         let (_, hint) = validate(DestinationKind::Webhook, Some(&hook), None, None).unwrap();
         assert_eq!(hint, "https://hooks.example.com/…");
+        let labels = ("a".repeat(60) + ".").repeat(4);
+        let long = format!("https://{labels}example.com/private");
+        let (_, hint) = validate(DestinationKind::Webhook, Some(&long), None, None).unwrap();
+        assert!(hint.chars().count() <= 200);
+        assert!(!hint.contains("private"));
         for bad in [
             "https://127.0.0.1/x",
             "https://10.1.2.3/x",

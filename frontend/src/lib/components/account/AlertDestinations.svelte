@@ -76,6 +76,7 @@
 
   function add(event: SubmitEvent) {
     event.preventDefault();
+    if (!loaded || busy) return;
     const problem = validateDraft(draft);
     if (problem) {
       error = problem;
@@ -280,7 +281,7 @@
           >
         {/each}
       </fieldset>
-      <button type="submit" disabled={busy}>Add destination</button>
+      <button type="submit" disabled={busy || !loaded}>Add destination</button>
     </form>
   {/if}
 </section>
