@@ -11,7 +11,7 @@
     value === null ? 'new' : `${value >= 0 ? '+' : ''}${Math.round(value * 100)}%`;
   // Revenue is shown in the site's currency when there is exactly one; mixed currencies are
   // summed without conversion and flagged in the limits.
-  const currency = $derived(report.revenueCurrencies.length === 1 ? report.revenueCurrencies[0] : null);
+  const currency = $derived(!report.hasUnknownCurrency && report.revenueCurrencies.length === 1 ? report.revenueCurrencies[0] : null);
   const money = (value: number) =>
     currency
       ? value.toLocaleString(undefined, { style: 'currency', currency, maximumFractionDigits: value >= 1000 ? 0 : 2 })
@@ -43,6 +43,9 @@
     </div>
   </div>
 
+  {#if report.hasUnknownCurrency}
+    <p>Some revenue has an unknown currency. Totals are shown without currency symbols or conversion.</p>
+  {/if}
   {#if !observed}
     <div class="empty">
       <Bot size={22} aria-hidden="true" />

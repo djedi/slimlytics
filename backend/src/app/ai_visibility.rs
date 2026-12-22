@@ -104,6 +104,7 @@ type SessionRow = (
     i64,
     i64,
     f64,
+    bool,
 );
 
 async fn ai_visibility(
@@ -113,41 +114,51 @@ async fn ai_visibility(
     Query(q): Query<VisibilityQuery>,
 ) -> Result<Json<Value>, ApiError> {
     require_site(&s.pool, u, site, false).await?;
-    let ((start, end, prior), _) = bounds(&s.pool, site, q.from, q.to).await?;
+    let ((start, end, prior), zone) = bounds(&s.pool, site, q.from, q.to).await?;
+    let prior_from = q
+        .from
+        .checked_sub_signed(q.to - q.from + chrono::Duration::days(1))
+        .ok_or_else(|| ApiError::BadRequest("invalid date range".into()))?;
+    let prior_to = q
+        .from
+        .pred_opt()
+        .ok_or_else(|| ApiError::BadRequest("invalid date range".into()))?;
+    let (_, _, lookback) = date_bounds(prior_from, prior_to, &zone)
+        .map_err(|message| ApiError::BadRequest(message.into()))?;
 
-    // One row per (period, referrer host, utm_source, landing path) over human sessions,
-    // Prefer the period's first page view. A goal or sale without a current view can
-    // carry forward the preceding period's landing, never its revenue or page views.
+    // Periods 0 and 1 use identical rules. Period -1 supplies only fallback landings.
     let sessions_fut = sqlx::query_as::<_, SessionRow>(
         "WITH first AS (
-           SELECT DISTINCT ON (session_id, (occurred_at >= $2)) session_id, occurred_at >= $2 cur,
-             referrer_host host, utm_source src, path
-           FROM events WHERE site_id=$1 AND occurred_at >= $4 AND occurred_at < $3
-             AND traffic_class='human' AND event_name='pageview'
-           ORDER BY session_id, (occurred_at >= $2), occurred_at, id),
+           SELECT DISTINCT ON (session_id, bucket) session_id, bucket, host, src, path FROM (
+             SELECT session_id, CASE WHEN occurred_at >= $2 THEN 1 WHEN occurred_at >= $4 THEN 0 ELSE -1 END bucket,
+               referrer_host host, utm_source src, path, occurred_at, id
+             FROM events WHERE site_id=$1 AND occurred_at >= $5 AND occurred_at < $3
+               AND traffic_class='human' AND event_name='pageview') landings
+           ORDER BY session_id, bucket, occurred_at, id),
          pv AS (
-           SELECT session_id, count(*) FILTER (WHERE event_name='pageview') n, sum(revenue_amount) r FROM events
-           WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-             AND traffic_class='human' GROUP BY 1),
+           SELECT session_id, (occurred_at >= $2)::int bucket,
+             count(*) FILTER (WHERE event_name='pageview') n, sum(revenue_amount) r,
+             bool_or(revenue_amount IS NOT NULL AND nullif(trim(revenue_currency),'') IS NULL) missing
+           FROM events WHERE site_id=$1 AND occurred_at >= $4 AND occurred_at < $3
+             AND traffic_class='human' GROUP BY 1,2),
          conv AS (
-           SELECT e.session_id, count(*) n FROM goal_completions gc JOIN events e ON e.id=gc.event_id
-           WHERE gc.site_id=$1 AND e.site_id=$1 AND gc.occurred_at >= $2 AND gc.occurred_at < $3
-             AND e.traffic_class='human' GROUP BY 1)
-         SELECT period.cur, f.host, f.src, f.path, count(*)::bigint,
-           COALESCE(sum(pv.n),0)::bigint, COALESCE(sum(conv.n),0)::bigint,
-           count(conv.n), COALESCE(sum(pv.r),0)::float8
-         FROM first f LEFT JOIN pv USING(session_id) LEFT JOIN conv USING(session_id)
-         CROSS JOIN LATERAL (
-           SELECT f.cur AS cur
-           UNION ALL SELECT true WHERE NOT f.cur AND pv.n=0
-             AND (pv.r IS NOT NULL OR conv.n IS NOT NULL)
-         ) period
+           SELECT e.session_id, (gc.occurred_at >= $2)::int bucket, count(*) n
+           FROM goal_completions gc JOIN events e ON e.id=gc.event_id
+           WHERE gc.site_id=$1 AND e.site_id=$1 AND gc.occurred_at >= $4 AND gc.occurred_at < $3
+             AND e.traffic_class='human' GROUP BY 1,2)
+         SELECT pv.bucket=1, f.host, f.src, f.path, count(*)::bigint,
+           sum(pv.n)::bigint, COALESCE(sum(conv.n),0)::bigint,
+           count(conv.n), COALESCE(sum(pv.r),0)::float8, bool_or(pv.missing)
+         FROM pv LEFT JOIN conv USING(session_id,bucket)
+         JOIN first f ON f.session_id=pv.session_id AND f.bucket=pv.bucket-(pv.n=0)::int
+         WHERE pv.n>0 OR pv.r IS NOT NULL OR conv.n IS NOT NULL
          GROUP BY 1,2,3,4",
     )
     .bind(site)
     .bind(start)
     .bind(end)
     .bind(prior)
+    .bind(lookback)
     .fetch_all(&s.pool);
     let crawls_fut = sqlx::query_as::<_, (bool, String, String, String, i64)>(
         "SELECT occurred_at >= $2, COALESCE(automation_name,'unknown'), automation_category, path,
@@ -165,7 +176,8 @@ async fn ai_visibility(
     let currencies_fut = sqlx::query_scalar::<_, String>(
         "SELECT DISTINCT upper(revenue_currency) FROM events
          WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
-           AND traffic_class='human' AND revenue_currency IS NOT NULL ORDER BY 1",
+           AND traffic_class='human' AND revenue_amount IS NOT NULL
+           AND nullif(trim(revenue_currency),'') IS NOT NULL ORDER BY 1",
     )
     .bind(site)
     .bind(start)
@@ -178,7 +190,9 @@ async fn ai_visibility(
     let mut engines: BTreeMap<&str, Totals> = BTreeMap::new();
     let mut kinds: BTreeMap<&str, Totals> = BTreeMap::new();
     let (mut direct_deep, mut direct_total) = (0i64, 0i64);
-    for (cur, host, src, path, n, views, conversions, converted, revenue) in sessions {
+    let mut unknown_currency = false;
+    for (cur, host, src, path, n, views, conversions, converted, revenue, missing) in sessions {
+        unknown_currency |= cur && missing;
         let source = referral_source(host.as_deref(), src.as_deref());
         let mut targets: Vec<&mut Totals> = Vec::with_capacity(2);
         let kind = kinds.entry(source.kind.as_str()).or_default();
@@ -320,6 +334,7 @@ async fn ai_visibility(
         "searchCrawls": search_crawls,
         "sources": sources,
         "revenueCurrencies": currencies,
+        "hasUnknownCurrency": unknown_currency,
         "unknowns": {
             "unattributedAiCrawls": unattributed.into_iter()
                 .map(|(name, crawls)| json!({"name": name, "crawls": crawls}))

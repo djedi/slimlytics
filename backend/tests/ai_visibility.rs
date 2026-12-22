@@ -90,6 +90,29 @@ async fn ai_visibility_separates_referrals_crawlers_and_search() {
             .await;
         }
     }
+    human(
+        &pool,
+        &site,
+        "old",
+        Some("claude.ai"),
+        None,
+        "/old",
+        "14 days",
+        "pageview",
+        None,
+    )
+    .await;
+    human(
+        &pool, &site, "old", None, None, "/done", "12 days", "signup", None,
+    )
+    .await;
+    sqlx::query(
+        "UPDATE events SET revenue_currency=NULL WHERE site_id=$1::uuid AND revenue_amount=10",
+    )
+    .bind(&site)
+    .execute(&pool)
+    .await
+    .unwrap();
     // Prior period: one Google session and one ChatGPT session, ten days ago.
     human(
         &pool,
@@ -239,6 +262,9 @@ async fn ai_visibility_separates_referrals_crawlers_and_search() {
     assert_eq!(gpt["topPages"][0]["path"], "/pricing");
 
     let claude = platform("Claude");
+    assert_eq!(claude["referrals"]["priorSessions"], 1);
+    assert_eq!(body["hasUnknownCurrency"], true);
+    assert_eq!(body["revenueCurrencies"], json!(["USD"]));
     assert_eq!(claude["referrals"]["sessions"], 0);
     assert_eq!(claude["crawls"]["training"], 120);
     assert_eq!(claude["crawls"]["agent"], 2);

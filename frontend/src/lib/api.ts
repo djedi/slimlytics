@@ -340,6 +340,7 @@ export interface AiVisibilityReport {
   searchCrawls: Record<string, number>;
   sources: (AiSourceTotals & { kind: 'ai' | 'search' | 'direct' | 'other'; topPages: AiPage[] })[];
   revenueCurrencies: string[];
+  hasUnknownCurrency: boolean;
   unknowns: {
     unattributedAiCrawls: { name: string; crawls: number }[];
     otherAiReferralSessions: number;

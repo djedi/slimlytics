@@ -58,6 +58,7 @@ function report(overrides: Partial<AiVisibilityReport> = {}): AiVisibilityReport
       { ...totals(), kind: 'other', topPages: [] }
     ],
     revenueCurrencies: ['USD'],
+    hasUnknownCurrency: false,
     unknowns: {
       unattributedAiCrawls: [{ name: 'CCBot', crawls: 4 }],
       otherAiReferralSessions: 1,
@@ -73,6 +74,12 @@ function report(overrides: Partial<AiVisibilityReport> = {}): AiVisibilityReport
 
 describe('AI visibility', () => {
   afterEach(cleanup);
+
+  it('does not label unknown amounts as USD', () => {
+    render(AiVisibility, { report: report({ hasUnknownCurrency: true }) });
+    expect(document.body).not.toHaveTextContent('$99');
+    expect(document.body).toHaveTextContent(/unknown currency/i);
+  });
 
   it('separates human referrals from search, training and agent crawls per assistant', () => {
     render(AiVisibility, { report: report() });
