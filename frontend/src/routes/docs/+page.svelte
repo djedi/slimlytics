@@ -96,6 +96,19 @@
           <p>Never put an API token in public runtime config; the plugin refuses it and never sends it.</p>
           <a href="https://github.com/djedi/slimlytics/blob/main/docs/NUXT.md">Read the Nuxt guide</a>
         </article>
+        <article id="laravel" class="feature-card docs-card">
+          <Code2 size={22} aria-hidden="true" />
+          <h2>Laravel</h2>
+          <p>
+            Add a <code>slimlytics</code> entry to <code>config/services.php</code> reading
+            <code>SLIMLYTICS_WRITE_KEY</code>, include the Blade partial in your layout, and call
+            <code>startLaravelTracking()</code> from <code>@slimlytics/tracker/laravel</code> in
+            <code>resources/js/app.js</code>. It records full page loads and Livewire, Inertia or Turbo navigations once,
+            supports custom events, consent and disabling, and reports misconfiguration through <code>diagnostics()</code>.
+          </p>
+          <p>Never put an API token in that config entry; it is rendered into every page, and the tracker refuses tokens.</p>
+          <a href="https://github.com/djedi/slimlytics/blob/main/docs/LARAVEL.md">Read the Laravel guide</a>
+        </article>
         <article class="feature-card docs-card">
           <Bot size={22} aria-hidden="true" />
           <h2>MCP for agents</h2>
