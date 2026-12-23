@@ -115,6 +115,7 @@ pub(super) enum Source {
     /// A signed billing-provider adapter (Stripe, Paddle).
     Provider {
         sandbox: bool,
+        mutable_timestamp: bool,
     },
 }
 
@@ -128,8 +129,17 @@ pub(super) async fn record(
     input: ConversionInput,
     source: Source,
 ) -> Result<Outcome, ApiError> {
-    let sandbox = matches!(source, Source::Provider { sandbox: true });
-    let explicit_time = input.occurred_at.is_some();
+    let sandbox = matches!(source, Source::Provider { sandbox: true, .. });
+    // Later approved Paddle updates can advance updated_at. Keep the first
+    // reporting timestamp, but still compare amount, currency and sale identity.
+    let explicit_time = input.occurred_at.is_some()
+        && !matches!(
+            source,
+            Source::Provider {
+                mutable_timestamp: true,
+                ..
+            }
+        );
     let mut c = validate_conversion(input, Utc::now())
         .map_err(|message| ApiError::BadRequest(message.into()))?;
     let site_str = site.to_string();

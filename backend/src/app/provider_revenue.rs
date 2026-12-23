@@ -469,7 +469,10 @@ async fn record_or_reject(
     d: &Delivery,
     input: ConversionInput,
 ) -> Result<Result<Outcome, String>, ApiError> {
-    let source = Source::Provider { sandbox: d.sandbox };
+    let source = Source::Provider {
+        sandbox: d.sandbox,
+        mutable_timestamp: d.p == Provider::Paddle && input.refund_of.is_some(),
+    };
     match record(tx, s, d.site, d.enabled, input, source).await {
         Ok(outcome) => Ok(Ok(outcome)),
         Err(ApiError::BadRequest(reason)) => Ok(Err(reason)),

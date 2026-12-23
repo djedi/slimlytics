@@ -141,7 +141,8 @@ async fn paddle_notifications_flow_through_the_conversion_pipeline() {
         json!({"id": format!("adj_{}", Uuid::new_v4().simple()), "action": "refund",
                "status": "approved", "transaction_id": txn, "currency_code": "USD",
                // Exercise sub-microsecond precision even on hosts with a coarse clock.
-               "created_at": (Utc::now().format("%Y-%m-%dT%H:%M:%S.123456789Z")).to_string(),
+               "created_at": (Utc::now() - chrono::Duration::days(21)).to_rfc3339(),
+               "updated_at": Utc::now().format("%Y-%m-%dT%H:%M:%S.123456789Z").to_string(),
                "totals": {"total": "2000"}}),
     );
     let (status, res) = deliver(&router, &hook, &early, Some(&sign(&early, &secret, now))).await;
@@ -169,6 +170,16 @@ async fn paddle_notifications_flow_through_the_conversion_pipeline() {
     assert_eq!(res["status"], "duplicate");
     let (_, res) = deliver(&router, &hook, &early, Some(&sign(&early, &secret, now))).await;
     assert_eq!(res["status"], "duplicate", "{res}");
+
+    // Later approved updates must not move the refund or hide changed amounts.
+    let mut update: Value = serde_json::from_str(&early).unwrap();
+    update["data"]["updated_at"] = json!((Utc::now() + chrono::Duration::seconds(2)).to_rfc3339());
+    for (amount, expected) in [("2000", "duplicate"), ("2001", "rejected")] {
+        update["data"]["totals"]["total"] = json!(amount);
+        let body = notification("adjustment.updated", update["data"].clone());
+        let (_, res) = deliver(&router, &hook, &body, Some(&sign(&body, &secret, now))).await;
+        assert_eq!(res["status"], expected, "{res}");
+    }
 
     // Pending-approval refunds are ignored; over-refunds are rejected but acknowledged.
     let pending = notification(

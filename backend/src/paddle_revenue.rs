@@ -179,10 +179,11 @@ pub fn map_event(event: &Value) -> Mapped {
                 event_name: None,
                 amount: major_units(amount, &currency),
                 currency,
-                // Deferred refunds round-trip through PostgreSQL timestamptz before
-                // hashing. Use the same microsecond precision on direct retries.
-                occurred_at: time(&data["created_at"])
+                // Creation can precede approval by weeks. Match PostgreSQL precision
+                // whether recorded immediately or held until the sale arrives.
+                occurred_at: time(&data["updated_at"])
                     .or(occurred)
+                    .or_else(|| time(&data["created_at"]))
                     .and_then(|at| DateTime::from_timestamp_micros(at.timestamp_micros())),
                 customer_id: None,
                 client_ip: None,
@@ -325,6 +326,23 @@ mod tests {
             panic!()
         };
         assert!(validate_conversion(input, Utc::now()).is_ok());
+    }
+
+    #[test]
+    fn refund_uses_approval_not_request_date() {
+        let mut e = event(
+            "adjustment.updated",
+            json!({
+                "id":"adj_fixture", "action":"refund", "status":"approved",
+                "transaction_id":"txn_fixture", "currency_code":"USD", "totals":{"total":"100"},
+                "created_at":"2026-12-01T00:00:00Z", "updated_at":"2026-12-22T00:00:00Z"
+            }),
+        );
+        e["occurred_at"] = json!("2026-12-22T00:00:01Z");
+        let Mapped::Refund(input) = map_event(&e) else {
+            panic!()
+        };
+        assert_eq!(input.occurred_at, time(&e["data"]["updated_at"]));
     }
 
     #[test]

@@ -149,6 +149,8 @@ Permissions, secret rotation (a new `secretKey` in the same mode keeps the URL a
 | `adjustment.created` / `adjustment.updated` with `action` `refund` or `chargeback` and `status=approved` | Refund, key `paddle:{adj id}`, `refundOf` `paddle:{transaction_id}`, amount `totals.total` |
 | Everything else (pending-approval or rejected adjustments, credits, zero-total transactions, other types) | Ignored with `200` |
 
+Refunds use the first approved notification’s `data.updated_at` (fallback: `occurred_at`, then `data.created_at`), not the date a pending refund was requested. Later updates do not move a recorded refund to another day.
+
 Paddle amounts are strings in the currency's lowest denomination and are converted with the same exponents as Stripe (JPY and KRW are whole units). Currencies are never converted into each other. `customer_id` is stored only as the site-keyed HMAC.
 
 ### Delivery, retries and ordering
