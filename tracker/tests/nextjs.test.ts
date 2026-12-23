@@ -154,6 +154,14 @@ describe('Next.js integration', () => {
     expect(JSON.stringify(diagnostics)).not.toContain(writeKey);
   });
 
+  it('recognizes a pending generated first-party script but not a Next chunk', () => {
+    document.head.innerHTML = '<script async src="/_next/static/456bbb63bb86.js"></script>';
+    expect(getNextAnalytics({ writeKey, transport: send }).diagnostics().status).toBe('active');
+    resetNextAnalytics();
+    document.head.innerHTML = '<script async src="/456bbb63bb86.js?v=1"></script>';
+    expect(getNextAnalytics({ writeKey, transport: send }).diagnostics().reason).toBe('duplicateInstall');
+  });
+
   it('disables itself when the script tag is also installed to avoid double counting', async () => {
     const script = document.createElement('script');
     script.dataset.writeKey = writeKey;

@@ -62,7 +62,7 @@ export function routeKey(pathname: string, search = ''): string {
 
 const MESSAGES: Record<NonNullable<NextAnalyticsDiagnostics['reason']>, string> = {
   disabled: 'collection is disabled by configuration',
-  duplicateInstall: 'a data-write-key script tag is also installed; remove one installation to avoid double counting',
+  duplicateInstall: 'a possible Slimlytics script installation was found; remove one installation to avoid double counting',
   missingWriteKey: 'set NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY to the site write key from Settings',
   privateCredential: 'an API token was supplied; use the public site write key and keep tokens on the server',
   invalidWriteKey: 'the write key must be the site UUID shown in Settings',
@@ -73,6 +73,16 @@ export function describeDiagnostics(d: NextAnalyticsDiagnostics): string {
   return d.reason ? `Slimlytics ${d.status}: ${MESSAGES[d.reason]}` : `Slimlytics ${d.status}`;
 }
 
+function hasScriptInstall(): boolean {
+  // Generated snippets are async and may not have executed at hydration (migration 0003).
+  return Array.from(document.scripts).some(script => {
+    if (script.hasAttribute('data-write-key')) return true;
+    if (!script.async && !script.hasAttribute('async')) return false;
+    const src = script.src;
+    return src.startsWith(location.origin + '/') && /^\/[a-f0-9]{12}\.js(?:[?#]|$)/.test(src.slice(location.origin.length));
+  });
+}
+
 function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
   const endpoint = options.endpoint ?? '/api/collect';
   const check = validatePublicWriteKey(options.writeKey);
@@ -80,7 +90,7 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
   let reason: NextAnalyticsDiagnostics['reason'] = !check.ok ? check.reason
     : options.disabled ? 'disabled'
     : typeof window === 'undefined' ? 'serverRender'
-    : document.querySelector('script[data-write-key]') ? 'duplicateInstall'
+    : hasScriptInstall() ? 'duplicateInstall'
     : undefined;
   let status: NextAnalyticsStatus = !check.ok ? 'misconfigured' : reason ? 'disabled' : 'active';
   let consentState: 'granted' | 'denied' = options.consent === false || options.consent === 'denied' ? 'denied' : 'granted';

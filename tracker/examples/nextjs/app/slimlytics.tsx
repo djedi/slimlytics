@@ -9,8 +9,9 @@ import { describeDiagnostics, getNextAnalytics, type NextAnalyticsOptions } from
 const options: NextAnalyticsOptions = {
   writeKey: process.env.NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY,
   endpoint: process.env.NEXT_PUBLIC_SLIMLYTICS_ENDPOINT ?? '/api/collect',
+  appendWriteKey: process.env.NEXT_PUBLIC_SLIMLYTICS_APPEND_WRITE_KEY !== 'false',
   disabled: process.env.NEXT_PUBLIC_SLIMLYTICS_DISABLED === 'true',
-  // Start denied when a consent banner is required; call grantConsent() after opt-in.
+  // Start denied when a consent banner is required; call setConsent(true) after opt-in.
   consent: process.env.NEXT_PUBLIC_SLIMLYTICS_REQUIRE_CONSENT === 'true' ? 'denied' : 'granted'
 };
 

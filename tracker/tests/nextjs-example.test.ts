@@ -35,6 +35,11 @@ describe('Next.js example', () => {
     }
   });
 
+  it('allows exact beacon endpoints without changing the collector default', () => {
+    expect(read('.env.example')).toContain('NEXT_PUBLIC_SLIMLYTICS_APPEND_WRITE_KEY=true');
+    expect(read('app/slimlytics.tsx')).toContain("appendWriteKey: process.env.NEXT_PUBLIC_SLIMLYTICS_APPEND_WRITE_KEY !== 'false'");
+  });
+
   it('ships an empty env template without credentials', () => {
     const env = read('.env.example');
     expect(env).toMatch(/^NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY=$/m);

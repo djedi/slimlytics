@@ -26,6 +26,10 @@ example lives in [`tracker/examples/nextjs`](../tracker/examples/nextjs).
 4. Copy [`app/slimlytics.tsx`](../tracker/examples/nextjs/app/slimlytics.tsx) into your app and render
    `<SlimlyticsAnalytics />` once in `app/layout.tsx`.
 
+Remove any existing tracker snippet before installing. For an exact first-party beacon path set
+`NEXT_PUBLIC_SLIMLYTICS_APPEND_WRITE_KEY=false` and use that path as the endpoint. Leave the default
+for `/api/collect` prefixes. This example does not create a proxy.
+
 The component is a client component wrapped in `<Suspense>`, so `useSearchParams` does not force
 static routes to render dynamically.
 
@@ -38,6 +42,7 @@ const router = useRouter();
 useEffect(() => {
   if (!router.isReady) return;
   const analytics = getNextAnalytics({ writeKey: process.env.NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY,
+    appendWriteKey: process.env.NEXT_PUBLIC_SLIMLYTICS_APPEND_WRITE_KEY !== 'false',
     endpoint: process.env.NEXT_PUBLIC_SLIMLYTICS_ENDPOINT });
   const record = (url: string) => { const u = new URL(url, location.href); analytics.route(u.pathname, u.search); };
   record(router.asPath);
@@ -81,7 +86,7 @@ useEffect(() => {
 | `misconfigured` / `privateCredential` | An API token (`slyt_`, `slrt_`) was supplied; it is refused and never sent |
 | `misconfigured` / `invalidWriteKey` | The value is not a site write key UUID |
 | `disabled` / `disabled` | Disabled by configuration |
-| `disabled` / `duplicateInstall` | A `data-write-key` script tag is also on the page; remove one to avoid double counting |
+| `disabled` / `duplicateInstall` | Found a `data-write-key` tag or a same-origin async script matching the generated `/012345abcdef.js` format at startup. This heuristic can match unrelated assets and misses custom paths or later insertions. |
 
 Problems other than deliberate disabling are logged once with `console.warn`; the example logs
 diagnostics with `console.info` in development. Only the last four characters of the key are reported.
