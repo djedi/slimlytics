@@ -76,6 +76,7 @@ A site has a display name, canonical URL, timezone, allowed origins, retention p
 Owners and admins publish revocable public stats pages, client links and embedded charts. Each link has chosen aggregate metrics, a fixed trailing range, and an optional password and expiry. See [SHARING.md](SHARING.md).
 
 - `GET|POST /api/sites/{siteId}/shares`, `PATCH /api/sites/{siteId}/shares/{shareId}`, `POST /api/sites/{siteId}/shares/{shareId}/revoke`
+- `GET /api/shared/{token}/badge.svg`: anonymous milestone badge for `kind: "badge"` links; `no-cache` + `ETag`, `404` once revoked ([BADGES.md](BADGES.md))
 - `GET /api/shared/{token}` and `POST /api/shared/{token}/unlock`: anonymous, aggregates only, `Cache-Control: no-store`
 
 ## Portfolio: pinned sites and groups

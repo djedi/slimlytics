@@ -12,12 +12,20 @@ use sqlx::{postgres::PgPoolOptions, PgPool};
 use tower::ServiceExt;
 use uuid::Uuid;
 
+async fn migrated_pool() -> PgPool {
+    static READY: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
+    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
+    READY
+        .get_or_init(|| async { sqlx::migrate!("../migrations").run(&pool).await.unwrap() })
+        .await;
+    pool
+}
+
 #[tokio::test]
 #[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
 async fn share_links_publish_only_chosen_aggregates_and_revoke_immediately() {
-    let url = std::env::var("TEST_DATABASE_URL").expect("TEST_DATABASE_URL required");
-    let pool = PgPoolOptions::new().connect(&url).await.unwrap();
-    sqlx::migrate!("../migrations").run(&pool).await.unwrap();
+    let pool = migrated_pool().await;
     let router = app(AppState::new(
         pool.clone(),
         random_secret(),
@@ -416,6 +424,224 @@ async fn share_links_publish_only_chosen_aggregates_and_revoke_immediately() {
     assert!(status.is_success());
     let (status, _) = get_shared(&router, &client_token, None).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+#[ignore = "requires TEST_DATABASE_URL pointing to a disposable PostgreSQL database"]
+async fn milestone_badges_are_opt_in_coarse_cached_and_revocable() {
+    let pool = migrated_pool().await;
+    let router = app(AppState::new(
+        pool.clone(),
+        random_secret(),
+        random_secret().into_bytes(),
+    ))
+    .layer(axum::extract::connect_info::MockConnectInfo(
+        "192.0.2.9:8000".parse::<std::net::SocketAddr>().unwrap(),
+    ));
+    let owner = register(&router).await;
+    let (viewer, viewer_id) = register_with_id(&router, &pool).await;
+    let (site, write_key) = create_site(&router, &owner).await;
+    add_member(&pool, &site, viewer_id, "viewer").await;
+    // 123 page views from 3 synthetic visitors.
+    let visitors: Vec<String> = (0..3)
+        .map(|_| format!("fixture-visitor-{}", Uuid::new_v4().simple()))
+        .collect();
+    for i in 0..123 {
+        pageview(&pool, &site, &visitors[i % 3], "/secret-launch-plan", None).await;
+    }
+    let shares = format!("/api/sites/{site}/shares");
+    let badge = |extra: Value| {
+        let mut input = json!({"kind":"badge","metrics":["pageViews"],"rangeDays":30});
+        input
+            .as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        input
+    };
+
+    // --- Permissions and validation.
+    let (status, _) = call(&router, "POST", &shares, None, badge(json!({}))).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(&router, "POST", &shares, Some(&viewer), badge(json!({}))).await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "viewers cannot publish badges"
+    );
+    for invalid in [
+        badge(json!({"metrics":["pages"]})),
+        badge(json!({"metrics":["visitors","sessions"]})),
+        badge(json!({"password": random_secret()})),
+        badge(json!({"precision":"precise"})),
+        json!({"kind":"public","metrics":["visitors"],"rangeDays":30,"precision":"exact"}),
+    ] {
+        let (status, body) = call(&router, "POST", &shares, Some(&owner), invalid.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{invalid} → {body}");
+    }
+
+    // --- Milestone (default) badges never reveal the precise total or site data.
+    let (status, created) = call(&router, "POST", &shares, Some(&owner), badge(json!({}))).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["precision"], "milestone");
+    assert_eq!(created["label"], "page views · 30 days");
+    let token = created["token"].as_str().unwrap().to_owned();
+    let id = created["id"].as_str().unwrap().to_owned();
+    let path = format!("/api/shared/{token}/badge.svg");
+    let (status, headers, svg) = raw_text(&router, &path, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{svg}");
+    assert_eq!(
+        headers[header::CONTENT_TYPE],
+        "image/svg+xml; charset=utf-8"
+    );
+    assert_eq!(headers[header::CACHE_CONTROL], "no-cache, max-age=0");
+    assert_eq!(headers[header::X_CONTENT_TYPE_OPTIONS], "nosniff");
+    assert_eq!(headers["cross-origin-resource-policy"], "cross-origin");
+    assert!(headers[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap()
+        .contains("sandbox"));
+    assert!(svg.contains(r#"role="img""#));
+    assert!(
+        svg.contains("page views · 30 days: 100+ page views"),
+        "{svg}"
+    );
+    assert!(svg.contains("Slimlytics"), "attribution is on by default");
+    for private in [
+        "123",
+        write_key.as_str(),
+        site.as_str(),
+        "secret-launch-plan",
+        "example.test",
+        visitors[0].as_str(),
+    ] {
+        assert!(!svg.contains(private), "{private} leaked: {svg}");
+    }
+
+    // --- Caching: conditional requests revalidate cheaply with an ETag.
+    let etag = headers[header::ETAG].to_str().unwrap().to_owned();
+    let (status, _, body) = raw_text(&router, &path, &[("if-none-match", &etag)]).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+
+    // --- Badge tokens never unlock the JSON dashboard.
+    let (status, _) = get_shared(&router, &token, None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // --- Owners can opt in to the exact total and turn attribution off; edits apply at once.
+    let (status, changed) = call(
+        &router,
+        "PATCH",
+        &format!("{shares}/{id}"),
+        Some(&owner),
+        json!({"rangeDays":7}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(changed["label"], "page views · 7 days");
+    let (status, edited) = call(
+        &router,
+        "PATCH",
+        &format!("{shares}/{id}"),
+        Some(&owner),
+        json!({"precision":"exact","attribution":false,"label":"Launch views"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let (status, _, exact) = raw_text(&router, &path, &[("if-none-match", &etag)]).await;
+    assert_eq!(status, StatusCode::OK, "the old ETag no longer matches");
+    assert!(exact.contains("Launch views: 123 page views"), "{exact}");
+    assert!(!exact.contains("Slimlytics"));
+    let (status, _) = call(
+        &router,
+        "PATCH",
+        &format!("{shares}/{id}"),
+        Some(&owner),
+        json!({"password": random_secret()}),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "badges cannot get a password"
+    );
+    let (status, _) = call(
+        &router,
+        "PATCH",
+        &format!("{shares}/{id}"),
+        Some(&owner),
+        json!({"metrics":["trend"]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // --- Other link kinds never render as badges.
+    let (_, public) = call(
+        &router,
+        "POST",
+        &shares,
+        Some(&owner),
+        json!({"kind":"public","metrics":["visitors"],"rangeDays":30}),
+    )
+    .await;
+    let public_token = public["token"].as_str().unwrap();
+    let (status, _, _) = raw_text(
+        &router,
+        &format!("/api/shared/{public_token}/badge.svg"),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+
+    // --- Revocation is immediate, even for a warm cache and a valid ETag.
+    let (status, _) = call(
+        &router,
+        "POST",
+        &format!("{shares}/{id}/revoke"),
+        Some(&viewer),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "viewers cannot revoke");
+    let (status, _) = call(
+        &router,
+        "POST",
+        &format!("{shares}/{id}/revoke"),
+        Some(&owner),
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = raw_text(&router, &path, &[("if-none-match", &etag)]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = raw_text(&router, &path, &[]).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = raw_text(
+        &router,
+        &format!("/api/shared/{}/badge.svg", shares_token_like()),
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+async fn raw_text(
+    router: &Router,
+    uri: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, String) {
+    let mut builder = Request::builder().method("GET").uri(uri);
+    for (name, value) in headers {
+        builder = builder.header(*name, *value);
+    }
+    let response = router
+        .clone()
+        .oneshot(builder.body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (status, headers, String::from_utf8(bytes.to_vec()).unwrap())
 }
 
 fn random_secret() -> String {

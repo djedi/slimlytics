@@ -4,6 +4,7 @@
 //! link by token on every request, so revocation, expiry and edits apply at once; computed
 //! payloads are cached per link (never per site). Pure rules live in `crate::shares`.
 use super::*;
+use crate::badges::{badge_value, default_label, render_badge, validate_badge, DEFAULT_PRECISION};
 use crate::shares::{
     clean_label, clean_metrics, generate_token, hash_token, issue_unlock, public_payload,
     share_range, token_hint, token_shape_ok, validate_expiry, validate_kind, validate_password,
@@ -31,6 +32,7 @@ pub(super) fn routes() -> Router<AppState> {
         )
         .route("/api/shared/{token}", get(view_shared))
         .route("/api/shared/{token}/unlock", post(unlock_shared))
+        .route("/api/shared/{token}/badge.svg", get(view_badge))
 }
 
 /// `Some(None)` when the field is JSON `null` (clear it), `None` when it is absent (keep it).
@@ -50,6 +52,8 @@ struct CreateInput {
     password: Option<String>,
     expires_at: Option<DateTime<Utc>>,
     attribution: Option<bool>,
+    /// Badges only: `milestone` (default) or `exact`.
+    precision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -63,6 +67,7 @@ struct UpdateInput {
     #[serde(default, deserialize_with = "nullable")]
     expires_at: Option<Option<DateTime<Utc>>>,
     attribution: Option<bool>,
+    precision: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -86,12 +91,13 @@ struct LinkRow {
     last_viewed_at: Option<DateTime<Utc>>,
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
+    badge_precision: String,
     #[sqlx(default)]
     excluded_paths: Vec<String>,
 }
 
 const LINK_COLUMNS: &str = "id,site_id,kind,label,token_hint,metrics,range_days,password_hash,\
-     expires_at,attribution,revoked_at,last_viewed_at,created_at,updated_at";
+     expires_at,attribution,revoked_at,last_viewed_at,created_at,updated_at,badge_precision";
 
 impl LinkRow {
     fn status(&self, now: DateTime<Utc>) -> &'static str {
@@ -116,6 +122,7 @@ impl LinkRow {
             "hasPassword": self.password_hash.is_some(),
             "expiresAt": self.expires_at,
             "attribution": self.attribution,
+            "precision": (self.kind == "badge").then_some(&self.badge_precision),
             "status": self.status(Utc::now()),
             "revokedAt": self.revoked_at,
             "lastViewedAt": self.last_viewed_at,
@@ -197,9 +204,25 @@ async fn create_link(
 ) -> Result<(StatusCode, Json<Value>), ApiError> {
     require_manager(&state.pool, caller.user_id, site).await?;
     let kind = validate_kind(&input.kind).map_err(bad)?;
-    let label = clean_label(input.label.as_deref(), &kind).map_err(bad)?;
+    let mut label = clean_label(input.label.as_deref(), &kind).map_err(bad)?;
     let metrics = clean_metrics(&input.metrics).map_err(bad)?;
     let range_days = validate_range_days(input.range_days).map_err(bad)?;
+    let precision = if kind == "badge" {
+        let precision = validate_badge(
+            &metrics,
+            input.precision.as_deref(),
+            input.password.is_some(),
+        )
+        .map_err(bad)?;
+        if input.label.as_deref().is_none_or(|l| l.trim().is_empty()) {
+            label = default_label(&metrics[0], range_days);
+        }
+        precision
+    } else if input.precision.is_some() {
+        return Err(bad("precision applies only to badges".into()));
+    } else {
+        DEFAULT_PRECISION.to_owned()
+    };
     let expires_at = validate_expiry(input.expires_at, Utc::now()).map_err(bad)?;
     let password_hash = match input.password {
         Some(password) => Some(hash_password(password).await?),
@@ -227,8 +250,8 @@ async fn create_link(
     }
     let row: LinkRow = sqlx::query_as(&format!(
         "INSERT INTO share_links(site_id,created_by,kind,label,token_hash,token_hint,metrics,
-           range_days,password_hash,expires_at,attribution)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING {LINK_COLUMNS}"
+           range_days,password_hash,expires_at,attribution,badge_precision)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING {LINK_COLUMNS}"
     ))
     .bind(site)
     .bind(caller.user_id)
@@ -241,6 +264,7 @@ async fn create_link(
     .bind(&password_hash)
     .bind(expires_at)
     .bind(input.attribution.unwrap_or(true))
+    .bind(&precision)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -261,7 +285,7 @@ async fn update_link(
     if current.status(Utc::now()) != "active" {
         return Err(bad("an inactive link cannot be changed".into()));
     }
-    let label = match input.label.as_deref() {
+    let mut label = match input.label.as_deref() {
         Some(label) => clean_label(Some(label), &current.kind).map_err(bad)?,
         None => current.label.clone(),
     };
@@ -277,6 +301,30 @@ async fn update_link(
         Some(at) => validate_expiry(at, Utc::now()).map_err(bad)?,
         None => current.expires_at,
     };
+    let precision = if current.kind == "badge" {
+        let precision = validate_badge(
+            &metrics,
+            Some(
+                input
+                    .precision
+                    .as_deref()
+                    .unwrap_or(&current.badge_precision),
+            ),
+            matches!(input.password, Some(Some(_))),
+        )
+        .map_err(bad)?;
+        if input.label.as_deref().map_or_else(
+            || current.label == default_label(&current.metrics[0], current.range_days),
+            |name| name.trim().is_empty(),
+        ) {
+            label = default_label(&metrics[0], range_days);
+        }
+        precision
+    } else if input.precision.is_some() {
+        return Err(bad("precision applies only to badges".into()));
+    } else {
+        current.badge_precision.clone()
+    };
     let password_hash = match input.password {
         Some(Some(password)) => Some(hash_password(password).await?),
         Some(None) => None,
@@ -287,7 +335,7 @@ async fn update_link(
     // updated_at is part of the cache key, so the next view recomputes with the new settings.
     let row: LinkRow = sqlx::query_as(&format!(
         "UPDATE share_links SET label=$3,metrics=$4,range_days=$5,expires_at=$6,password_hash=$7,
-           attribution=$8,updated_at=clock_timestamp()
+           attribution=$8,badge_precision=$10,updated_at=clock_timestamp()
          WHERE id=$1 AND site_id=$2 AND revoked_at IS NULL AND updated_at=$9
            AND (expires_at IS NULL OR expires_at > clock_timestamp()) RETURNING {LINK_COLUMNS}"
     ))
@@ -300,6 +348,7 @@ async fn update_link(
     .bind(&password_hash)
     .bind(input.attribution.unwrap_or(current.attribution))
     .bind(current.updated_at)
+    .bind(&precision)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| bad("link changed or expired; reload before editing".into()))?;
@@ -433,6 +482,10 @@ async fn view_shared(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let link = live_link(&state, &token).await?;
+    // A badge token publishes one coarse number as an image, never the JSON dashboard.
+    if link.kind == "badge" {
+        return Err(ApiError::NotFound);
+    }
     let source = client_ip(&headers, peer.ip(), state.trust_proxy);
     if !state.limiter.check(&format!("share:{}:{source}", link.id)) {
         return Err(ApiError::RateLimited);
@@ -486,6 +539,122 @@ async fn view_shared(
         });
     }
     Ok(shared_response(body))
+}
+
+/// An embeddable milestone badge. The token is resolved against the database on every request,
+/// including conditional ones, so revocation and expiry apply on the very next load. Browsers and
+/// proxies may store the image but must revalidate it (`no-cache`); unchanged badges answer
+/// `304` from the ETag. The total itself is cached per link revision like every share payload.
+async fn view_badge(
+    State(state): State<AppState>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(token): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let link = live_link(&state, &token).await?;
+    if link.kind != "badge" {
+        return Err(ApiError::NotFound);
+    }
+    let source = client_ip(&headers, peer.ip(), state.trust_proxy);
+    if !state.limiter.check(&format!("share:{}:{source}", link.id)) {
+        return Err(ApiError::RateLimited);
+    }
+    let cell = cache_slot(
+        &state.share_cache,
+        (link.id, link.updated_at.timestamp_micros()),
+        &link.excluded_paths,
+    )?;
+    let total = cell
+        .get_or_try_init(|| async {
+            let total = badge_total(&state, &link).await?;
+            let _ = sqlx::query("UPDATE share_links SET last_viewed_at=now() WHERE id=$1")
+                .bind(link.id)
+                .execute(&state.pool)
+                .await;
+            Ok::<_, ApiError>((Instant::now(), json!(total)))
+        })
+        .await?
+        .1
+        .as_i64()
+        .unwrap_or(0);
+    let metric = link
+        .metrics
+        .first()
+        .map(String::as_str)
+        .unwrap_or("visitors");
+    let badge = render_badge(
+        &link.label,
+        &badge_value(total, &link.badge_precision),
+        metric,
+        link.attribution,
+    );
+    let common = [
+        (header::CACHE_CONTROL, "no-cache, max-age=0"),
+        (header::REFERRER_POLICY, "no-referrer"),
+        (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        (
+            header::CONTENT_SECURITY_POLICY,
+            "default-src 'none'; style-src 'unsafe-inline'; sandbox",
+        ),
+        (
+            HeaderName::from_static("cross-origin-resource-policy"),
+            "cross-origin",
+        ),
+        (HeaderName::from_static("x-robots-tag"), "noindex, nofollow"),
+    ];
+    let matches = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|tags| tags.split(',').any(|tag| tag.trim() == badge.etag));
+    if matches {
+        return Ok((
+            StatusCode::NOT_MODIFIED,
+            common,
+            [(header::ETAG, badge.etag)],
+        )
+            .into_response());
+    }
+    Ok((
+        common,
+        [
+            (
+                header::CONTENT_TYPE,
+                "image/svg+xml; charset=utf-8".to_owned(),
+            ),
+            (header::ETAG, badge.etag),
+        ],
+        badge.svg,
+    )
+        .into_response())
+}
+
+/// The badge's one total over the link's range, from the private overview query.
+async fn badge_total(state: &AppState, link: &LinkRow) -> Result<i64, ApiError> {
+    let timezone: String = sqlx::query_scalar("SELECT timezone FROM sites WHERE id=$1")
+        .bind(link.site_id)
+        .fetch_one(&state.pool)
+        .await?;
+    let zone: chrono_tz::Tz = timezone.parse().unwrap_or(chrono_tz::UTC);
+    let (from, to) = share_range(
+        link.range_days,
+        Utc::now().with_timezone(&zone).date_naive(),
+    );
+    let ((start, end, _), _) = bounds(&state.pool, link.site_id, from, to).await?;
+    let (views, visitors, sessions, _) = counts(
+        &state.pool,
+        link.site_id,
+        start,
+        end,
+        TrafficView::Human,
+        &exclusion_patterns(&link.excluded_paths),
+    )
+    .await?;
+    match link.metrics.first().map(String::as_str) {
+        Some("pageViews") => Ok(views),
+        Some("sessions") => Ok(sessions),
+        Some("visitors") => Ok(visitors),
+        _ => Err(ApiError::Internal),
+    }
 }
 
 /// The link's payload: its own metrics over its own range, through the same queries as the
