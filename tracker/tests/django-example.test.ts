@@ -34,7 +34,7 @@ function renderTag(context: Context): string {
     .replace(/\{% static '([^']+)' %\}/g, '/static/$1')
     .replace(/\{% if (\w+) %\}([\s\S]*?)\{% endif %\}/g, (_m, k, body) => (c[k] ? body : ''))
     .replace(/\{\{ (\w+)\|yesno:'true,false' \}\}/g, (_m, k) => (c[k] ? 'true' : 'false'))
-    .replace(/\{\{ (\w+) \}\}/g, (_m, k) => escapeHtml(String(c[k])));
+    .replace(/\{\{ (\w+)(?:\|force_escape)? \}\}/g, (_m, k) => escapeHtml(String(c[k])));
   expect(html).not.toMatch(/\{[{%#]/);
   return html;
 }

@@ -24,7 +24,7 @@ FLAGS = ("APPEND_WRITE_KEY", "REQUIRE_CONSENT", "DISABLED")
 PRIVATE_PREFIXES = ("slyt_", "slrt_", "sk_", "rk_")
 
 _UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.IGNORECASE)
-_ENDPOINT = re.compile(r"(?:https?://(?!/)|/(?!/))[^@?#\\\s\x00-\x1f]*", re.IGNORECASE)
+_ENDPOINT = re.compile(r'(?:https?://(?!/)|/(?!/))[^"<>@?#\\\s\x00-\x1f]*', re.IGNORECASE)
 
 
 class Problem(NamedTuple):

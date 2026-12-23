@@ -43,6 +43,14 @@ def private_credential():
 
 
 class TagTests(SimpleTestCase):
+    def test_nonce_stays_one_attribute_when_parent_disables_autoescape(self):
+        source = '{% load slimlytics %}{% autoescape off %}{% slimlytics nonce=value %}{% endautoescape %}'
+        value = 'abc" onload="unexpected'
+        with configured():
+            _, tags = render(source, value=value)
+            self.assertEqual(tags.scripts[0]["nonce"], value)
+            self.assertNotIn("onload", tags.scripts[0])
+
     def test_endpoint_path_never_exposes_a_private_credential(self):
         for prefix in PRIVATE_PREFIXES:
             token = prefix + secrets.token_hex(16)
@@ -112,6 +120,7 @@ class TagTests(SimpleTestCase):
     def test_unsafe_endpoints_and_ambiguous_flags_fail_closed(self):
         for options in (
             {"ENDPOINT": "javascript:alert(1)"},
+            {"ENDPOINT": '/collect"><script>alert(1)</script>'},
             {"ENDPOINT": "//analytics.example/collect"},
             {"ENDPOINT": "https://analytics.example/a b"},
             {"ENDPOINT": "https://analytics.example:port/"},
