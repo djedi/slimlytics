@@ -1,0 +1,17 @@
+{
+  "name": "slimlytics-astro-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "astro dev",
+    "build": "astro build",
+    "preview": "astro preview"
+  },
+  "dependencies": {
+    "@slimlytics/tracker": "file:../.."
+  },
+  "devDependencies": {
+    "astro": "^5.0.0",
+    "vite": "^6.4.6"
+  }
+}

@@ -1,0 +1,37 @@
+---
+import { ClientRouter } from 'astro:transitions';
+import ConsentBanner from '../components/ConsentBanner.astro';
+
+const { title } = Astro.props;
+const requireConsent = import.meta.env.PUBLIC_SLIMLYTICS_REQUIRE_CONSENT === 'true'
+  && import.meta.env.PUBLIC_SLIMLYTICS_DISABLED !== 'true';
+---
+
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>{title}</title>
+    <!-- Optional: view transitions. Each astro:page-load navigation is recorded once. -->
+    <ClientRouter />
+  </head>
+  <body>
+    <nav><a href="/">Home</a> · <a href="/pricing">Pricing</a></nav>
+    <main><slot /></main>
+    {requireConsent && <ConsentBanner />}
+  </body>
+</html>
+
+<script>
+  import { astroAnalytics, describeDiagnostics } from '@slimlytics/tracker/astro';
+
+  // Optional custom events: any element with data-slimlytics-event.
+  document.addEventListener('click', (event) => {
+    const target = (event.target as Element | null)?.closest<HTMLElement>('[data-slimlytics-event]');
+    if (target) astroAnalytics()?.event(target.dataset.slimlyticsEvent!);
+  });
+
+  // Installation diagnostics (local only, no network): visible with the console's verbose level.
+  const analytics = astroAnalytics();
+  console.debug(analytics ? describeDiagnostics(analytics.diagnostics()) : 'Slimlytics: integration disabled');
+</script>

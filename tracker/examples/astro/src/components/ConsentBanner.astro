@@ -1,0 +1,18 @@
+<!-- Minimal example: asks on every full page load. Persist the visitor's choice in a real app. -->
+<aside aria-label="Analytics consent" data-slimlytics-consent transition:persist>
+  <p>Allow cookieless, privacy-friendly analytics?</p>
+  <button type="button" data-choice="granted">Allow</button>
+  <button type="button" data-choice="denied">Decline</button>
+</aside>
+
+<script>
+  import { astroAnalytics } from '@slimlytics/tracker/astro';
+
+  document.addEventListener('click', (event) => {
+    const button = (event.target as Element | null)?.closest<HTMLButtonElement>('[data-slimlytics-consent] button');
+    if (!button) return;
+    astroAnalytics()?.consent(button.dataset.choice === 'granted' ? 'granted' : 'denied');
+    // Preserve dismissal across ClientRouter swaps.
+    button.closest('aside')!.hidden = true;
+  });
+</script>

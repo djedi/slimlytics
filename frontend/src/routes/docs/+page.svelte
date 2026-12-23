@@ -70,6 +70,19 @@
           <p>Never put an API token in a <code>PUBLIC_</code> variable; SvelteKit sends those to the browser.</p>
           <a href="https://github.com/djedi/slimlytics/blob/main/docs/SVELTEKIT.md">Read the SvelteKit guide</a>
         </article>
+        <article id="astro" class="feature-card docs-card">
+          <Code2 size={22} aria-hidden="true" />
+          <h2>Astro</h2>
+          <p>
+            Install <code>@slimlytics/tracker</code> and add <code>slimlytics()</code> from
+            <code>@slimlytics/tracker/astro</code> to <code>integrations</code> in <code>astro.config.mjs</code>, passing
+            <code>PUBLIC_SLIMLYTICS_WRITE_KEY</code>. It records the first page and each view-transition navigation once,
+            supports custom events, consent and disabling, and reports misconfiguration through
+            <code>diagnostics()</code>.
+          </p>
+          <p>Never pass an API token to the integration; the build fails rather than bundle it for browsers.</p>
+          <a href="https://github.com/djedi/slimlytics/blob/main/docs/ASTRO.md">Read the Astro guide</a>
+        </article>
         <article class="feature-card docs-card">
           <Bot size={22} aria-hidden="true" />
           <h2>MCP for agents</h2>
