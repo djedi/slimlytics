@@ -83,6 +83,19 @@
           <p>Never pass an API token to the integration; the build fails rather than bundle it for browsers.</p>
           <a href="https://github.com/djedi/slimlytics/blob/main/docs/ASTRO.md">Read the Astro guide</a>
         </article>
+        <article id="nuxt" class="feature-card docs-card">
+          <Code2 size={22} aria-hidden="true" />
+          <h2>Nuxt</h2>
+          <p>
+            Install <code>@slimlytics/tracker</code> and call <code>installNuxtTracking()</code> from
+            <code>@slimlytics/tracker/nuxt</code> in <code>plugins/slimlytics.client.ts</code>, passing
+            <code>NUXT_PUBLIC_SLIMLYTICS_WRITE_KEY</code> through public runtime config. It records the first page and each
+            router navigation once, supports custom events, consent and disabling, and reports misconfiguration through
+            <code>diagnostics()</code>.
+          </p>
+          <p>Never put an API token in public runtime config; the plugin refuses it and never sends it.</p>
+          <a href="https://github.com/djedi/slimlytics/blob/main/docs/NUXT.md">Read the Nuxt guide</a>
+        </article>
         <article class="feature-card docs-card">
           <Bot size={22} aria-hidden="true" />
           <h2>MCP for agents</h2>

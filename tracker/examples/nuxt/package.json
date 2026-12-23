@@ -1,0 +1,16 @@
+{
+  "name": "slimlytics-nuxt-example",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "nuxt dev",
+    "build": "nuxt build",
+    "preview": "nuxt preview",
+    "postinstall": "nuxt prepare"
+  },
+  "dependencies": {
+    "@slimlytics/tracker": "file:../..",
+    "nuxt": "^4.0.0",
+    "vue": "^3.5.0"
+  }
+}
