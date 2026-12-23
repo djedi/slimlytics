@@ -92,7 +92,7 @@ All management routes need a session or an API token: `sites:read` to list, `sit
 | --- | --- | --- |
 | `GET` | `/api/sites/{id}/shares` | Owners and admins; never includes tokens. |
 | `POST` | `/api/sites/{id}/shares` | `{kind, label?, metrics, rangeDays, password?, expiresAt?, attribution?, portfolioId?}` → `201`, includes `token` once. |
-| `PATCH` | `/api/sites/{id}/shares/{shareId}` | Any of `label, metrics, rangeDays, password, expiresAt, attribution, portfolioId`. `null` clears the password, expiry or branding. Expired or revoked links → `400`. |
+| `PATCH` | `/api/sites/{id}/shares/{shareId}` | Any of `label, metrics, rangeDays, password, expiresAt, attribution, portfolioId`. `null` clears the password, expiry or branding. Only the current brand owner with portfolio access can clear or replace branding. Expired or revoked links → `400`. |
 | `POST` | `/api/sites/{id}/shares/{shareId}/revoke` | Idempotent. |
 | `GET` | `/api/shared/{token}` | Anonymous. Send `x-share-access: <accessToken>` for password-protected links. |
 | `POST` | `/api/shared/{token}/unlock` | `{password}` → `{accessToken, expiresAt}`; wrong password → `401`. |

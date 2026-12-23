@@ -111,7 +111,10 @@ pub(super) async fn fetch_brand(
 
 /// The brand a share link shows: only while its site is in that portfolio and the brand's owner
 /// still manages the site.
-pub(super) async fn brand_for_link(pool: &PgPool, link: Uuid) -> Result<Option<Brand>, ApiError> {
+pub(super) async fn brand_for_link(
+    pool: &mut sqlx::PgConnection,
+    link: Uuid,
+) -> Result<Option<Brand>, ApiError> {
     Ok(sqlx::query_as(&format!(
         "SELECT {BRAND_COLUMNS} FROM share_links l
          JOIN portfolio_brands b ON b.portfolio_id=l.portfolio_id

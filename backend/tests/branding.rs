@@ -497,6 +497,37 @@ async fn branding_and_data_never_cross_client_boundaries() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "edits obey the template");
 
+    // Model a stale link revision (including a warm cache) paired with a narrower brand.
+    for (key, expected) in [
+        ("overview", StatusCode::NOT_FOUND),
+        ("acquisition", StatusCode::OK),
+    ] {
+        sqlx::query("UPDATE portfolio_brands SET template=$1 WHERE portfolio_id=$2::uuid")
+            .bind(key)
+            .bind(&client_a)
+            .execute(&pool)
+            .await
+            .unwrap();
+        let (status, body) = call(&router, "GET", &shared, None, None).await;
+        assert_eq!(status, expected, "stale metrics must fail closed");
+        if key == "overview" {
+            assert!(body.get("data").is_none());
+        }
+    }
+    let (status, _) = call(
+        &router,
+        "PATCH",
+        &link_path,
+        Some(&rival),
+        Some(json!({"portfolioId":null,"metrics":["visitors","pages"]})),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "co-admin cannot detach and widen"
+    );
+
     // A password-protected link reveals no client name before it is unlocked.
     let mut protected = share(&client_a, json!(["visitors"]));
     protected["password"] = json!(random_secret());

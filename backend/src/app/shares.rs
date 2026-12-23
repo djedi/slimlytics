@@ -411,6 +411,23 @@ async fn update_link(
     let portfolio = input.portfolio_id.unwrap_or(current.portfolio_id);
     let mut tx = state.pool.begin().await?;
     lock_manager(&mut tx, caller.user_id, site).await?;
+    // Co-managers cannot repurpose an existing client's token.
+    if let Some(previous) = current
+        .portfolio_id
+        .filter(|_| portfolio != current.portfolio_id)
+    {
+        may_brand(&caller, &current.kind)?;
+        let owned = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM portfolio_brands WHERE portfolio_id=$1 AND user_id=$2)",
+        )
+        .bind(previous)
+        .bind(caller.user_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !owned {
+            return Err(ApiError::Forbidden);
+        }
+    }
     if let Some(Some(chosen)) = input.portfolio_id {
         lock_brand_for_site(&mut tx, caller.user_id, site, chosen).await?;
     }
@@ -532,7 +549,7 @@ fn forget(state: &AppState, id: Uuid) {
 
 /// Resolves a token to a live link. Unknown, malformed, revoked and expired tokens are all a
 /// plain 404 so a reader learns nothing about which links exist.
-async fn live_link(state: &AppState, token: &str) -> Result<LinkRow, ApiError> {
+async fn live_link(db: impl sqlx::PgExecutor<'_>, token: &str) -> Result<LinkRow, ApiError> {
     if !token_shape_ok(token) {
         return Err(ApiError::NotFound);
     }
@@ -542,7 +559,7 @@ async fn live_link(state: &AppState, token: &str) -> Result<LinkRow, ApiError> {
            AND (expires_at IS NULL OR expires_at > now())"
     ))
     .bind(hash_token(token))
-    .fetch_optional(&state.pool)
+    .fetch_optional(db)
     .await?
     .ok_or(ApiError::NotFound)
 }
@@ -568,7 +585,12 @@ async fn view_shared(
     Path(token): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let link = live_link(&state, &token).await?;
+    // Pin permissions, metrics and branding to one committed snapshot.
+    let mut tx = state
+        .pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
+    let link = live_link(&mut *tx, &token).await?;
     // A badge token publishes one coarse number as an image, never the JSON dashboard.
     if link.kind == "badge" {
         return Err(ApiError::NotFound);
@@ -579,7 +601,18 @@ async fn view_shared(
     }
     // Read on every request, never cached: a site that leaves the portfolio loses the branding
     // on the next view.
-    let brand = super::branding_routes::brand_for_link(&state.pool, link.id).await?;
+    let brand = if link.portfolio_id.is_some() {
+        super::branding_routes::brand_for_link(&mut tx, link.id).await?
+    } else {
+        None
+    };
+    tx.commit().await?;
+    // Fail closed even for inconsistent stored selections, before cache lookup.
+    if let Some(b) = &brand {
+        let template = crate::branding::template(&b.template).ok_or(ApiError::NotFound)?;
+        crate::branding::metrics_allowed(template, &link.metrics)
+            .map_err(|_| ApiError::NotFound)?;
+    }
     let attribution = link.attribution && brand.as_ref().is_none_or(|b| b.attribution);
     if let Some(hash) = &link.password_hash {
         let unlocked = headers
@@ -644,7 +677,7 @@ async fn view_badge(
     Path(token): Path<String>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let link = live_link(&state, &token).await?;
+    let link = live_link(&state.pool, &token).await?;
     if link.kind != "badge" {
         return Err(ApiError::NotFound);
     }
@@ -819,7 +852,7 @@ async fn unlock_shared(
     Path(token): Path<String>,
     Json(input): Json<UnlockInput>,
 ) -> Result<Response, ApiError> {
-    let link = live_link(&state, &token).await?;
+    let link = live_link(&state.pool, &token).await?;
     let Some(hash) = link.password_hash.clone() else {
         return Err(bad("this link has no password".into()));
     };
