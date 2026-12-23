@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/svelte';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient, type Overview } from '../src/lib/api';
@@ -43,7 +43,14 @@ describe('branding rules', () => {
     expect(brandsForSite(groups, 'unknown')).toEqual([]);
   });
 
+  // The standalone frontend Docker build has no backend source. Always check the
+  // client contract there; additionally compare Rust definitions in a full checkout.
   it('matches the backend template allowlists', () => {
+    const overview = ['visitors', 'pageViews', 'sessions', 'trend'];
+    expect(allowedMetrics('overview')).toEqual(overview);
+    expect(allowedMetrics('acquisition')).toEqual([...overview, 'referrers', 'countries', 'campaigns']);
+    expect(allowedMetrics('full')).toEqual(['visitors', 'pageViews', 'sessions', 'bounceRate', 'avgDuration', 'trend', 'pages', 'referrers', 'countries', 'devices', 'campaigns']);
+    if (!existsSync('../backend/src/branding.rs')) return;
     const rust = readFileSync('../backend/src/branding.rs', 'utf8');
     for (const template of BRAND_TEMPLATES) {
       const block = rust.split(`key: "${template.key}"`)[1].split('],')[0];
@@ -82,6 +89,20 @@ describe('branded PDF', () => {
     expect(() => buildMilestoneReport(site, overview, { ...options, brand: { ...brand(), siteIds: ['b'] } })).toThrow(/does not include this site/i);
     const report = buildMilestoneReport(site, overview, { ...options, brand: { ...brand({ logo: 'https://evil.example.test/x.png', accentColor: '"><script>' }), siteIds: ['a'] } });
     expect(renderPrintableHtml(report)).not.toMatch(/evil|<script/);
+  });
+
+  it('blocks stale exports when a refreshed portfolio narrows its template', async () => {
+    const brands = brandsForSite(groups, 'a');
+    const loadBrand = vi.fn(async () => brand({ template: 'full' }));
+    const { rerender } = render(MilestoneReport, { site, overview, brands: [{ ...brands[0], template: 'full' }], loadBrand });
+    await fireEvent.click(screen.getByRole('button', { name: /create shareable image/i }));
+    await fireEvent.change(screen.getByLabelText('Client branding'), { target: { value: 'g-a' } });
+    await waitFor(() => expect(document.querySelector('.milestone-image image')).not.toBeNull());
+    await fireEvent.click(screen.getByLabelText('Bounce rate'));
+    loadBrand.mockRejectedValueOnce(new Error('offline'));
+    await rerender({ site, overview, brands, loadBrand });
+    expect(screen.getByRole('button', { name: /print/i })).toBeDisabled();
+    expect(screen.getByLabelText('Bounce rate')).toBeDisabled();
   });
 
   it('loads the chosen branding on request and blocks export if it fails', async () => {

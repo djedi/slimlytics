@@ -43,8 +43,13 @@
   const choice = $derived(brands.find((b) => b.id === brandId));
   const allowed = $derived<string[] | null>(choice ? allowedMetrics(brand?.template ?? choice.template) : null);
 
+  // Refresh when portfolio metadata changes, not on every parent rerender.
+  const selection = $derived(choice && JSON.stringify([choice.id, choice.template, choice.displayName]));
+  $effect(() => {
+    void chooseBrand(selection ? brandId : '');
+  });
+
   async function chooseBrand(id: string) {
-    brandId = id;
     brand = null;
     brandError = '';
     const request = ++brandRequest;
@@ -150,7 +155,7 @@
       <form class="milestone-options" onsubmit={(e) => e.preventDefault()}>
         {#if brands.length}
           <label>Client branding
-            <select value={brandId} onchange={(e) => void chooseBrand(e.currentTarget.value)}>
+            <select bind:value={brandId}>
               <option value="">None</option>
               {#each brands as option (option.id)}<option value={option.id}>{option.displayName} ({option.portfolioName})</option>{/each}
             </select>

@@ -133,6 +133,9 @@ pub fn sanitize_logo(bytes: &[u8]) -> Result<Logo, String> {
             LOGO_SIDE.end()
         ));
     }
+    // Decode only after stripping metadata and bounding dimensions. Structural checks
+    // alone cannot detect corrupt compressed pixels or missing JPEG tables.
+    image::load_from_memory(&body).map_err(|_| "logo pixels could not be decoded")?;
     Ok(Logo {
         content_type,
         body,

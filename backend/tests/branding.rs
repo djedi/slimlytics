@@ -47,13 +47,17 @@ fn chunk(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
 }
 
 fn png(width: u32, height: u32, extra: &[Vec<u8>]) -> Vec<u8> {
-    let mut header = [width.to_be_bytes(), height.to_be_bytes()].concat();
-    header.extend([8, 6, 0, 0, 0]);
-    let mut out = b"\x89PNG\r\n\x1a\n".to_vec();
-    out.extend(chunk(b"IHDR", &header));
-    out.extend(extra.concat());
-    out.extend(chunk(b"IDAT", Uuid::new_v4().as_bytes()));
-    out.extend(chunk(b"IEND", b""));
+    let mut out = Vec::new();
+    image::DynamicImage::new_rgba8(width.max(1), height.max(1))
+        .write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    if width == 0 || height == 0 {
+        let mut header = out[16..29].to_vec();
+        header[..4].copy_from_slice(&width.to_be_bytes());
+        header[4..8].copy_from_slice(&height.to_be_bytes());
+        out.splice(8..33, chunk(b"IHDR", &header));
+    }
+    out.splice(33..33, extra.concat());
     out
 }
 
@@ -65,6 +69,18 @@ fn segment(marker: u8, data: &[u8]) -> Vec<u8> {
 }
 
 fn jpeg(width: u16, height: u16, extra: &[Vec<u8>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    image::DynamicImage::new_rgb8(width.into(), height.into())
+        .write_to(
+            &mut std::io::Cursor::new(&mut out),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    out.splice(2..2, extra.concat());
+    out
+}
+
+fn jpeg_without_tables(width: u16, height: u16, extra: &[Vec<u8>]) -> Vec<u8> {
     let mut frame = vec![8];
     frame.extend(height.to_be_bytes());
     frame.extend(width.to_be_bytes());
@@ -122,6 +138,10 @@ fn logos_are_reencoded_without_metadata_or_trailing_data() {
 
 #[test]
 fn unsafe_or_broken_logos_are_rejected() {
+    let mut damaged = png(64, 64, &[])[..33].to_vec();
+    damaged.extend(chunk(b"IDAT", b"not compressed pixels"));
+    damaged.extend(chunk(b"IEND", b""));
+    assert!(sanitize_logo(&damaged).is_err());
     let good = png(64, 64, &[]);
     let mut bad_crc = good.clone();
     bad_crc[20] ^= 1;
@@ -149,6 +169,7 @@ fn unsafe_or_broken_logos_are_rejected() {
         ("too large", png(64, 64, &[big])),
         ("truncated jpeg", jpeg(64, 64, &[])[..20].to_vec()),
         ("huge jpeg", jpeg(9000, 64, &[])),
+        ("missing tables", jpeg_without_tables(64, 64, &[])),
         ("jpeg magic only", vec![0xFF, 0xD8, 0xFF, 0xD9]),
     ] {
         assert!(sanitize_logo(&bytes).is_err(), "{name} must be rejected");
