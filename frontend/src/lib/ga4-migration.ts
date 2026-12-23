@@ -228,9 +228,15 @@ export interface ExportReport {
 
 const norm = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, '');
 
-const MAPPED: Record<string, string> = {
-  eventname: 'Event name', pagepath: 'Pages', pagepathandscreenclass: 'Pages', landingpage: 'Pages (entry)',
+const URL_COLUMNS = {
+  pagepath: 'Pages', pagepathandscreenclass: 'Pages', landingpage: 'Pages (entry)',
+  landingpagequerystring: 'Pages (entry)',
   pagepathquerystring: 'Pages', pagelocation: 'Pages', pagereferrer: 'Referrers', fullpagereferrer: 'Referrers',
+};
+
+const MAPPED: Record<string, string> = {
+  ...URL_COLUMNS,
+  eventname: 'Event name',
   sessionsource: 'Campaign source', firstusersource: 'Campaign source', source: 'Campaign source',
   sessionmedium: 'Campaign medium', firstusermedium: 'Campaign medium', medium: 'Campaign medium',
   sessioncampaign: 'Campaign name', sessioncampaignname: 'Campaign name', campaign: 'Campaign name', campaignname: 'Campaign name',
@@ -243,7 +249,7 @@ const MAPPED: Record<string, string> = {
 };
 
 const IDENTIFIER = /^(userid|userpseudoid|clientid|gasessionid|sessionid|transactionid|email|emailaddress|ip|ipaddress|phone|streamid|deviceid|advertisingid)$/;
-const URL_COLUMNS = new Set(['pagelocation', 'pagepath', 'pagepathandscreenclass', 'pagepathquerystring', 'landingpage', 'pagereferrer', 'fullpagereferrer']);
+
 const SENSITIVE_PARAM = /[?&](?:(?:access|refresh|id)?[-_]?token|auth|authorization|password|passwd|(?:client_)?secret|api[-_]?key|email|phone|session(?:_?id)?|code|signature)=/i;
 
 function classify(name: string): Omit<ColumnReport, 'nonEmpty'> {
@@ -320,7 +326,7 @@ export function validateExport(text: string): ExportReport {
     row.fields.forEach((value, idx) => {
       if (!value.trim()) return;
       report.columns[idx].nonEmpty++;
-      if (URL_COLUMNS.has(keys[idx]) && SENSITIVE_PARAM.test(value)) report.redactedValues++;
+      if (Object.hasOwn(URL_COLUMNS, keys[idx]) && SENSITIVE_PARAM.test(value)) report.redactedValues++;
     });
     if (eventIdx >= 0) {
       const name = row.fields[eventIdx].trim();

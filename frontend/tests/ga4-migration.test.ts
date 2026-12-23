@@ -54,6 +54,14 @@ describe('GA4 event mapping', () => {
 });
 
 describe('GA4 export validation', () => {
+  it('checks landing-page query strings without returning private values', () => {
+    const email = `${random()}@example.test`;
+    const report = validateExport(`Landing page + query string,Event count\n/checkout?email=${email},1\n/home?utm_source=test,2`);
+    expect(report.redactedValues).toBe(1);
+    expect(report.columns[0]).toMatchObject({ status: 'mapped', target: 'Pages (entry)', nonEmpty: 2 });
+    expect(JSON.stringify(report)).not.toContain(email);
+  });
+
   it('rejects ambiguous counts, malformed quoting and missing events', () => {
     const result = validateExport('Event name,Event count\na,bad\nb,-1\nc,\n"d"junk,1\n,7\ne,"1,234"');
     expect(result.rejected.map(r => r.line)).toEqual([2, 3, 4, 5, 6]);
