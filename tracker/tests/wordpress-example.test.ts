@@ -132,6 +132,23 @@ describe('WordPress script on whole pages', () => {
     }
   });
 
+  it.each(['', 'denied'])('hands demo choice "%s" to a late provider', async (saved) => {
+    const page = load('/', { 'write-key': randomUUID(), 'require-consent': 'true' }, banner,
+      saved ? { 'analytics-consent': saved } : {});
+    const { window } = page;
+    await settle();
+    expect(page.requests).toHaveLength(0);
+    window.wp_consent_type = 'optin';
+    window.wp_has_consent = () => true;
+    window.dispatchEvent(new window.Event('wp_consent_type_defined'));
+    expect(window.slimlytics.diagnostics()).toMatchObject({ consent: 'granted', pageViews: 1 });
+    expect(window.document.getElementById('analytics-consent').hidden).toBe(true);
+    window.slimlytics.consent('denied');
+    window.dispatchEvent(new window.Event('wp_consent_type_defined'));
+    expect(window.slimlytics.diagnostics().consent).toBe('denied');
+    window.close();
+  });
+
   it('hides the demo banner when a provider initializes on window', async () => {
     const { window } = load('/', { 'write-key': randomUUID(), 'require-consent': 'true' }, banner);
     await settle();

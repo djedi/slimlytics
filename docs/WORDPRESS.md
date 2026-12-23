@@ -86,7 +86,8 @@ Withdrawing it stops collection and drops queued events. Use one of these:
 * **Your own banner.** Call `slimlytics.consent('granted')` or `slimlytics.consent('denied')`. Each page starts
   without consent again, so remember the answer. The example's
   [`site.js`](../tracker/examples/wordpress/slimlytics-demo/site.js) keeps it in `localStorage` and rechecks it in
-  other tabs and restored pages.
+  other tabs and restored pages. If the WP Consent API loads later, its statistics choice replaces
+  the fallback banner's choice. A subsequent manual denial still blocks collection.
 
 The plugin sets no cookie. A consent plugin may set its own. Do Not Track and `#slimlytics-ignore` also suppress
 collection, and Global Privacy Control defaults to reduced collection without custom properties.

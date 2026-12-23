@@ -92,6 +92,8 @@ function followConsentApi(analytics: NextAnalytics, options: WordPressAnalyticsO
       analytics.consent(ready && (choice ?? defaultGrant));
       return;
     }
+    // The provider replaces the fallback banner once. Later explicit denials still veto it.
+    if (!managed) choice = undefined;
     managed = true;
     let allowed = false;
     try {
