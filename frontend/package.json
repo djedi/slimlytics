@@ -13,24 +13,24 @@
     "preview": "vite preview"
   },
   "dependencies": {
-    "@lucide/svelte": "^1.91.0",
-    "@scalar/api-reference": "1.88.0",
+    "@lucide/svelte": "^1.94.0",
+    "@scalar/api-reference": "1.89.0",
     "simple-icons": "^16.41.0"
   },
   "devDependencies": {
-    "@redocly/cli": "2.91.0",
+    "@redocly/cli": "2.97.0",
     "@sveltejs/adapter-node": "^6.0.7",
-    "@sveltejs/kit": "^3.5.2",
+    "@sveltejs/kit": "^3.5.3",
     "@sveltejs/ts-content-mapper": "^0.2.1",
     "@sveltejs/vite-plugin-svelte": "^7.3.3",
     "@testing-library/jest-dom": "^8.0.0",
     "@testing-library/svelte": "^5.2.8",
     "@types/node": "^26.6.12",
     "jsdom": "^31.3.0",
-    "svelte": "^5.57.2",
+    "svelte": "^5.62.0",
     "svelte-check": "^4.8.1",
     "typescript": "^7.1.2",
-    "vite": "^8.4.2",
+    "vite": "^8.4.4",
     "vitest": "^5.1.2"
   },
   "imports": {
