@@ -3,6 +3,8 @@
 No-account tools on the marketing site. All are listed in the footer, `static/sitemap.xml`
 and `src/lib/canonical.ts`. The tracker detector is documented in [Tracking health](TRACKING_HEALTH.md#free-tracker-detector-public).
 
+The GA4 migration assistant (`/tools/ga4-migration`) is documented in [GA4_MIGRATION.md](GA4_MIGRATION.md).
+
 ## UTM builder (`/tools/utm-builder`)
 
 Builds a campaign link from a destination plus `utm_source`, `utm_medium`, `utm_campaign`
