@@ -27,6 +27,23 @@ describe('Next.js integration', () => {
   });
   afterEach(() => resetNextAnalytics());
 
+  it('retains the current screen through tuning before consent, but not across sites', async () => {
+    const options = { writeKey, transport: send, consent: false };
+    getNextAnalytics(options).route('/');
+    const tuned = getNextAnalytics({ ...options, batchSize: 3 });
+    expect(send).not.toHaveBeenCalled();
+    tuned.consent('granted');
+    expect(tuned.diagnostics().pageViews).toBe(1);
+    tuned.route('/');
+    await tuned.flush();
+    expect(sentEvents(send)).toHaveLength(1);
+    expect(tuned.diagnostics().duplicatesSkipped).toBe(1);
+    const other = getNextAnalytics({ ...options, writeKey: randomUUID() });
+    other.consent('granted');
+    await other.flush();
+    expect(sentEvents(send)).toHaveLength(1);
+  });
+
   it('records the first screen once and each navigation exactly once', async () => {
     const analytics = getNextAnalytics({ writeKey, endpoint: '/api/collect', transport: send });
     analytics.route('/', '');

@@ -129,7 +129,8 @@ function createNextAnalytics(options: NextAnalyticsOptions, prior?: RouteState):
   let consentState: 'granted' | 'denied' = options.consent === false || options.consent === 'denied' ? 'denied' : 'granted';
   let pageViews = 0;
   let duplicatesSkipped = 0;
-  let lastRoute: string | undefined;
+  // A denied tracker observes navigation but has no eligible delivery queue to hand off.
+  let lastRoute = prior?.lastRoute;
   let lastRecorded: string | undefined;
 
   const { disabled: _disabled, writeKey: _writeKey, ...trackerOptions } = options;
@@ -234,7 +235,8 @@ export function getNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
   const choice = current?.deniedByDefault === deniedByDefault
     ? current.analytics.diagnostics().consent : undefined;
   const consent = choice === 'denied' || current?.site === site ? choice ?? options.consent : options.consent;
-  const analytics = createNextAnalytics({ ...options, consent }, current && detach.get(current.analytics)?.());
+  const prior = current && detach.get(current.analytics)?.();
+  const analytics = createNextAnalytics({ ...options, consent }, current?.site === site ? prior : undefined);
   current?.analytics.destroy();
   current = { signature, transport, site, deniedByDefault, analytics };
   return current.analytics;
