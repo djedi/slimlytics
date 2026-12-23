@@ -174,6 +174,8 @@ The dashboard generates random, editable first-party paths plus the matching Cad
 
 The generated JavaScript path returns the complete tracker initialized for that site's exact beacon path. The generated test links verify both routes without inserting a fake analytics event. See `docs/FIRST_PARTY_PROXY.md`.
 
+Next.js apps can use `@slimlytics/tracker/nextjs` instead of the script tag. It records each route once and supports consent, disabling and diagnostics. See `docs/NEXTJS.md` and the runnable example in `tracker/examples/nextjs`.
+
 The tracker never captures form values. Cookieless tracking, Do Not Track, and Global Privacy Control behavior are documented in `docs/PRIVACY.md`.
 
 ## Rust CLI and AI agents
