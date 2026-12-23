@@ -140,7 +140,9 @@ async fn paddle_notifications_flow_through_the_conversion_pipeline() {
         "adjustment.updated",
         json!({"id": format!("adj_{}", Uuid::new_v4().simple()), "action": "refund",
                "status": "approved", "transaction_id": txn, "currency_code": "USD",
-               "created_at": Utc::now().to_rfc3339(), "totals": {"total": "2000"}}),
+               // Exercise sub-microsecond precision even on hosts with a coarse clock.
+               "created_at": (Utc::now().format("%Y-%m-%dT%H:%M:%S.123456789Z")).to_string(),
+               "totals": {"total": "2000"}}),
     );
     let (status, res) = deliver(&router, &hook, &early, Some(&sign(&early, &secret, now))).await;
     assert_eq!(status, StatusCode::OK, "{res}");

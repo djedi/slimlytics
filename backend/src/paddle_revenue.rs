@@ -179,7 +179,11 @@ pub fn map_event(event: &Value) -> Mapped {
                 event_name: None,
                 amount: major_units(amount, &currency),
                 currency,
-                occurred_at: time(&data["created_at"]).or(occurred),
+                // Deferred refunds round-trip through PostgreSQL timestamptz before
+                // hashing. Use the same microsecond precision on direct retries.
+                occurred_at: time(&data["created_at"])
+                    .or(occurred)
+                    .and_then(|at| DateTime::from_timestamp_micros(at.timestamp_micros())),
                 customer_id: None,
                 client_ip: None,
                 user_agent: None,
