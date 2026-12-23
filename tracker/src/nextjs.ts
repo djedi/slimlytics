@@ -151,19 +151,32 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
   };
 }
 
-let current: { signature: string; analytics: NextAnalytics } | undefined;
+let current: { signature: string; transport: TrackerOptions['transport']; deniedByDefault: boolean; analytics: NextAnalytics } | undefined;
 
 /**
- * Returns the page-wide instance, creating it on first use. Calls with the same key, endpoint,
- * consent default and disabled flag reuse it, so remounts never record the same screen twice.
+ * Reuse equivalent configuration across remounts. Custom transports must have stable identity.
  */
 export function getNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
   if (typeof window === 'undefined') return createNextAnalytics(options);
-  const signature = JSON.stringify([options.writeKey?.trim(), options.endpoint, Boolean(options.disabled),
-    options.gpcMode, options.respectDnt, options.consent === false || options.consent === 'denied']);
-  if (current?.signature === signature && current.analytics.diagnostics().status !== 'destroyed') return current.analytics;
+  const { transport, ...settings } = options;
+  const deniedByDefault = options.consent === false || options.consent === 'denied';
+  // Snapshot nested settings by value, independent of object insertion order.
+  const signature = JSON.stringify({
+    ...settings,
+    writeKey: options.writeKey?.trim(),
+    disabled: Boolean(options.disabled),
+    consent: deniedByDefault
+  }, (_, value) => value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
+    : value);
+  if (current?.signature === signature && current.transport === transport
+    && current.analytics.diagnostics().status !== 'destroyed') return current.analytics;
+  // Changing batching, listeners or transport is not a new grant of consent.
+  const keepDenied = current?.deniedByDefault === deniedByDefault
+    && current.analytics.diagnostics().consent === 'denied';
   current?.analytics.destroy();
-  current = { signature, analytics: createNextAnalytics(options) };
+  const analytics = createNextAnalytics(keepDenied ? { ...options, consent: false } : options);
+  current = { signature, transport, deniedByDefault, analytics };
   return current.analytics;
 }
 

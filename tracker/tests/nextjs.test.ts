@@ -165,6 +165,32 @@ describe('Next.js integration', () => {
     expect(analytics.diagnostics()).toMatchObject({ status: 'disabled', reason: 'duplicateInstall' });
   });
 
+  it('reuses equivalent settings but replaces changed collection options and transport', async () => {
+    const options = { writeKey, transport: send, endpoint: '/beacon', autoEvents: { forms: true, scroll: false } };
+    const first = getNextAnalytics(options);
+    expect(getNextAnalytics({ ...options, autoEvents: { scroll: false, forms: true } })).toBe(first);
+    const second = getNextAnalytics({ ...options, autoEvents: { forms: false, scroll: false } });
+    expect(second).not.toBe(first);
+    const exact = { ...options, autoEvents: { forms: false, scroll: false }, appendWriteKey: false };
+    const third = getNextAnalytics(exact);
+    third.route('/');
+    await third.flush();
+    expect(send.mock.calls[0][0]).toBe('/beacon');
+    const replacement = vi.fn<Transport>().mockResolvedValue(true);
+    const fourth = getNextAnalytics({ ...exact, transport: replacement });
+    fourth.event('click');
+    await fourth.flush();
+    expect(replacement).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a visitor refusal across unrelated configuration changes', async () => {
+    getNextAnalytics({ writeKey, transport: send }).consent(false);
+    const changed = getNextAnalytics({ writeKey, transport: send, batchSize: 2 });
+    changed.route('/');
+    await changed.flush();
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('recreates the tracker when configuration changes', () => {
     const first = getNextAnalytics({ writeKey, transport: send });
     const second = getNextAnalytics({ writeKey: randomUUID(), transport: send });
