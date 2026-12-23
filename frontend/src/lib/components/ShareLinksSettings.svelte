@@ -68,9 +68,9 @@
     error = '';
     created = null;
     copied = '';
-    // End of the chosen day in the viewer's zone.
-    const expiresAt = expires ? new Date(`${expires}T23:59:59`).toISOString() : null;
     try {
+      // End of the chosen day in the viewer's zone.
+      const expiresAt = expires ? new Date(`${expires}T23:59:59`).toISOString() : null;
       const link = await api.createShareLink(
         siteId,
         isBadge

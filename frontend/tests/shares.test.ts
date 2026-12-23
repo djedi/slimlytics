@@ -263,6 +263,21 @@ describe('milestone badges', () => {
     await waitFor(() => expect(calls.find((call) => call.method === 'POST')?.body).toMatchObject({ precision: 'exact', metrics: ['visitors'] }));
   });
 
+  it('recovers from an invalid badge expiry without publishing', async () => {
+    const { api, calls } = fakeApi();
+    render(ShareLinksSettings, { siteId: 'site-a', canManage: true, api, origin: 'https://stats.example.test' });
+    await screen.findByText(/No share links yet/);
+    await fireEvent.change(screen.getByLabelText('Link type'), { target: { value: 'badge' } });
+    const expiry = screen.getByLabelText(/Expires/);
+    await fireEvent.input(expiry, { target: { value: '10000-01-01' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create badge' }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(calls.some((call) => call.method === 'POST')).toBe(false);
+    await fireEvent.input(expiry, { target: { value: '' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create badge' }));
+    expect(await screen.findByAltText(/traffic milestone badge/)).toBeTruthy();
+  });
+
   it('shows a badge creation failure', async () => {
     const fetcher = vi.fn(async (_url: string, init: RequestInit = {}) =>
       init.method === 'POST' ? json({ error: 'badges are public images and cannot have a password' }, 400) : json({ shares: [], limit: 50 }));
