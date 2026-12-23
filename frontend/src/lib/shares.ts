@@ -2,7 +2,9 @@
 // See docs/SHARING.md. Anonymous reads use plain fetch without credentials, never the
 // signed-in ApiClient, so a viewer's own session is never sent to a shared page's API call.
 
-export type ShareKind = 'public' | 'client' | 'embed';
+export type ShareKind = 'public' | 'client' | 'embed' | 'badge';
+/** Badges show only the highest milestone reached unless the owner opts in to `exact`. */
+export type BadgePrecision = 'milestone' | 'exact';
 export type ShareStatus = 'active' | 'expired' | 'revoked';
 export type ShareMetric =
   | 'visitors'
@@ -34,8 +36,15 @@ export const SHARE_METRICS: { key: ShareMetric; label: string }[] = [
 export const SHARE_KINDS: { key: ShareKind; label: string; hint: string }[] = [
   { key: 'public', label: 'Public stats page', hint: 'Anyone with the link can read it unless you set a password.' },
   { key: 'client', label: 'Client link', hint: 'Anyone can forward this link. Set a password for sensitive reports.' },
-  { key: 'embed', label: 'Embedded chart', hint: 'An iframe snippet for another website.' }
+  { key: 'embed', label: 'Embedded chart', hint: 'An iframe snippet for another website.' },
+  {
+    key: 'badge',
+    label: 'Traffic badge',
+    hint: 'A small public SVG image showing one milestone such as “10K+ visitors”. Anyone can view it, so badges cannot have a password.'
+  }
 ];
+/** Totals a badge may show; mirrors `BADGE_METRICS` in backend/src/badges.rs. */
+export const BADGE_METRICS = SHARE_METRICS.filter((m) => ['visitors', 'pageViews', 'sessions'].includes(m.key));
 export const SHARE_RANGES = [7, 28, 30, 90, 365];
 
 export interface ShareLink {
@@ -48,6 +57,8 @@ export interface ShareLink {
   hasPassword: boolean;
   expiresAt: string | null;
   attribution: boolean;
+  /** Badges only. */
+  precision?: BadgePrecision | null;
   status: ShareStatus;
   revokedAt: string | null;
   lastViewedAt: string | null;
@@ -67,6 +78,8 @@ export interface ShareInput {
   password?: string;
   expiresAt?: string | null;
   attribution: boolean;
+  /** Badges only. */
+  precision?: BadgePrecision;
 }
 
 export interface SharedMetric {
@@ -106,6 +119,26 @@ const escapeAttribute = (value: string) =>
 
 export function embedSnippet(origin: string, token: string, title: string) {
   return `<iframe src="${shareUrl(origin, 'embed', token)}" title="${escapeAttribute(title)}" width="100%" height="420" style="border:0" loading="lazy" referrerpolicy="no-referrer"></iframe>`;
+}
+
+/** The public badge image. A relative API base (the default `/api`) is resolved against `origin`. */
+export function badgeUrl(origin: string, apiBase: string, token: string) {
+  const base = /^https?:\/\//i.test(apiBase) ? apiBase : `${origin.replace(/\/+$/, '')}/${apiBase.replace(/^\/+/, '')}`;
+  return `${base.replace(/\/+$/, '')}/shared/${encodeURIComponent(token)}/badge.svg`;
+}
+
+const escapeMarkdown = (value: string) => value.replace(/[\\[\]<>]/g, (c) => `\\${c}`);
+
+/** Copyable HTML and Markdown. With attribution the badge links to this Slimlytics instance. */
+export function badgeSnippets(origin: string, apiBase: string, token: string, label: string, attribution: boolean) {
+  const src = badgeUrl(origin, apiBase, token);
+  const alt = `${label} traffic milestone badge`;
+  const home = `${origin.replace(/\/+$/, '')}/`;
+  const img = `<img src="${escapeAttribute(src)}" alt="${escapeAttribute(alt)}" height="20" loading="lazy" referrerpolicy="no-referrer">`;
+  const image = `![${escapeMarkdown(alt)}](${src})`;
+  return attribution
+    ? { html: `<a href="${escapeAttribute(home)}" rel="noopener">${img}</a>`, markdown: `[${image}](${home})` }
+    : { html: img, markdown: image };
 }
 
 export function statusLabel(link: Pick<ShareLink, 'status'>) {

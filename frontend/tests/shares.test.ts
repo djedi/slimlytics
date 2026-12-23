@@ -4,6 +4,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApiClient } from '../src/lib/api';
 import {
   SHARE_METRICS,
+  badgeSnippets,
+  badgeUrl,
   embedSnippet,
   fetchShared,
   shareUrl,
@@ -194,5 +196,105 @@ describe('SharedDashboard', () => {
   it('omits attribution when the owner turned it off', () => {
     render(SharedDashboard, { view: view({ attribution: false }), embed: true });
     expect(screen.queryByRole('link', { name: /Slimlytics/ })).toBeNull();
+  });
+});
+
+describe('milestone badges', () => {
+  function fakeApi() {
+    const calls: { url: string; method: string; body?: Record<string, unknown> }[] = [];
+    const token = randomToken();
+    const fetcher = vi.fn(async (url: string, init: RequestInit = {}) => {
+      const body = init.body ? JSON.parse(String(init.body)) : undefined;
+      calls.push({ url, method: init.method ?? 'GET', body });
+      if (init.method === 'POST') return json({ ...link({ ...body, label: body.label ?? 'visitors · 30 days' }), token }, 201);
+      return json({ shares: [], limit: 50 });
+    });
+    return { api: new ApiClient('/api', fetcher as unknown as typeof fetch, false), calls, token };
+  }
+
+  it('builds badge URLs against relative or absolute API bases', () => {
+    const token = randomToken();
+    expect(badgeUrl('https://stats.example.test/', '/api/', token)).toBe(`https://stats.example.test/api/shared/${token}/badge.svg`);
+    expect(badgeUrl('https://app.example.test', 'https://api.example.test/api', token)).toBe(`https://api.example.test/api/shared/${token}/badge.svg`);
+  });
+
+  it('makes escaped HTML and Markdown embed code with an optional attribution link', () => {
+    const token = randomToken();
+    const withLink = badgeSnippets('https://stats.example.test', '/api', token, 'A "quoted" <label>', true);
+    expect(withLink.html).toContain(`src="https://stats.example.test/api/shared/${token}/badge.svg"`);
+    expect(withLink.html).toContain('alt="A &quot;quoted&quot; &lt;label&gt; traffic milestone badge"');
+    expect(withLink.html).toContain('href="https://stats.example.test/"');
+    expect(withLink.html).toContain('referrerpolicy="no-referrer"');
+    expect(withLink.markdown).toBe(`[![A "quoted" \\<label\\> traffic milestone badge](https://stats.example.test/api/shared/${token}/badge.svg)](https://stats.example.test/)`);
+    const plain = badgeSnippets('https://stats.example.test', '/api', token, 'Visitors', false);
+    expect(plain.html.startsWith('<img ')).toBe(true);
+    expect(plain.html).not.toContain('href');
+    expect(plain.markdown).toBe(`![Visitors traffic milestone badge](https://stats.example.test/api/shared/${token}/badge.svg)`);
+  });
+
+  it('creates a milestone badge with one metric and no password, then offers copyable code', async () => {
+    const { api, calls, token } = fakeApi();
+    const writeText = vi.fn(async (_text: string) => {});
+    Object.defineProperty(navigator, 'clipboard', { value: { writeText }, configurable: true });
+    render(ShareLinksSettings, { siteId: 'site-a', canManage: true, api, origin: 'https://stats.example.test', apiBase: '/api' });
+    await screen.findByText(/No share links yet/);
+    await fireEvent.change(screen.getByLabelText('Link type'), { target: { value: 'badge' } });
+    expect(screen.queryByLabelText(/Password/)).toBeNull();
+    expect(screen.queryByLabelText('Top pages')).toBeNull();
+    expect((screen.getByLabelText(/Show milestone only/) as HTMLInputElement).checked).toBe(true);
+    await fireEvent.click(screen.getByLabelText('Page views'));
+    await fireEvent.click(screen.getByRole('button', { name: 'Create badge' }));
+    const preview = (await screen.findByAltText(/traffic milestone badge/)) as HTMLImageElement;
+    expect(preview.src).toBe(`https://stats.example.test/api/shared/${token}/badge.svg`);
+    const create = calls.find((call) => call.method === 'POST');
+    expect(create?.body).toEqual({ kind: 'badge', metrics: ['pageViews'], rangeDays: 28, precision: 'milestone', attribution: true, expiresAt: null });
+    await fireEvent.click(screen.getByRole('button', { name: 'Copy HTML' }));
+    expect(writeText).toHaveBeenCalledWith(expect.stringContaining(`/api/shared/${token}/badge.svg`));
+    await screen.findByText('Copied');
+  });
+
+  it('sends exact precision only when the owner opts in', async () => {
+    const { api, calls } = fakeApi();
+    render(ShareLinksSettings, { siteId: 'site-a', canManage: true, api, origin: 'https://stats.example.test' });
+    await screen.findByText(/No share links yet/);
+    await fireEvent.change(screen.getByLabelText('Link type'), { target: { value: 'badge' } });
+    await fireEvent.click(screen.getByLabelText(/Show the exact total/));
+    await fireEvent.click(screen.getByRole('button', { name: 'Create badge' }));
+    await waitFor(() => expect(calls.find((call) => call.method === 'POST')?.body).toMatchObject({ precision: 'exact', metrics: ['visitors'] }));
+  });
+
+  it('recovers from an invalid badge expiry without publishing', async () => {
+    const { api, calls } = fakeApi();
+    render(ShareLinksSettings, { siteId: 'site-a', canManage: true, api, origin: 'https://stats.example.test' });
+    await screen.findByText(/No share links yet/);
+    await fireEvent.change(screen.getByLabelText('Link type'), { target: { value: 'badge' } });
+    const expiry = screen.getByLabelText(/Expires/);
+    await fireEvent.input(expiry, { target: { value: '10000-01-01' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create badge' }));
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(calls.some((call) => call.method === 'POST')).toBe(false);
+    await fireEvent.input(expiry, { target: { value: '' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create badge' }));
+    expect(await screen.findByAltText(/traffic milestone badge/)).toBeTruthy();
+  });
+
+  it('shows a badge creation failure', async () => {
+    const fetcher = vi.fn(async (_url: string, init: RequestInit = {}) =>
+      init.method === 'POST' ? json({ error: 'badges are public images and cannot have a password' }, 400) : json({ shares: [], limit: 50 }));
+    const api = new ApiClient('/api', fetcher as unknown as typeof fetch, false);
+    render(ShareLinksSettings, { siteId: 'site-a', canManage: true, api, origin: 'https://stats.example.test' });
+    await screen.findByText(/No share links yet/);
+    await fireEvent.change(screen.getByLabelText('Link type'), { target: { value: 'badge' } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Create badge' }));
+    expect((await screen.findByRole('alert')).textContent).toBeTruthy();
+    expect(screen.queryByAltText(/traffic milestone badge/)).toBeNull();
+  });
+
+  it('lists badges with their precision', async () => {
+    const fetcher = vi.fn(async () => json({ shares: [link({ kind: 'badge', metrics: ['visitors'], precision: 'exact', label: 'Launch' })], limit: 50 }));
+    const api = new ApiClient('/api', fetcher as unknown as typeof fetch, false);
+    render(ShareLinksSettings, { siteId: 'site-a', canManage: true, api, origin: 'https://stats.example.test' });
+    expect(await screen.findByText(/Traffic badge · /)).toBeTruthy();
+    expect(screen.getByText(/exact total/)).toBeTruthy();
   });
 });

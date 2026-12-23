@@ -3,6 +3,7 @@ pub mod alerts;
 pub mod app;
 pub mod attention;
 pub mod auth;
+pub mod badges;
 pub mod billing;
 pub mod bing_webmaster;
 pub mod briefings;

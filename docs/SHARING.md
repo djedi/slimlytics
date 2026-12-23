@@ -12,6 +12,7 @@ current path exclusions. Changing those rules invalidates cached results on the 
 | Public stats page | `/share/{token}` | An open "our numbers" page. |
 | Client link | `/share/{token}` | Reporting to one client. Usually with a password and/or expiry. |
 | Embedded chart | `/embed/{token}` | An `<iframe>` on another website. Compact layout. |
+| Traffic badge | `/api/shared/{token}/badge.svg` | A public SVG milestone badge (one total, coarse by default). See [BADGES.md](BADGES.md). |
 
 ## Creating a link
 

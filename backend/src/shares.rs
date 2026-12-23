@@ -28,7 +28,8 @@ pub const METRICS: &[&str] = &[
 ];
 /// Metrics that are dimension reports, served as their top rows only.
 pub const REPORTS: &[&str] = &["pages", "referrers", "countries", "devices", "campaigns"];
-pub const KINDS: &[&str] = &["public", "client", "embed"];
+/// `badge` links serve only an SVG milestone badge (see `crate::badges`), never the JSON view.
+pub const KINDS: &[&str] = &["public", "client", "embed", "badge"];
 pub const REPORT_ROWS: i64 = 10;
 pub const MAX_RANGE_DAYS: i32 = 365;
 pub const MAX_LABEL: usize = 80;
@@ -56,7 +57,7 @@ pub fn validate_kind(kind: &str) -> Result<String, String> {
     if KINDS.contains(&kind) {
         Ok(kind.to_owned())
     } else {
-        Err("kind must be public, client or embed".into())
+        Err("kind must be public, client, embed or badge".into())
     }
 }
 
@@ -276,6 +277,7 @@ mod tests {
     fn kinds_and_labels_are_validated() {
         assert_eq!(validate_kind("embed").unwrap(), "embed");
         assert!(validate_kind("admin").is_err());
+        assert_eq!(validate_kind("badge").unwrap(), "badge");
         assert_eq!(clean_label(None, "client").unwrap(), "Client link");
         assert_eq!(
             clean_label(Some("  Q4 board  "), "public").unwrap(),

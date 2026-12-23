@@ -2367,7 +2367,7 @@
           <SiteIconSettingsCard {site} {apiBase} save={saveSiteIcon} />
           {#key site.id}<InternalDomainsSettingsCard {site} save={saveInternalDomains} />{/key}
           {#key site.id}<ExcludedPathsSettingsCard {site} save={saveExcludedPaths} />{/key}
-          {#key site.id}<ShareLinksSettingsCard siteId={site.id} canManage={site.canManageKeys !== false && !demo} {api} origin={page.url.origin} />{/key}
+          {#key site.id}<ShareLinksSettingsCard siteId={site.id} canManage={site.canManageKeys !== false && !demo} {api} origin={page.url.origin} {apiBase} />{/key}
           {#key site.id}
             {@const checkedSite = site.id}
             <TrackingHealthCard

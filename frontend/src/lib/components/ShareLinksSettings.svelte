@@ -1,18 +1,28 @@
 <script lang="ts">
   import type { ApiClient } from '#lib/api.ts';
   import {
+    BADGE_METRICS,
     SHARE_KINDS,
     SHARE_METRICS,
     SHARE_RANGES,
+    badgeSnippets,
+    badgeUrl,
     embedSnippet,
     shareUrl,
     statusLabel,
+    type BadgePrecision,
     type ShareKind,
     type ShareLink,
     type ShareMetric
   } from '#lib/shares.ts';
 
-  let { siteId, canManage, api, origin }: { siteId: string; canManage: boolean; api: ApiClient; origin: string } = $props();
+  let {
+    siteId,
+    canManage,
+    api,
+    origin,
+    apiBase = '/api'
+  }: { siteId: string; canManage: boolean; api: ApiClient; origin: string; apiBase?: string } = $props();
 
   let links = $state<ShareLink[]>([]);
   let loading = $state(false);
@@ -27,6 +37,10 @@
   let password = $state('');
   let expires = $state('');
   let attribution = $state(true);
+  let badgeMetric = $state<ShareMetric>('visitors');
+  let precision = $state<BadgePrecision>('milestone');
+  let copied = $state('');
+  const isBadge = $derived(kind === 'badge');
 
   async function load() {
     loading = true;
@@ -53,17 +67,16 @@
     busy = true;
     error = '';
     created = null;
+    copied = '';
     try {
-      const link = await api.createShareLink(siteId, {
-        kind,
-        label: label.trim() || undefined,
-        metrics,
-        rangeDays,
-        password: password || undefined,
-        // End of the chosen day in the viewer's zone.
-        expiresAt: expires ? new Date(`${expires}T23:59:59`).toISOString() : null,
-        attribution
-      });
+      // End of the chosen day in the viewer's zone.
+      const expiresAt = expires ? new Date(`${expires}T23:59:59`).toISOString() : null;
+      const link = await api.createShareLink(
+        siteId,
+        isBadge
+          ? { kind, label: label.trim() || undefined, metrics: [badgeMetric], rangeDays, precision, attribution, expiresAt }
+          : { kind, label: label.trim() || undefined, metrics, rangeDays, password: password || undefined, expiresAt, attribution }
+      );
       created = link;
       password = '';
       links = [link, ...links];
@@ -88,7 +101,26 @@
 
   const metricLabel = (key: ShareMetric) => SHARE_METRICS.find((m) => m.key === key)?.label ?? key;
   const kindLabel = (key: ShareKind) => SHARE_KINDS.find((k) => k.key === key)?.label ?? key;
-  const createdUrl = $derived(created?.token ? shareUrl(origin, created.kind, created.token) : '');
+  const createdUrl = $derived(
+    created?.token
+      ? created.kind === 'badge'
+        ? badgeUrl(origin, apiBase, created.token)
+        : shareUrl(origin, created.kind, created.token)
+      : ''
+  );
+  const snippets = $derived(
+    created?.kind === 'badge' && created.token ? badgeSnippets(origin, apiBase, created.token, created.label, created.attribution) : null
+  );
+
+  async function copy(what: 'html' | 'markdown') {
+    if (!snippets) return;
+    try {
+      await navigator.clipboard.writeText(snippets[what]);
+      copied = what;
+    } catch {
+      error = 'Copy failed. Select the code and copy it manually.';
+    }
+  }
 </script>
 
 <section class="panel settings-card share-links" aria-labelledby="share-links-title">
@@ -122,36 +154,66 @@
         </label>
       </div>
       <p class="muted hint">{SHARE_KINDS.find((k) => k.key === kind)?.hint}</p>
-      <p class="muted hint">Counts include a comparison with the previous period. Charts and tables include both visitors and views. Review page paths and campaign names for sensitive information before sharing.</p>
-      <fieldset>
-        <legend>Metrics</legend>
-        {#each SHARE_METRICS as metric (metric.key)}
+      {#if isBadge}
+        <p class="muted hint">The badge shows one total for the chosen range and nothing else: no site name, domain, pages or other data. The name is printed on the badge.</p>
+        <fieldset>
+          <legend>Badge total</legend>
+          {#each BADGE_METRICS as metric (metric.key)}
+            <label class="check">
+              <input type="radio" name="badge-metric" value={metric.key} bind:group={badgeMetric} disabled={busy} />
+              {metric.label}
+            </label>
+          {/each}
+        </fieldset>
+        <fieldset>
+          <legend>Precision</legend>
           <label class="check">
-            <input
-              type="checkbox"
-              checked={metrics.includes(metric.key)}
-              onchange={(event) => toggle(metric.key, event.currentTarget.checked)}
-              disabled={busy}
-            />
-            {metric.label}
+            <input type="radio" name="badge-precision" value="milestone" bind:group={precision} disabled={busy} />
+            Show milestone only (e.g. “10K+”)
           </label>
-        {/each}
-      </fieldset>
-      <div class="row">
-        <label>
-          <span>Password (optional, 8+ characters)</span>
-          <input type="password" bind:value={password} minlength="8" maxlength="200" autocomplete="new-password" disabled={busy} />
-        </label>
+          <label class="check">
+            <input type="radio" name="badge-precision" value="exact" bind:group={precision} disabled={busy} />
+            Show the exact total (e.g. “12,345”)
+          </label>
+        </fieldset>
         <label>
           <span>Expires (optional)</span>
           <input type="date" bind:value={expires} disabled={busy} />
         </label>
-      </div>
+      {:else}
+        <p class="muted hint">Counts include a comparison with the previous period. Charts and tables include both visitors and views. Review page paths and campaign names for sensitive information before sharing.</p>
+        <fieldset>
+          <legend>Metrics</legend>
+          {#each SHARE_METRICS as metric (metric.key)}
+            <label class="check">
+              <input
+                type="checkbox"
+                checked={metrics.includes(metric.key)}
+                onchange={(event) => toggle(metric.key, event.currentTarget.checked)}
+                disabled={busy}
+              />
+              {metric.label}
+            </label>
+          {/each}
+        </fieldset>
+        <div class="row">
+          <label>
+            <span>Password (optional, 8+ characters)</span>
+            <input type="password" bind:value={password} minlength="8" maxlength="200" autocomplete="new-password" disabled={busy} />
+          </label>
+          <label>
+            <span>Expires (optional)</span>
+            <input type="date" bind:value={expires} disabled={busy} />
+          </label>
+        </div>
+      {/if}
       <label class="check">
         <input type="checkbox" bind:checked={attribution} disabled={busy} />
         Show “Powered by Slimlytics”
       </label>
-      <button class="primary" type="submit" disabled={loading || busy || metrics.length === 0}>{busy ? 'Creating…' : 'Create link'}</button>
+      <button class="primary" type="submit" disabled={loading || busy || (!isBadge && metrics.length === 0)}>
+        {busy ? 'Creating…' : isBadge ? 'Create badge' : 'Create link'}
+      </button>
     </form>
 
     {#if error}<div class="alert" role="alert">{error}</div>{/if}
@@ -160,7 +222,20 @@
       <div class="success-message created" role="status">
         <p><strong>Copy it now:</strong> this is the only time this link is shown.</p>
         <code class="url">{createdUrl}</code>
-        {#if created.kind === 'embed' && created.token}
+        {#if snippets}
+          <img class="badge-preview" src={createdUrl} alt={`${created.label} traffic milestone badge`} height="20" referrerpolicy="no-referrer" />
+          <label>
+            <span>HTML embed code</span>
+            <textarea readonly rows="3">{snippets.html}</textarea>
+          </label>
+          <button type="button" onclick={() => void copy('html')}>Copy HTML</button>
+          <label>
+            <span>Markdown (README)</span>
+            <textarea readonly rows="2">{snippets.markdown}</textarea>
+          </label>
+          <button type="button" onclick={() => void copy('markdown')}>Copy Markdown</button>
+          {#if copied}<span class="muted" aria-live="polite">Copied</span>{/if}
+        {:else if created.kind === 'embed' && created.token}
           <label>
             <span>Embed code</span>
             <textarea readonly rows="3">{embedSnippet(origin, created.token, created.label)}</textarea>
@@ -182,6 +257,7 @@
               <span class="muted">{kindLabel(link.kind)} · <code>{link.tokenHint}</code> · last {link.rangeDays} days</span>
               <span class="muted">
                 {link.metrics.map(metricLabel).join(', ')}
+                {#if link.kind === 'badge'} · {link.precision === 'exact' ? 'exact total' : 'milestone only'}{/if}
                 {#if link.hasPassword} · password{/if}
                 {#if link.expiresAt} · expires {new Date(link.expiresAt).toLocaleDateString()}{/if}
                 {#if !link.attribution} · no attribution{/if}
@@ -243,6 +319,9 @@
   }
   .url {
     word-break: break-all;
+  }
+  .badge-preview {
+    justify-self: start;
   }
   .links {
     list-style: none;
