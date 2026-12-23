@@ -221,6 +221,60 @@ Sales are `unknown` unless attribution is enabled and you pass the buyer's reque
 - Lemon Squeezy reports no chargebacks or disputes as webhooks; they are not counted.
 - Signing secrets shorter than 16 characters (allowed by Lemon Squeezy) are refused to keep HMAC keys strong.
 
+## RevenueCat adapter
+
+If you sell in-app purchases or subscriptions through RevenueCat, you can connect a RevenueCat webhook. Like the other adapters it is **off until you connect it**, uses the same pipeline (validation, idempotency, refund rules, currencies, opt-in attribution, held out-of-order refunds), and is configured per site.
+
+Slimlytics never asks for or stores a RevenueCat API key and never calls RevenueCat. It only receives webhooks, so it **cannot change subscriptions, grant entitlements, issue refunds or charge customers**.
+
+### Setup
+
+Owners and editors use **Insights → RevenueCat sales and refunds** (viewers see status only and never the webhook URL).
+
+1. Click **Connect RevenueCat**. Leave **Live mode** unchecked to start with the **sandbox** environment. Slimlytics shows `https://…/api/integrations/revenuecat/{connectionId}/webhook`.
+2. In RevenueCat, open **Project settings → Integrations → Webhooks → Add new configuration**, paste that URL, and send all events (Slimlytics uses `INITIAL_PURCHASE`, `RENEWAL`, `NON_RENEWING_PURCHASE` and `CANCELLATION`, and acknowledges the rest).
+3. Generate a random **authorization header value** of 32–256 printable characters (for example `openssl rand -hex 32`), enter it in RevenueCat's **Authorization header value** and paste the same value into Slimlytics. A `Bearer ` prefix is optional on either side. Every webhook is refused until you do. RevenueCat API keys (`sk_`, `atk_`, `appl_`, `goog_`, `amzn_`, `strp_`, `rcb_`) are rejected.
+4. Make a sandbox purchase (or **Send test event**, which is acknowledged as `ignored`). The panel shows the last webhook's event, time and outcome and any refunds waiting for their sale.
+
+`event.environment` must match the connection (`SANDBOX` for a sandbox connection, `PRODUCTION` for live); anything else is `ignored`. Sandbox sales use `test:` keys and are excluded from reports. To go live, disconnect and connect again with **Live mode** checked (a second RevenueCat webhook for production is the simplest setup). **Disconnect** deletes the connection, the encrypted value and RevenueCat's held refunds; the URL then returns `404` and recorded revenue is kept.
+
+```text
+GET    /api/sites/{siteId}/integrations/revenuecat
+PUT    /api/sites/{siteId}/integrations/revenuecat   {"liveMode": false}                                → issues webhookPath
+PUT    /api/sites/{siteId}/integrations/revenuecat   {"authorizationHeader": "…", "liveMode": false}
+DELETE /api/sites/{siteId}/integrations/revenuecat
+POST   /api/integrations/revenuecat/{connectionId}/webhook    (Authorization required)
+```
+
+### How webhooks map
+
+| RevenueCat event | Recorded as |
+| --- | --- |
+| `INITIAL_PURCHASE` with positive `price_in_purchased_currency` | Conversion `subscription_start`, key `revenuecat:transaction:{transaction_id}`, time `purchased_at_ms` |
+| `RENEWAL` | Conversion `subscription_payment`, same key scheme |
+| `NON_RENEWING_PURCHASE` | Conversion `purchase`, same key scheme |
+| `CANCELLATION` with `cancel_reason=CUSTOMER_SUPPORT` and negative price | Full refund of that transaction, key `…:{transaction_id}:refund`, time `event_timestamp_ms` |
+| Free trials (zero price), other cancellations, `PRODUCT_CHANGE`, `EXPIRATION`, `TEST`, wrong environment, missing transaction/currency/price, transaction IDs ending in `:refund`, or no usable timestamp (sales fall back to `event_timestamp_ms`) | Ignored with `200` |
+
+Family Sharing grants and revocations (`is_family_share: true`) are ignored even if they include a price. Only the paying purchaser's transaction counts.
+
+Amounts are `price_in_purchased_currency` in the purchased `currency`; the USD estimate `price` is not used and currencies are never converted. Store prices include any tax or store fee RevenueCat reports in that field. `original_app_user_id` (or `app_user_id`) is stored only as the site-keyed HMAC.
+
+### Delivery, retries and ordering
+
+- **Authenticity.** RevenueCat does not sign bodies; it sends your chosen value in the `Authorization` header. Slimlytics compares it in constant time against the encrypted stored value. Missing or wrong values get `400`; unknown or disconnected endpoints get `404`.
+- **Tenant isolation, retries, out-of-order refunds and permanent failures** behave as for Stripe: each site has its own URL and value; a refund before its purchase is held (`deferred`) and applied when the sale arrives; redeliveries are `duplicate`; rule violations return `200` with `status: "rejected"`, database failures `5xx` so RevenueCat retries.
+
+### Attribution
+
+Sales are `unknown` unless attribution is enabled and the app sets subscriber attributes `slimlytics_client_ip` and `slimlytics_user_agent` (for example via `Purchases.setAttributes` or the REST attributes endpoint from your own backend, using the IP and User-Agent of the web request that led to the install or purchase). They arrive as `event.subscriber_attributes`. Purchases made purely inside a native app usually have no matching web visit and stay `unknown`. The same consent caveats as Stripe metadata apply.
+
+### Limits
+
+- The authorization value is a shared bearer secret, not a body signature, and RevenueCat signs no timestamp; anyone holding it could post forged events. Keep it random and rotate it by pasting a new value (the URL stays the same). Replays of real events only produce `duplicate`.
+- RevenueCat reports refunds only as full refunds of a transaction; partial refunds are not represented.
+- `REFUND_REVERSED` is ignored, so a reversed refund stays counted as a refund.
+
 ## Opt-in first-party attribution
 
 Attribution is **off by default**. While it is off, every conversion is recorded with the `unknown` channel. Owners and editors can turn it on or off with **Enable attribution** in the panel, or with:

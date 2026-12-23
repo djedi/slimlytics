@@ -24,6 +24,7 @@ pub mod privacy;
 pub mod report_query;
 pub mod reporting;
 pub mod revenue;
+pub mod revenuecat_revenue;
 pub mod search_console;
 pub mod search_landings;
 pub mod seo_tasks;
