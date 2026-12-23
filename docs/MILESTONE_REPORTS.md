@@ -12,6 +12,8 @@ date range's stats into a 1200×630 social image or a printable A4 report.
 - **Redaction**: site name is shown by default; the domain is hidden by default. With both
   off the report says "A website".
 - **Branding** (optional, ≤ 40 characters) and **“Made with Slimlytics”** attribution.
+- **Client branding** (when the site is in a branded portfolio): replaces the free-text branding with
+  the client's name, logo, color and footer, and limits stats to its template. See [WHITE_LABEL.md](WHITE_LABEL.md).
 - **Link** (optional): only `http`/`https`; credentials, query strings and fragments are
   removed because they often carry tokens. Links longer than 80 characters after cleanup
   are omitted. Check paths, names and custom text for private information before export.
@@ -29,8 +31,8 @@ small-sample warning below 100 visitors.
 
 ## Privacy
 
-Generation is entirely client-side: no API calls, no uploads, nothing is ever published
-automatically. Site IDs and write/server/proxy keys are never copied into the report
+Generation is entirely client-side: no uploads, nothing is ever published automatically, and the
+only API call loads the client branding you choose. Site IDs and write/server/proxy keys are never copied into the report
 model. All text is XML/HTML-escaped. For links others can open, use [Sharing](SHARING.md).
 
 Tests: `frontend/tests/milestone-report.test.ts`.

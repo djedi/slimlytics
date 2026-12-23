@@ -30,6 +30,8 @@ export interface PortfolioGroup {
   id: string;
   name: string;
   siteIds: string[];
+  /** White-label branding in brief, when set up; see branding.ts. */
+  brand?: { displayName: string; template: 'overview' | 'acquisition' | 'full' } | null;
 }
 
 export interface Portfolio {

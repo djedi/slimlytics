@@ -4,7 +4,13 @@
   import TrafficChart from '#lib/components/TrafficChart.svelte';
   import { SHARE_METRICS, type ShareMetric, type SharedMetric, type SharedView } from '#lib/shares.ts';
 
+  import { safeAccent, safeLogo } from '#lib/branding.ts';
+
   let { view, embed = false }: { view: Extract<SharedView, { locked: false }>; embed?: boolean } = $props();
+  const brand = $derived(view.brand ?? null);
+  const logo = $derived(safeLogo(brand?.logo));
+  // Decorative only: text keeps the theme's own readable colors.
+  const accent = $derived(safeAccent(brand?.accentColor));
 
   const number = (value: number) => value.toLocaleString();
   const label = (key: string) => SHARE_METRICS.find((m) => m.key === key)?.label ?? key;
@@ -29,7 +35,12 @@
 </script>
 
 <article class="shared" class:embed>
-  <header>
+  <header class:accented={accent} style:border-color={accent}>
+    {#if brand}
+      <p class="brand-line">
+        {#if logo}<img src={logo} alt={brand.name} />{:else}<strong>{brand.name}</strong>{/if}
+      </p>
+    {/if}
     <h1>{view.label}</h1>
     <p class="muted">{view.siteName} · last {view.range.days} days ({range})</p>
   </header>
@@ -80,9 +91,12 @@
     </div>
   {/if}
 
-  {#if view.attribution}
+  {#if view.attribution || brand?.footer}
     <footer>
-      <a href="https://slimlytics.com/" target="_blank" rel="noopener noreferrer">Privacy-first stats by Slimlytics</a>
+      {#if brand?.footer}<p>{brand.footer}</p>{/if}
+      {#if view.attribution}
+        <a href="https://slimlytics.com/" target="_blank" rel="noopener noreferrer">Privacy-first stats by Slimlytics</a>
+      {/if}
     </footer>
   {/if}
 </article>
@@ -108,6 +122,28 @@
   }
   header p {
     margin: 4px 0 0;
+  }
+  header.accented {
+    border-bottom: 3px solid;
+    padding-bottom: 12px;
+  }
+  header .brand-line {
+    margin: 0 0 12px;
+  }
+  .brand-line img {
+    display: block;
+    max-width: 200px;
+    max-height: 56px;
+    padding: 6px;
+    border-radius: 6px;
+    background: #fff;
+  }
+  .embed .brand-line img {
+    max-height: 32px;
+  }
+  footer p {
+    margin: 0 0 4px;
+    overflow-wrap: anywhere;
   }
   .tiles {
     display: grid;

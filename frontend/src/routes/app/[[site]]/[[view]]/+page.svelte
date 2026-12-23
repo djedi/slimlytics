@@ -113,6 +113,8 @@
   import SiteCard from '#lib/components/rollup/SiteCard.svelte';
   import PinToggle from '#lib/components/rollup/PinToggle.svelte';
   import PortfolioControls from '#lib/components/rollup/PortfolioControls.svelte';
+  import PortfolioBranding from '#lib/components/rollup/PortfolioBranding.svelte';
+  import { brandsForSite } from '#lib/branding.ts';
   import AttentionPanel from '#lib/components/rollup/AttentionPanel.svelte';
   import { parseFocus } from '#lib/attention.ts';
   import {
@@ -773,6 +775,11 @@
   // A remembered or chosen group that was deleted (here or elsewhere) shows everything.
   const portfolioFilter = $derived(resolvePortfolioFilter(portfolioChoice, portfolio));
   const filterKey = () => `slimlytics_portfolio_filter:${currentAccount()}`;
+  // White-label settings are open for this group (#161); they close if it is deleted or hidden.
+  let brandingId = $state<string | null>(null);
+  const brandingGroup = $derived(
+    portfolioFilter === `group:${brandingId}` ? portfolio.groups.find((group) => group.id === brandingId) : undefined
+  );
   let pendingPins = $state<string[]>([]);
   let portfolioReady = $state(false);
   async function loadPortfolio() {
@@ -1963,7 +1970,13 @@
               onfilter={choosePortfolio}
               onsave={saveGroup}
               ondelete={deleteGroup}
+              onbrand={demo ? undefined : (id) => (brandingId = id)}
             />
+            {#if brandingGroup}
+              {#key brandingGroup.id}
+                <PortfolioBranding group={brandingGroup} {api} onchange={() => void loadPortfolio()} onclose={() => (brandingId = null)} />
+              {/key}
+            {/if}
             {/if}
             {#if sites.length}
             <ViewToggle value={portfolioLayout} onchange={chooseLayout} />
@@ -2053,7 +2066,7 @@
         {/if}
       {:else if view === 'overview' && overview}
         {#if site && reportWindow && reportWindow.id === site.id && reportWindow.range === dataKey(range) && reportWindow.traffic === traffic}
-          {#key site.id}<MilestoneReport {site} {overview} period={reportWindow} />{/key}
+          {#key site.id}<MilestoneReport {site} {overview} period={reportWindow} brands={brandsForSite(portfolio.groups, site.id)} loadBrand={(id) => api.portfolioBrand(id)} />{/key}
         {/if}
         {#if excluded && excluded.total > 0}
           <p class="excluded-note muted">
@@ -2399,7 +2412,7 @@
           <SiteIconSettingsCard {site} {apiBase} save={saveSiteIcon} />
           {#key site.id}<InternalDomainsSettingsCard {site} save={saveInternalDomains} />{/key}
           {#key site.id}<ExcludedPathsSettingsCard {site} save={saveExcludedPaths} />{/key}
-          {#key site.id}<ShareLinksSettingsCard siteId={site.id} canManage={site.canManageKeys !== false && !demo} {api} origin={page.url.origin} {apiBase} />{/key}
+          {#key site.id}<ShareLinksSettingsCard siteId={site.id} canManage={site.canManageKeys !== false && !demo} {api} origin={page.url.origin} {apiBase} brands={brandsForSite(portfolio.groups, site.id)} />{/key}
           {#key site.id}
             {@const checkedSite = site.id}
             <TrackingHealthCard

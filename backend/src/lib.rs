@@ -6,6 +6,7 @@ pub mod auth;
 pub mod badges;
 pub mod billing;
 pub mod bing_webmaster;
+pub mod branding;
 pub mod briefings;
 pub mod briefs;
 pub mod destinations;

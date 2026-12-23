@@ -25,6 +25,8 @@ Open a site → **Settings** → **Read-only dashboards and embeds**, then choos
   cannot change it.
 - **Password** (optional, 8–200 characters) and **expiry date** (optional, up to two years ahead).
 - **Attribution**: "Privacy-first stats by Slimlytics" in the footer. It's on by default; turn it off for white-label client links.
+- **Client branding** (when the site is in a branded portfolio): your client's name, logo, color and
+  footer, with metrics limited to that client's template. See [WHITE_LABEL.md](WHITE_LABEL.md).
 
 The link URL (and, for embeds, the `<iframe>` code) appears **once**. Only a SHA-256 hash of the
 token is stored, so copy it straight away. If you lose it, revoke the link and create a new one.
@@ -89,8 +91,8 @@ All management routes need a session or an API token: `sites:read` to list, `sit
 | Method | Path | Notes |
 | --- | --- | --- |
 | `GET` | `/api/sites/{id}/shares` | Owners and admins; never includes tokens. |
-| `POST` | `/api/sites/{id}/shares` | `{kind, label?, metrics, rangeDays, password?, expiresAt?, attribution?}` → `201`, includes `token` once. |
-| `PATCH` | `/api/sites/{id}/shares/{shareId}` | Any of `label, metrics, rangeDays, password, expiresAt, attribution`. `null` clears the password or expiry. Expired or revoked links → `400`. |
+| `POST` | `/api/sites/{id}/shares` | `{kind, label?, metrics, rangeDays, password?, expiresAt?, attribution?, portfolioId?}` → `201`, includes `token` once. |
+| `PATCH` | `/api/sites/{id}/shares/{shareId}` | Any of `label, metrics, rangeDays, password, expiresAt, attribution, portfolioId`. `null` clears the password, expiry or branding. Only the current brand owner with portfolio access can clear or replace branding. Expired or revoked links → `400`. |
 | `POST` | `/api/sites/{id}/shares/{shareId}/revoke` | Idempotent. |
 | `GET` | `/api/shared/{token}` | Anonymous. Send `x-share-access: <accessToken>` for password-protected links. |
 | `POST` | `/api/shared/{token}/unlock` | `{password}` → `{accessToken, expiresAt}`; wrong password → `401`. |

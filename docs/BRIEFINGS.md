@@ -3,6 +3,7 @@
 Slimlytics can email you a short summary of up to 25 sites you belong to (alphabetically): a **daily briefing** about
 yesterday, and/or a **weekly report** about the last seven days. Both are **opt-in and personal**:
 no report is sent until you turn one on, and each goes only to your own account address.
+For branded reports about one client's sites, see [WHITE_LABEL.md](WHITE_LABEL.md).
 
 Each email contains, in plain text:
 

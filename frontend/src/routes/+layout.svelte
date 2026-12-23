@@ -26,28 +26,32 @@
   });
 </script>
 <svelte:head>
-  <title>Slimlytics · Private web analytics</title>
   {#if canonical}
     <link rel="canonical" href={canonical} />
   {/if}
-  <!-- Social previews need absolute URLs; the origin comes from ORIGIN when server-rendered. -->
-  <meta property="og:site_name" content="Slimlytics" />
-  <meta property="og:type" content="website" />
-  {#if !shared}<meta property="og:url" content={page.url.origin + page.url.pathname} />{/if}
-  <meta property="og:title" content="Slimlytics · Privacy-first web analytics" />
-  <meta
-    property="og:description"
-    content="Know what works. Skip the noise. Privacy-first, open-source web analytics with real-time insights and AI-agent setup. Self-host or use our cloud."
-  />
-  <meta property="og:image" content={`${page.url.origin}/og-image.jpg`} />
-  <meta property="og:image:width" content="1200" />
-  <meta property="og:image:height" content="630" />
-  <meta
-    property="og:image:alt"
-    content="Slimlytics: Know what works. Skip the noise. Privacy-first, open-source web analytics."
-  />
-  <meta name="twitter:card" content="summary_large_image" />
-  <meta name="twitter:image" content={`${page.url.origin}/og-image.jpg`} />
+  <!-- Shared links may be white-label (#161): SharedPage sets a title once the link is known, and
+       a link preview never shows product marketing to a client. -->
+  {#if !shared}
+    <title>Slimlytics · Private web analytics</title>
+    <!-- Social previews need absolute URLs; the origin comes from ORIGIN when server-rendered. -->
+    <meta property="og:site_name" content="Slimlytics" />
+    <meta property="og:type" content="website" />
+    <meta property="og:url" content={page.url.origin + page.url.pathname} />
+    <meta property="og:title" content="Slimlytics · Privacy-first web analytics" />
+    <meta
+      property="og:description"
+      content="Know what works. Skip the noise. Privacy-first, open-source web analytics with real-time insights and AI-agent setup. Self-host or use our cloud."
+    />
+    <meta property="og:image" content={`${page.url.origin}/og-image.jpg`} />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta
+      property="og:image:alt"
+      content="Slimlytics: Know what works. Skip the noise. Privacy-first, open-source web analytics."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:image" content={`${page.url.origin}/og-image.jpg`} />
+  {/if}
 </svelte:head>
 <a class="skip-link" href="#main">Skip to content</a>
 {@render children()}

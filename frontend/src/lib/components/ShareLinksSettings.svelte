@@ -1,5 +1,6 @@
 <script lang="ts">
   import type { ApiClient } from '#lib/api.ts';
+  import { allowedMetrics, type BrandChoice } from '#lib/branding.ts';
   import {
     BADGE_METRICS,
     SHARE_KINDS,
@@ -21,8 +22,17 @@
     canManage,
     api,
     origin,
-    apiBase = '/api'
-  }: { siteId: string; canManage: boolean; api: ApiClient; origin: string; apiBase?: string } = $props();
+    apiBase = '/api',
+    brands = []
+  }: {
+    siteId: string;
+    canManage: boolean;
+    api: ApiClient;
+    origin: string;
+    apiBase?: string;
+    /** Branded portfolios of the caller that contain this site. */
+    brands?: BrandChoice[];
+  } = $props();
 
   let links = $state<ShareLink[]>([]);
   let loading = $state(false);
@@ -40,7 +50,14 @@
   let badgeMetric = $state<ShareMetric>('visitors');
   let precision = $state<BadgePrecision>('milestone');
   let copied = $state('');
+  let brandId = $state('');
   const isBadge = $derived(kind === 'badge');
+  const allowed = $derived.by(() => {
+    const brand = brands.find((b) => b.id === brandId);
+    return brand ? allowedMetrics(brand.template) : null;
+  });
+  // Choices outside the client template are dropped here, and refused by the server.
+  const published = $derived(allowed ? metrics.filter((m) => allowed.includes(m)) : metrics);
 
   async function load() {
     loading = true;
@@ -75,7 +92,7 @@
         siteId,
         isBadge
           ? { kind, label: label.trim() || undefined, metrics: [badgeMetric], rangeDays, precision, attribution, expiresAt }
-          : { kind, label: label.trim() || undefined, metrics, rangeDays, password: password || undefined, expiresAt, attribution }
+          : { kind, label: label.trim() || undefined, metrics: published, rangeDays, password: password || undefined, expiresAt, attribution, portfolioId: brandId || undefined }
       );
       created = link;
       password = '';
@@ -182,15 +199,25 @@
         </label>
       {:else}
         <p class="muted hint">Counts include a comparison with the previous period. Charts and tables include both visitors and views. Review page paths and campaign names for sensitive information before sharing.</p>
+        {#if brands.length}
+          <label>
+            <span>Client branding</span>
+            <select bind:value={brandId} disabled={busy}>
+              <option value="">None</option>
+              {#each brands as option (option.id)}<option value={option.id}>{option.displayName} ({option.portfolioName})</option>{/each}
+            </select>
+          </label>
+          {#if allowed}<p class="muted hint">This client’s template limits what the link may show. The branding also decides whether Slimlytics is mentioned.</p>{/if}
+        {/if}
         <fieldset>
           <legend>Metrics</legend>
           {#each SHARE_METRICS as metric (metric.key)}
             <label class="check">
               <input
                 type="checkbox"
-                checked={metrics.includes(metric.key)}
+                checked={published.includes(metric.key)}
                 onchange={(event) => toggle(metric.key, event.currentTarget.checked)}
-                disabled={busy}
+                disabled={busy || (allowed !== null && !allowed.includes(metric.key))}
               />
               {metric.label}
             </label>
@@ -211,7 +238,7 @@
         <input type="checkbox" bind:checked={attribution} disabled={busy} />
         Show “Powered by Slimlytics”
       </label>
-      <button class="primary" type="submit" disabled={loading || busy || (!isBadge && metrics.length === 0)}>
+      <button class="primary" type="submit" disabled={loading || busy || (!isBadge && published.length === 0)}>
         {busy ? 'Creating…' : isBadge ? 'Create badge' : 'Create link'}
       </button>
     </form>
@@ -261,6 +288,7 @@
                 {#if link.hasPassword} · password{/if}
                 {#if link.expiresAt} · expires {new Date(link.expiresAt).toLocaleDateString()}{/if}
                 {#if !link.attribution} · no attribution{/if}
+                {#if link.branding} · {link.branding.active ? `branded as ${link.branding.name}` : 'branding inactive: this site is not in that portfolio'}{/if}
               </span>
             </div>
             <span class="status {link.status}">{statusLabel(link)}</span>

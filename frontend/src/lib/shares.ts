@@ -59,6 +59,8 @@ export interface ShareLink {
   attribution: boolean;
   /** Badges only. */
   precision?: BadgePrecision | null;
+  /** Client branding (#161). Inactive while the site is outside that portfolio. */
+  branding?: { name: string | null; active: boolean } | null;
   status: ShareStatus;
   revokedAt: string | null;
   lastViewedAt: string | null;
@@ -80,8 +82,16 @@ export interface ShareInput {
   attribution: boolean;
   /** Badges only. */
   precision?: BadgePrecision;
+  /** Applies one of the caller's portfolio brands. Not for badges. */
+  portfolioId?: string | null;
 }
 
+export interface SharedBrand {
+  name: string;
+  accentColor: string | null;
+  footer: string;
+  logo: string | null;
+}
 export interface SharedMetric {
   current: number;
   previous: number;
@@ -105,10 +115,18 @@ export type SharedView =
       label: string;
       siteName: string;
       attribution: boolean;
+      brand?: SharedBrand | null;
       metrics: ShareMetric[];
       range: { from: string; to: string; days: number };
       data: SharedData;
     };
+
+/** Neutral until the link says otherwise, so a white-label page never flashes the product name. */
+export function sharedTitle(view: SharedView | null): string {
+  if (!view || view.locked) return 'Shared dashboard';
+  if (view.brand) return `${view.label} · ${view.brand.name}`;
+  return view.attribution ? `${view.label} · Slimlytics` : view.label;
+}
 
 export function shareUrl(origin: string, kind: ShareKind, token: string) {
   return `${origin.replace(/\/+$/, '')}/${kind === 'embed' ? 'embed' : 'share'}/${encodeURIComponent(token)}`;

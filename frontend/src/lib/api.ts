@@ -1,7 +1,8 @@
 import { DEFAULT_RANGE, periodDates, periodDays, type DateRange, type Period } from './app-routes';
 import { trafficQuery, type TrafficView } from './traffic-view';
 import { EMPTY_PORTFOLIO, type Portfolio, type PortfolioGroup } from './portfolio';
-import type { BriefingCadence, BriefingDelivery, BriefingInput, BriefingPreview, BriefingSettings, BriefingSubscription } from './briefings';
+import type { BriefingCadence, BriefingDelivery, BriefingInput, BriefingPreview, BriefingSettings, BriefingSubscription, ClientReportPreview, ClientReportSettings } from './briefings';
+import type { BrandInput, PortfolioBrand } from './branding';
 import type { AlertKind, AlertNotification, AlertRule, AlertRuleInput, AlertRuleList, NotificationList } from './alerts';
 import type { AlertDestination, DestinationInput, DestinationList } from './alertDestinations';
 import type { AgentKey, AgentKeyActivity, AgentKeyCreated, AgentKeyInput } from './agentKeys';
@@ -847,6 +848,15 @@ export class ApiClient {
   createPortfolioGroup(name: string, siteIds: string[]) { return this.request<PortfolioGroup>('/portfolios', { method: 'POST', body: JSON.stringify({ name, siteIds }) }); }
   updatePortfolioGroup(id: string, changes: { name?: string; siteIds?: string[] }) { return this.request<PortfolioGroup>(`/portfolios/${id}`, { method: 'PATCH', body: JSON.stringify(changes) }); }
   deletePortfolioGroup(id: string) { return this.request<void>(`/portfolios/${id}`, { method: 'DELETE' }); }
+  /** White-label branding and client reports for one of the caller's portfolios (#161). */
+  async portfolioBrand(id: string) { return (await this.request<{ brand: PortfolioBrand | null }>(`/portfolios/${encodeURIComponent(id)}/brand`)).brand; }
+  savePortfolioBrand(id: string, input: BrandInput) { return this.request<PortfolioBrand>(`/portfolios/${encodeURIComponent(id)}/brand`, { method: 'PUT', body: JSON.stringify(input) }); }
+  deletePortfolioBrand(id: string) { return this.request<void>(`/portfolios/${encodeURIComponent(id)}/brand`, { method: 'DELETE' }); }
+  savePortfolioLogo(id: string, file: Blob) { return this.request<PortfolioBrand>(`/portfolios/${encodeURIComponent(id)}/brand/logo`, { method: 'PUT', body: file, headers: { 'content-type': file.type } }); }
+  deletePortfolioLogo(id: string) { return this.request<PortfolioBrand>(`/portfolios/${encodeURIComponent(id)}/brand/logo`, { method: 'DELETE' }); }
+  clientReports(id: string) { return this.request<ClientReportSettings>(`/portfolios/${encodeURIComponent(id)}/reports`); }
+  saveClientReport(id: string, cadence: BriefingCadence, input: BriefingInput) { return this.request<BriefingSubscription>(`/portfolios/${encodeURIComponent(id)}/reports/${cadence}`, { method: 'PUT', body: JSON.stringify(input) }); }
+  previewClientReport(id: string, cadence: BriefingCadence) { return this.request<ClientReportPreview>(`/portfolios/${encodeURIComponent(id)}/reports/${cadence}/preview`); }
   /** `traffic` widens the counts beyond people; only the overview, summaries, and dimension reports accept it. */
   async overview(id: string, range: DateRange = DEFAULT_RANGE, traffic: TrafficView = 'human'): Promise<Overview> {
     const wire = await this.request<WireOverview>(`/sites/${id}/overview?${dateQuery(range.period, this.zone(id))}&compare=${range.compare}${trafficQuery(traffic)}`, {}, () => ({

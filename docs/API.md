@@ -83,11 +83,13 @@ Owners and admins publish revocable public stats pages, client links and embedde
 
 Each user organizes the All sites view for themselves; pins and groups are never visible to other members of a site. See [PORTFOLIO.md](PORTFOLIO.md) for dashboard usage.
 
-- `GET /api/portfolio` — `{ "favorites": ["siteId"], "groups": [{ "id", "name", "siteIds": [] }] }`
+- `GET /api/portfolio` — `{ "favorites": ["siteId"], "groups": [{ "id", "name", "siteIds": [], "brand": { "displayName", "template" } | null }] }`
 - `PUT /api/sites/{siteId}/favorite` / `DELETE /api/sites/{siteId}/favorite` — pin or unpin (`204`, idempotent; any role, including viewers)
 - `POST /api/portfolios` — `{ "name": "Clients", "siteIds": [] }` → `201` with the group
 - `PATCH /api/portfolios/{groupId}` — `{ "name"?, "siteIds"? }`; `siteIds` replaces the membership
 - `DELETE /api/portfolios/{groupId}` → `204`; the sites themselves are untouched
+- `GET|PUT|DELETE /api/portfolios/{groupId}/brand`, `PUT|DELETE /api/portfolios/{groupId}/brand/logo` — white-label branding; share links take its `portfolioId`. See [WHITE_LABEL.md](WHITE_LABEL.md)
+- `GET /api/portfolios/{groupId}/reports`, `PUT /api/portfolios/{groupId}/reports/{daily|weekly}`, `GET …/{daily|weekly}/preview` — branded email reports to your own address (session only)
 - `GET /api/portfolio/attention?days=7|14|28&sort=priority|opportunity` — ranked findings (tracking outages, unusual traffic, new referrals, declining organic pages, device conversion drops, AI referral changes) across the caller's sites, each with evidence, a recommendation and a deep link, plus `partial` sites that could not be fully checked. See [ATTENTION.md](ATTENTION.md).
 - `GET /api/portfolio/intelligence/{tool}?days=7|14|28&limit=1..50&siteIds=id,id` — compact, bounded answers for `portfolio_overview`, `portfolio_attention`, `seo_opportunities`, `content_decay`, `traffic_changes`, `conversion_opportunities`, `tracking_health`, `ai_visibility` and `weekly_briefing`, with coverage, evidence links and the caller's alert summary. The same tools are offered over MCP and `slimlytics portfolio`. Requires `analytics:read`. See [PORTFOLIO_INTELLIGENCE.md](PORTFOLIO_INTELLIGENCE.md).
 

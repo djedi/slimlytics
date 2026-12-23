@@ -1,7 +1,9 @@
 <script lang="ts">
-  // Shareable milestone image / printable PDF builder. Entirely client-side: it never calls
-  // the API or publishes anything; the owner previews, then downloads or prints.
+  // Shareable milestone image / printable PDF builder. Entirely client-side: it never publishes
+  // or uploads anything; the owner previews, then downloads or prints. The only request it makes
+  // is for the chosen client branding (#161).
   import type { Overview, Site } from '../api.ts';
+  import { allowedMetrics, type BrandChoice, type PortfolioBrand } from '../branding.ts';
   import {
     IMAGE_HEIGHT,
     IMAGE_WIDTH,
@@ -15,10 +17,13 @@
     type MilestoneStat
   } from '../milestone-report.ts';
 
-  let { site, overview, period }: {
-    site: Pick<Site, 'name' | 'domain'>;
+  let { site, overview, period, brands = [], loadBrand }: {
+    site: Pick<Site, 'name' | 'domain'> & { id?: string };
     overview: Overview;
     period?: ReportPeriod;
+    /** Branded portfolios that contain this site. */
+    brands?: BrandChoice[];
+    loadBrand?: (portfolioId: string) => Promise<PortfolioBrand | null>;
   } = $props();
 
   let open = $state(false);
@@ -30,10 +35,42 @@
   let attribution = $state(true);
   let link = $state('');
   let notice = $state('');
+  let brandId = $state('');
+  let brand = $state<PortfolioBrand | null>(null);
+  let brandError = $state('');
+  let brandRequest = 0;
+  // Re-read from the current list: a site that leaves the portfolio loses the branding.
+  const choice = $derived(brands.find((b) => b.id === brandId));
+  const allowed = $derived<string[] | null>(choice ? allowedMetrics(brand?.template ?? choice.template) : null);
+
+  // Refresh when portfolio metadata changes, not on every parent rerender.
+  const selection = $derived(choice && JSON.stringify([choice.id, choice.template, choice.displayName]));
+  $effect(() => {
+    void chooseBrand(selection ? brandId : '');
+  });
+
+  async function chooseBrand(id: string) {
+    brand = null;
+    brandError = '';
+    const request = ++brandRequest;
+    if (!id) return;
+    try {
+      const loaded = await loadBrand?.(id);
+      if (request !== brandRequest) return;
+      if (!loaded) throw new Error('That branding is no longer set up.');
+      brand = loaded;
+    } catch (err) {
+      if (request === brandRequest) brandError = err instanceof Error ? err.message : 'Could not load the branding.';
+    }
+  }
 
   const built = $derived.by((): { report: MilestoneReport | null; error: string } => {
+    // Never fall back to an unbranded export after a client was chosen.
+    if (brandId && !choice) return { report: null, error: 'That branding no longer applies to this site. Choose another.' };
+    if (brandId && !brand) return { report: null, error: brandError };
     try {
-      return { report: buildMilestoneReport(site, overview, { stats, title, showSiteName, showDomain, branding, attribution, link }, period), error: '' };
+      const applied = brand && choice ? { ...brand, siteIds: choice.siteIds } : undefined;
+      return { report: buildMilestoneReport(site, overview, { stats, title, showSiteName, showDomain, branding, attribution, link, brand: applied }, period), error: '' };
     } catch (err) {
       return { report: null, error: (err as Error).message };
     }
@@ -116,10 +153,19 @@
     <p class="muted">Nothing is published or uploaded. Review the preview, then download or print it yourself.</p>
     <div class="milestone-grid">
       <form class="milestone-options" onsubmit={(e) => e.preventDefault()}>
+        {#if brands.length}
+          <label>Client branding
+            <select bind:value={brandId}>
+              <option value="">None</option>
+              {#each brands as option (option.id)}<option value={option.id}>{option.displayName} ({option.portfolioName})</option>{/each}
+            </select>
+          </label>
+        {/if}
         <fieldset>
           <legend>Stats to include</legend>
           {#each MILESTONE_STATS as stat (stat.key)}
-            <label><input type="checkbox" checked={stats.includes(stat.key)} onchange={(e) => toggle(stat.key, e.currentTarget.checked)} />{stat.label}</label>
+            {@const blocked = allowed !== null && !allowed.includes(stat.key)}
+            <label><input type="checkbox" disabled={blocked} checked={!blocked && stats.includes(stat.key)} onchange={(e) => toggle(stat.key, e.currentTarget.checked)} />{stat.label}</label>
           {/each}
         </fieldset>
         <label>Headline <input type="text" maxlength="200" bind:value={title} placeholder="Milestone report" /></label>
@@ -128,16 +174,22 @@
           <label><input type="checkbox" bind:checked={showSiteName} />Show site name</label>
           <label><input type="checkbox" bind:checked={showDomain} />Show domain</label>
         </fieldset>
-        <label>Branding (optional) <input type="text" maxlength="200" bind:value={branding} placeholder="Your company" /></label>
+        {#if !brandId}
+          <label>Branding (optional) <input type="text" maxlength="200" bind:value={branding} placeholder="Your company" /></label>
+        {/if}
         <label>Link (optional) <input type="url" bind:value={link} placeholder="https://" aria-describedby="milestone-link-hint" /></label>
         <small id="milestone-link-hint" class="muted">
           {linkRejected ? 'Link omitted: use HTTP(S), up to 80 characters.' : 'Queries and fragments are removed. Check the path for private tokens.'}
         </small>
-        <label><input type="checkbox" bind:checked={attribution} />Show “Made with Slimlytics”</label>
+        {#if !brand || brand.attribution}
+          <label><input type="checkbox" bind:checked={attribution} />Show “Made with Slimlytics”</label>
+        {/if}
       </form>
       <div class="milestone-preview">
         {#if built.error}
           <p role="alert">{built.error}</p>
+        {:else if !built.report}
+          <p class="muted">Loading branding…</p>
         {:else}
           <!-- Every interpolated value is XML-escaped in renderMilestoneSvg. -->
           <div class="milestone-image">{@html svg}</div>

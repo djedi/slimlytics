@@ -1050,7 +1050,8 @@ async fn weekly_briefing(
 ) -> Result<Answer, ApiError> {
     use crate::briefings::{self as b, Cadence};
     let timezone: Option<String> = sqlx::query_scalar(
-        "SELECT timezone FROM briefing_subscriptions WHERE user_id=$1 AND cadence='weekly'",
+        "SELECT timezone FROM briefing_subscriptions
+         WHERE user_id=$1 AND cadence='weekly' AND portfolio_id IS NULL",
     )
     .bind(user)
     .fetch_optional(&state.pool)

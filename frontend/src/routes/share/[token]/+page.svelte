@@ -6,7 +6,6 @@
 </script>
 
 <svelte:head>
-  <title>Shared dashboard · Slimlytics</title>
   <!-- The token is in the URL: never leak it through Referer, and never index client links. -->
   <meta name="referrer" content="no-referrer" />
   <meta name="robots" content="noindex" />

@@ -20,6 +20,9 @@ Use the pencil to rename a group or change its sites, and the bin to delete it (
 affected). **Ungrouped** lists sites that are in no group. Your last choice is remembered in
 this browser; if that group is deleted elsewhere the view falls back to All sites.
 
+With a group selected, **Client branding** sets up white-label links, PDFs and email reports for
+it. See [WHITE_LABEL.md](WHITE_LABEL.md).
+
 ## Compare sites (table view)
 
 Use the **Cards / Table** switch in the Sites toolbar. The choice is remembered in this browser.

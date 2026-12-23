@@ -6,6 +6,7 @@
 // keys and the domain never reach the output unless the owner opts into showing the domain.
 
 import type { Overview, Site } from './api.ts';
+import { allowedMetrics, safeAccent, safeLogo, type PortfolioBrand } from './branding.ts';
 import { TRAFFIC_VIEWS, type TrafficView } from './traffic-view.ts';
 import { duration, formatRate } from './ui.ts';
 
@@ -25,6 +26,8 @@ export const MILESTONE_STATS: { key: MilestoneStat; label: string }[] = [
 export const SMALL_SAMPLE_VISITORS = 100;
 const TITLE_MAX = 80;
 const BRANDING_MAX = 40;
+const BRAND_NAME_MAX = 60;
+const BRAND_FOOTER_MAX = 160;
 
 export interface MilestoneOptions {
   stats: MilestoneStat[];
@@ -34,6 +37,8 @@ export interface MilestoneOptions {
   branding?: string;
   attribution: boolean;
   link?: string;
+  /** Client branding (#161) with the sites it may be used for; replaces `branding`. */
+  brand?: PortfolioBrand & { siteIds: string[] };
 }
 
 export interface MilestoneReport {
@@ -46,6 +51,10 @@ export interface MilestoneReport {
   branding: string | null;
   attribution: string | null;
   link: string | null;
+  footer: string | null;
+  accent: string | null;
+  /** A validated PNG/JPEG `data:` URL. */
+  logo: string | null;
 }
 
 export function truncate(text: string, max: number): string {
@@ -96,12 +105,17 @@ function statValue(key: MilestoneStat, o: Overview): string {
 }
 
 export function buildMilestoneReport(
-  site: Pick<Site, 'name' | 'domain'>,
+  site: Pick<Site, 'name' | 'domain'> & { id?: string },
   overview: Overview,
   options: MilestoneOptions,
   period?: ReportPeriod
 ): MilestoneReport {
-  const chosen = MILESTONE_STATS.filter((s) => options.stats.includes(s.key));
+  const { brand } = options;
+  if (brand && !(site.id && brand.siteIds.includes(site.id))) {
+    throw new Error('That client’s portfolio does not include this site.');
+  }
+  const allowed: string[] | null = brand ? allowedMetrics(brand.template) : null;
+  const chosen = MILESTONE_STATS.filter((s) => options.stats.includes(s.key) && (!allowed || allowed.includes(s.key)));
   if (!chosen.length) throw new Error('Choose at least one stat to include.');
   const label = [options.showSiteName ? site.name : '', options.showDomain ? site.domain : '']
     .filter(Boolean)
@@ -113,7 +127,9 @@ export function buildMilestoneReport(
   if (overview.visitors < SMALL_SAMPLE_VISITORS) {
     caveats.unshift(`Small sample: fewer than ${SMALL_SAMPLE_VISITORS} visitors, so rates can swing widely.`);
   }
-  const branding = options.branding?.trim() ? truncate(options.branding, BRANDING_MAX) : null;
+  const branding = brand
+    ? truncate(brand.displayName, BRAND_NAME_MAX)
+    : options.branding?.trim() ? truncate(options.branding, BRANDING_MAX) : null;
   return {
     title: truncate(options.title?.trim() || 'Milestone report', TITLE_MAX),
     siteLabel: truncate(label || 'A website', TITLE_MAX),
@@ -122,8 +138,11 @@ export function buildMilestoneReport(
     stats: chosen.map((s) => ({ ...s, value: statValue(s.key, overview) })),
     caveats,
     branding,
-    attribution: options.attribution ? 'Made with Slimlytics' : null,
-    link: safeReportLink(options.link)
+    attribution: options.attribution && (!brand || brand.attribution) ? 'Made with Slimlytics' : null,
+    link: safeReportLink(options.link),
+    footer: brand?.footer.trim() ? truncate(brand.footer, BRAND_FOOTER_MAX) : null,
+    accent: safeAccent(brand?.accentColor),
+    logo: safeLogo(brand?.logo)
   };
 }
 
@@ -139,7 +158,7 @@ export function reportSummary(r: MilestoneReport): string {
   return [
     `${r.title} for ${r.siteLabel}, ${dateRangeText(r)}.`,
     ...r.stats.map((s) => `${s.label}: ${s.value}.`),
-    ...r.caveats, r.branding, r.attribution, r.link
+    ...r.caveats, r.branding, ...(r.footer ? [r.footer] : []), r.attribution, r.link
   ].join(' ');
 }
 
@@ -167,20 +186,30 @@ export function renderMilestoneSvg(r: MilestoneReport): string {
         `<text x="${x}" y="${statsY + 40}" font-size="26" fill="#d6dbe4">${esc(s.label)}</text></g>`;
     })
     .join('');
-  const footer = [r.branding, r.attribution].filter(Boolean).join(' · ');
+  // The printable page has room for the whole footer; the card keeps a readable part of it.
+  const footer = [r.branding, r.footer && truncate(r.footer, 50), r.attribution].filter(Boolean).join(' · ');
+  // The accent only colors the edge bar, so any client color keeps the text readable.
+  const accent = r.accent ?? '#4fd1c5';
+  const textAccent = r.accent ? '#d6dbe4' : '#4fd1c5';
+  const footerWidth = r.logo ? 850 : 1072;
   return (
     `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}" role="img" aria-labelledby="mr-title mr-desc" font-family="system-ui, -apple-system, Segoe UI, sans-serif">` +
     `<title id="mr-title">${esc(`${r.title} — ${r.siteLabel}`)}</title>` +
     `<desc id="mr-desc">${esc(reportSummary(r))}</desc>` +
     `<rect width="${W}" height="${H}" fill="#14213d"/>` +
-    `<rect x="0" y="0" width="12" height="${H}" fill="#4fd1c5"/>` +
+    `<rect x="0" y="0" width="12" height="${H}" fill="${accent}"/>` +
     `<text x="64" y="60" font-size="26" fill="#d6dbe4"${fit(r.siteLabel, 26, 714)}>${esc(r.siteLabel)}</text>` +
-    `<text x="1136" y="60" text-anchor="end" font-size="23" fill="#4fd1c5">${esc(dateRangeText(r))}</text>` +
+    `<text x="1136" y="60" text-anchor="end" font-size="23" fill="${textAccent}">${esc(dateRangeText(r))}</text>` +
     `<text x="64" y="150" font-size="52" font-weight="700" fill="#ffffff">${titleText}</text>` +
     stats +
     r.caveats.map((text, i) => `<text x="64" y="${438 + i * 32}" font-size="20" fill="#d6dbe4">${esc(text)}</text>`).join('') +
-    (footer ? `<text x="64" y="544" font-size="22" fill="#ffffff"${fit(footer, 22, 1072)}>${esc(footer)}</text>` : '') +
-    (r.link ? `<text x="64" y="582" font-size="22" fill="#4fd1c5"${fit(r.link, 22, 1072)}>${esc(r.link)}</text>` : '') +
+    (footer ? `<text x="64" y="544" font-size="22" fill="#ffffff"${fit(footer, 22, footerWidth)}>${esc(footer)}</text>` : '') +
+    (r.link ? `<text x="64" y="582" font-size="22" fill="${textAccent}"${fit(r.link, 22, footerWidth)}>${esc(r.link)}</text>` : '') +
+    // A white plate keeps dark or transparent logos visible on the dark card.
+    (r.logo
+      ? `<rect x="936" y="506" width="200" height="92" rx="10" fill="#ffffff"/>` +
+        `<image x="948" y="516" width="176" height="72" preserveAspectRatio="xMidYMid meet" href="${esc(r.logo)}"/>`
+      : '') +
     `</svg>`
   );
 }
@@ -189,7 +218,8 @@ export function renderMilestoneSvg(r: MilestoneReport): string {
 export function renderPrintableHtml(r: MilestoneReport): string {
   const rows = r.stats.map((s) => `<tr><th scope="row">${esc(s.label)}</th><td>${esc(s.value)}</td></tr>`).join('');
   const link = r.link ? `<p><a href="${esc(r.link)}">${esc(r.link)}</a></p>` : '';
-  const foot = [r.branding, r.attribution].filter(Boolean).map((t) => esc(t!)).join(' · ');
+  const logo = r.logo ? `<img class="logo" src="${esc(r.logo)}" alt="${esc(r.branding ?? '')}">\n` : '';
+  const foot = [r.branding, r.footer, r.attribution].filter(Boolean).map((t) => esc(t!)).join(' · ');
   return `<!doctype html><html lang="en"><head><meta charset="utf-8"><title>${esc(r.title)}</title>
 <style>
 @page { size: A4; margin: 18mm; }
@@ -201,8 +231,9 @@ th, td { border-bottom: 1px solid #ccc; padding: 8px; text-align: left; }
 td { font-weight: 700; font-variant-numeric: tabular-nums; }
 .caveats { color: #333; font-size: 12px; }
 svg { max-width: 100%; height: auto; }
-</style></head><body>
-<h1>${esc(r.title)}</h1>
+.logo { display: block; max-width: 200px; max-height: 64px; margin: 0 0 12px; }
+${r.accent ? `h1 { border-bottom: 4px solid ${r.accent}; padding-bottom: 8px; }\n` : ''}</style></head><body>
+${logo}<h1>${esc(r.title)}</h1>
 <p class="meta">${esc(r.siteLabel)} · ${esc(dateRangeText(r))}</p>
 ${renderMilestoneSvg(r)}
 <table><caption class="meta">Selected stats</caption><tbody>${rows}</tbody></table>

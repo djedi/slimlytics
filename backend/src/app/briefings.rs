@@ -1,10 +1,13 @@
 //! Opt-in daily briefings and weekly email reports (#145): the caller's settings, preview,
 //! delivery history and retry, the public one-click unsubscribe, and the two workers that queue
 //! and send emails. Content is built only from sites the recipient is a member of at the time.
+use super::branding_routes::{fetch_brand, require_group, Brand};
 use super::*;
 use crate::alerts::{retry_delay, DeliverySummary, MAX_ATTEMPTS};
+use crate::branding::{compose_client, LOGO_CID};
 use crate::briefings::{
-    self as b, Briefing, Cadence, Mailer, OutgoingEmail, Record, SeoItem, SiteDigest, Summarizer,
+    self as b, Briefing, Cadence, InlineImage, Mailer, OutgoingEmail, Record, SeoItem, SiteDigest,
+    Summarizer,
 };
 use chrono::Weekday;
 use chrono_tz::Tz;
@@ -24,6 +27,16 @@ pub(super) fn routes() -> Router<AppState> {
             post(retry),
         )
         .route("/api/briefings/unsubscribe", post(unsubscribe))
+        // White-label reports on one portfolio (#161): same schedule, outbox and unsubscribe.
+        .route("/api/portfolios/{group_id}/reports", get(list_client))
+        .route(
+            "/api/portfolios/{group_id}/reports/{cadence}",
+            put(save_client),
+        )
+        .route(
+            "/api/portfolios/{group_id}/reports/{cadence}/preview",
+            get(preview_client),
+        )
 }
 
 #[derive(Deserialize)]
@@ -208,6 +221,7 @@ async fn verify_email(
         text: format!("Verification code: {code} (valid for 15 minutes). If you did not request email reports, ignore this message. Do not share this code."),
         unsubscribe_url: String::new(),
         message_id: format!("{}@slimlytics", Uuid::new_v4()),
+        ..Default::default()
     }).await.map_err(|_| ApiError::Internal)?;
     Ok(Json(json!({"verified": false})))
 }
@@ -219,15 +233,7 @@ async fn list(State(state): State<AppState>, caller: Caller) -> Result<Json<Valu
         .bind(user)
         .fetch_one(&state.pool)
         .await?;
-    let rows: Vec<SubscriptionRow> =
-        sqlx::query_as(&format!("{SUBSCRIPTION_SELECT} WHERE user_id=$1"))
-            .bind(user)
-            .fetch_all(&state.pool)
-            .await?;
-    let subscriptions: Vec<Value> = [Cadence::Daily, Cadence::Weekly]
-        .into_iter()
-        .map(|c| subscription_json(c, rows.iter().find(|r| r.1 == c.as_str())))
-        .collect();
+    let subscriptions = both_cadences(&state.pool, user, None).await?;
     type DeliveryRow = (
         Uuid,
         String,
@@ -239,10 +245,11 @@ async fn list(State(state): State<AppState>, caller: Caller) -> Result<Json<Valu
         DateTime<Utc>,
         Option<DateTime<Utc>>,
         DateTime<Utc>,
+        Option<String>,
     );
     let deliveries: Vec<DeliveryRow> = sqlx::query_as(
         "SELECT d.id,s.cadence,d.subject,d.status,d.attempts,d.last_error,d.ai_summary,
-           d.created_at,d.delivered_at,d.next_attempt_at
+           d.created_at,d.delivered_at,d.next_attempt_at,d.brand_name
          FROM briefing_deliveries d JOIN briefing_subscriptions s ON s.id=d.subscription_id
          WHERE d.user_id=$1 ORDER BY d.created_at DESC,d.id LIMIT 20",
     )
@@ -272,13 +279,135 @@ fn delivery_json(
         DateTime<Utc>,
         Option<DateTime<Utc>>,
         DateTime<Utc>,
+        Option<String>,
     ),
 ) -> Value {
     json!({
         "id": d.0, "cadence": d.1, "subject": d.2, "status": d.3, "attempts": d.4,
         "lastError": d.5, "aiSummary": d.6, "createdAt": d.7, "deliveredAt": d.8,
-        "nextAttemptAt": d.9,
+        "nextAttemptAt": d.9, "brandName": d.10,
     })
+}
+
+/// Both cadences for the account's own reports, or for one portfolio's client reports.
+async fn both_cadences(
+    pool: &PgPool,
+    user: Uuid,
+    portfolio: Option<Uuid>,
+) -> Result<Vec<Value>, ApiError> {
+    let rows: Vec<SubscriptionRow> = sqlx::query_as(&format!(
+        "{SUBSCRIPTION_SELECT} WHERE user_id=$1 AND portfolio_id IS NOT DISTINCT FROM $2"
+    ))
+    .bind(user)
+    .bind(portfolio)
+    .fetch_all(pool)
+    .await?;
+    Ok([Cadence::Daily, Cadence::Weekly]
+        .into_iter()
+        .map(|c| subscription_json(c, rows.iter().find(|r| r.1 == c.as_str())))
+        .collect())
+}
+
+/// The caller's own branding; another user's portfolio looks like a missing one.
+async fn client_brand(pool: &PgPool, user: Uuid, group: Uuid) -> Result<Brand, ApiError> {
+    require_group(pool, user, group).await?;
+    fetch_brand(pool, user, group)
+        .await?
+        .ok_or_else(|| ApiError::BadRequest("set up this portfolio's branding first".into()))
+}
+
+async fn portfolio_site_ids(pool: &PgPool, user: Uuid, group: Uuid) -> Result<Vec<Uuid>, ApiError> {
+    Ok(sqlx::query_scalar(
+        "SELECT site_id FROM portfolio_sites WHERE portfolio_id=$1 AND user_id=$2",
+    )
+    .bind(group)
+    .bind(user)
+    .fetch_all(pool)
+    .await?)
+}
+
+async fn list_client(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path(group): Path<Uuid>,
+) -> Result<Json<Value>, ApiError> {
+    session_only(&caller)?;
+    let user = caller.user_id;
+    require_group(&state.pool, user, group).await?;
+    let email: String = sqlx::query_scalar("SELECT email FROM users WHERE id=$1")
+        .bind(user)
+        .fetch_one(&state.pool)
+        .await?;
+    Ok(Json(json!({
+        "email": email,
+        "emailVerified": verified_email(&state.pool, user, &email).await?,
+        "emailAvailable": state.briefing_email.is_some(),
+        "subscriptions": both_cadences(&state.pool, user, Some(group)).await?,
+    })))
+}
+
+async fn save_client(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((group, cadence)): Path<(Uuid, String)>,
+    Json(input): Json<SubscriptionInput>,
+) -> Result<Json<Value>, ApiError> {
+    session_only(&caller)?;
+    client_brand(&state.pool, caller.user_id, group).await?;
+    if input.ai_summary == Some(true) {
+        return Err(ApiError::BadRequest(
+            "client reports do not include AI summaries".into(),
+        ));
+    }
+    save_subscription(&state, caller.user_id, &cadence, Some(group), input).await
+}
+
+async fn preview_client(
+    State(state): State<AppState>,
+    caller: Caller,
+    Path((group, cadence)): Path<(Uuid, String)>,
+) -> Result<Json<Value>, ApiError> {
+    session_only(&caller)?;
+    let user = caller.user_id;
+    let cadence = parse_cadence(&cadence)?;
+    let brand = client_brand(&state.pool, user, group).await?;
+    let timezone: Option<String> = sqlx::query_scalar(
+        "SELECT timezone FROM briefing_subscriptions
+         WHERE user_id=$1 AND cadence=$2 AND portfolio_id=$3",
+    )
+    .bind(user)
+    .bind(cadence.as_str())
+    .bind(group)
+    .fetch_optional(&state.pool)
+    .await?;
+    let sites = portfolio_site_ids(&state.pool, user, group).await?;
+    let briefing = scoped_briefing(
+        &state.pool,
+        user,
+        cadence,
+        timezone.as_deref().unwrap_or("UTC"),
+        Utc::now(),
+        None,
+        Some(&sites),
+    )
+    .await?;
+    let content = compose_client(
+        &briefing,
+        &brand.email(),
+        &format!("{}/unsubscribe?token=preview", state.public_url),
+    );
+    // A browser cannot resolve the email's inline attachment, so the preview embeds the logo.
+    let html = match brand.logo_url() {
+        Some(url) => content.html.replace(&format!("cid:{LOGO_CID}"), &url),
+        None => content.html,
+    };
+    Ok(Json(json!({
+        "cadence": cadence.as_str(),
+        "period": {"from": briefing.from, "to": briefing.to, "timezone": briefing.timezone},
+        "subject": content.subject,
+        "text": content.text,
+        "html": html,
+    })))
 }
 
 async fn save(
@@ -288,8 +417,18 @@ async fn save(
     Json(input): Json<SubscriptionInput>,
 ) -> Result<Json<Value>, ApiError> {
     session_only(&caller)?;
-    let cadence = parse_cadence(&cadence)?;
-    let user = caller.user_id;
+    save_subscription(&state, caller.user_id, &cadence, None, input).await
+}
+
+/// Saves the account's own report or, with `portfolio`, a branded report on that portfolio.
+async fn save_subscription(
+    state: &AppState,
+    user: Uuid,
+    cadence: &str,
+    portfolio: Option<Uuid>,
+    input: SubscriptionInput,
+) -> Result<Json<Value>, ApiError> {
+    let cadence = parse_cadence(cadence)?;
     let mut tx = state.pool.begin().await?;
     // First saves have no subscription row to lock. Serialize on the owner before
     // reading defaults so concurrent partial updates see the prior commit.
@@ -298,10 +437,12 @@ async fn save(
         .fetch_one(&mut *tx)
         .await?;
     let existing: Option<SubscriptionRow> = sqlx::query_as(&format!(
-        "{SUBSCRIPTION_SELECT} WHERE user_id=$1 AND cadence=$2 FOR UPDATE"
+        "{SUBSCRIPTION_SELECT} WHERE user_id=$1 AND cadence=$2
+           AND portfolio_id IS NOT DISTINCT FROM $3 FOR UPDATE"
     ))
     .bind(user)
     .bind(cadence.as_str())
+    .bind(portfolio)
     .fetch_optional(&mut *tx)
     .await?;
     let e = existing.as_ref();
@@ -356,9 +497,9 @@ async fn save(
     });
     let row: SubscriptionRow = sqlx::query_as(
         "INSERT INTO briefing_subscriptions(user_id,cadence,enabled,timezone,send_hour,weekday,
-           ai_summary,next_run_at)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8)
-         ON CONFLICT (user_id,cadence) DO UPDATE SET enabled=EXCLUDED.enabled,
+           ai_summary,next_run_at,portfolio_id)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9)
+         ON CONFLICT (user_id,cadence,portfolio_id) DO UPDATE SET enabled=EXCLUDED.enabled,
            timezone=EXCLUDED.timezone,send_hour=EXCLUDED.send_hour,weekday=EXCLUDED.weekday,
            ai_summary=EXCLUDED.ai_summary,next_run_at=EXCLUDED.next_run_at,updated_at=now(),
            coverage_started_at=CASE WHEN EXCLUDED.enabled AND NOT briefing_subscriptions.enabled
@@ -373,8 +514,11 @@ async fn save(
     .bind(weekday)
     .bind(ai_summary)
     .bind(next)
+    .bind(portfolio)
     .fetch_one(&mut *tx)
-    .await?;
+    .await
+    // The branding may be removed while this saves.
+    .map_err(super::portfolio_routes::membership_error)?;
     if !enabled {
         cancel_outstanding(&mut tx, row.0, "Briefing turned off").await?;
     }
@@ -388,7 +532,8 @@ async fn cancel_outstanding(
     reason: &str,
 ) -> Result<(), ApiError> {
     sqlx::query(
-        "UPDATE briefing_deliveries SET status='cancelled',body='',locked_until=NULL,last_error=$2
+        "UPDATE briefing_deliveries SET status='cancelled',body='',body_html=NULL,logo=NULL,
+           logo_type=NULL,locked_until=NULL,last_error=$2
          WHERE subscription_id=$1 AND status IN ('pending','delivering','failed')",
     )
     .bind(subscription)
@@ -406,19 +551,21 @@ async fn preview(
     session_only(&caller)?;
     let cadence = parse_cadence(&cadence)?;
     let saved: Option<(String, bool)> = sqlx::query_as(
-        "SELECT timezone,ai_summary FROM briefing_subscriptions WHERE user_id=$1 AND cadence=$2",
+        "SELECT timezone,ai_summary FROM briefing_subscriptions
+         WHERE user_id=$1 AND cadence=$2 AND portfolio_id IS NULL",
     )
     .bind(caller.user_id)
     .bind(cadence.as_str())
     .fetch_optional(&state.pool)
     .await?;
     let (timezone, ai_summary) = saved.unwrap_or_else(|| ("UTC".into(), false));
-    let briefing = build_briefing(
+    let briefing = scoped_briefing(
         &state.pool,
         caller.user_id,
         cadence,
         &timezone,
         Utc::now(),
+        None,
         None,
     )
     .await?;
@@ -524,17 +671,7 @@ fn excludes_unfinished_site_days() {
     }
 }
 
-async fn build_briefing(
-    pool: &PgPool,
-    user: Uuid,
-    cadence: Cadence,
-    timezone: &str,
-    now: DateTime<Utc>,
-    coverage_start: Option<NaiveDate>,
-) -> Result<Briefing, ApiError> {
-    scoped_briefing(pool, user, cadence, timezone, now, coverage_start, None).await
-}
-
+/// `only` narrows the briefing to those sites; the user's memberships always apply as well.
 pub(super) async fn scoped_briefing(
     pool: &PgPool,
     user: Uuid,
@@ -720,7 +857,17 @@ pub(super) async fn scoped_briefing(
     })
 }
 
-type ClaimedSubscription = (Uuid, Uuid, String, String, i16, i16, bool, DateTime<Utc>);
+type ClaimedSubscription = (
+    Uuid,
+    Uuid,
+    String,
+    String,
+    i16,
+    i16,
+    bool,
+    DateTime<Utc>,
+    Option<Uuid>,
+);
 
 /// Queues one email per due subscription and period. Each subscription is claimed with a short
 /// lease before rendering, and the (subscription, period) key is unique, so overlapping workers,
@@ -747,16 +894,30 @@ pub async fn enqueue_briefings(
         let claimed: Option<ClaimedSubscription> = sqlx::query_as(
             "UPDATE briefing_subscriptions SET next_run_at=GREATEST(now(),$2::timestamptz)+interval '15 minutes'
              WHERE id=$1 AND enabled AND next_run_at<=$2
-             RETURNING id,user_id,cadence,timezone,send_hour,weekday,ai_summary,updated_at",
+             RETURNING id,user_id,cadence,timezone,send_hour,weekday,ai_summary,updated_at,
+               portfolio_id",
         )
         .bind(id)
         .bind(now)
         .fetch_optional(pool)
         .await?;
-        let Some((id, user, cadence, timezone, hour, weekday, ai_summary, version)) = claimed
+        let Some((id, user, cadence, timezone, hour, weekday, ai_summary, version, portfolio)) =
+            claimed
         else {
             continue;
         };
+        // A client report covers only its portfolio's current sites, in that client's branding.
+        let (brand, portfolio_sites) = match portfolio {
+            Some(group) => match fetch_brand(pool, user, group).await? {
+                Some(brand) => (
+                    Some(brand),
+                    Some(portfolio_site_ids(pool, user, group).await?),
+                ),
+                None => continue,
+            },
+            None => (None, None),
+        };
+        let site_filter = portfolio_sites.as_deref();
         let Some(cadence) = Cadence::parse(&cadence) else {
             continue;
         };
@@ -779,14 +940,23 @@ pub async fn enqueue_briefings(
         } else {
             None
         };
-        let briefing =
-            match build_briefing(pool, user, cadence, &timezone, now, coverage_start).await {
-                Ok(briefing) => briefing,
-                Err(error) => {
-                    tracing::error!(%error, "briefing could not be built");
-                    continue;
-                }
-            };
+        let briefing = match scoped_briefing(
+            pool,
+            user,
+            cadence,
+            &timezone,
+            now,
+            coverage_start,
+            site_filter,
+        )
+        .await
+        {
+            Ok(briefing) => briefing,
+            Err(error) => {
+                tracing::error!(%error, "briefing could not be built");
+                continue;
+            }
+        };
         // A cross-zone DST jump can complete two dates between consecutive runs.
         // Only bridge a one-day gap in this opt-in; never backfill a new subscription.
         let mut reports = Vec::with_capacity(2);
@@ -807,7 +977,16 @@ pub async fn enqueue_briefings(
             .await?;
             if bridge {
                 reports.push(
-                    build_briefing(pool, user, cadence, &timezone, now, Some(missing)).await?,
+                    scoped_briefing(
+                        pool,
+                        user,
+                        cadence,
+                        &timezone,
+                        now,
+                        Some(missing),
+                        site_filter,
+                    )
+                    .await?,
                 );
             }
         }
@@ -823,11 +1002,11 @@ pub async fn enqueue_briefings(
         .await?;
             if !exists && !briefing.sites.is_empty() {
                 let sites: Vec<_> = briefing.sites.iter().map(|s| s.site_id).collect();
-                let authorized: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM briefing_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.enabled AND s.updated_at=$2 AND u.disabled_at IS NULL AND $3::uuid[] <@ ARRAY(SELECT site_id FROM site_memberships WHERE user_id=s.user_id))").bind(id).bind(version).bind(&sites).fetch_one(pool).await?;
+                let authorized: bool = sqlx::query_scalar("SELECT EXISTS(SELECT FROM briefing_subscriptions s JOIN users u ON u.id=s.user_id WHERE s.id=$1 AND s.enabled AND s.updated_at=$2 AND u.disabled_at IS NULL AND $3::uuid[] <@ ARRAY(SELECT site_id FROM site_memberships WHERE user_id=s.user_id) AND (s.portfolio_id IS NULL OR $3::uuid[] <@ ARRAY(SELECT site_id FROM portfolio_sites WHERE portfolio_id=s.portfolio_id)))").bind(id).bind(version).bind(&sites).fetch_one(pool).await?;
                 if !authorized {
                     continue 'due;
                 }
-                let summary = if ai_summary && state.briefing_ai {
+                let summary = if ai_summary && state.briefing_ai && brand.is_none() {
                     // Aggregates only; on any failure the email stays deterministic.
                     match summarizer.summarize(&b::ai_input(&briefing)).await {
                         Ok(text) => Some(text),
@@ -840,24 +1019,40 @@ pub async fn enqueue_briefings(
                     None
                 };
                 let token = b::unsubscribe_token(&state.identity_secret, id);
-                let content = b::compose(
-                    &briefing,
-                    summary.as_deref(),
-                    &state.public_url,
-                    &format!("{}/unsubscribe?token={token}", state.public_url),
-                );
+                let unsubscribe = format!("{}/unsubscribe?token={token}", state.public_url);
+                let (subject, text, html) = match &brand {
+                    Some(brand) => {
+                        let mail = compose_client(&briefing, &brand.email(), &unsubscribe);
+                        (mail.subject, mail.text, Some(mail.html))
+                    }
+                    None => {
+                        let mail = b::compose(
+                            &briefing,
+                            summary.as_deref(),
+                            &state.public_url,
+                            &unsubscribe,
+                        );
+                        (mail.subject, mail.text, None)
+                    }
+                };
                 let inserted = sqlx::query(
                         "INSERT INTO briefing_deliveries(subscription_id,user_id,period_key,subject,
-                           body,ai_summary,site_ids)
-                         SELECT $1,$2,$3,$4,$5,$6,$7 FROM briefing_subscriptions
+                           body,ai_summary,site_ids,brand_name,body_html,logo_type,logo,brand_revision)
+                         SELECT $1,$2,$3,$4,$5,$6,$7,$9,$10,$11,$12,$13 FROM briefing_subscriptions
                          WHERE id=$1 AND enabled AND updated_at=$8 ON CONFLICT (subscription_id,period_key) DO NOTHING",
                     )
                     .bind(id)
                     .bind(user)
                     .bind(&key)
-                    .bind(&content.subject)
-                    .bind(&content.text)
+                    .bind(&subject)
+                    .bind(&text)
                     .bind(summary.is_some()).bind(&sites).bind(version)
+                    // Snapshot the branding so retries resend exactly the same email.
+                    .bind(brand.as_ref().map(|b| &b.display_name))
+                    .bind(&html)
+                    .bind(brand.as_ref().and_then(|b| b.logo_type.as_ref()))
+                    .bind(brand.as_ref().and_then(|b| b.logo.as_ref()))
+                    .bind(brand.as_ref().map(|b| b.revision))
                     .execute(pool)
                     .await?;
                 queued += inserted.rows_affected();
@@ -875,7 +1070,18 @@ pub async fn enqueue_briefings(
     Ok(queued)
 }
 
-type DeliveryClaim = (Uuid, Uuid, String, String, i32);
+#[derive(sqlx::FromRow)]
+struct DeliveryClaim {
+    id: Uuid,
+    subscription_id: Uuid,
+    subject: String,
+    body: String,
+    attempts: i32,
+    brand_name: Option<String>,
+    body_html: Option<String>,
+    logo_type: Option<String>,
+    logo: Option<Vec<u8>>,
+}
 
 /// Sends queued emails with the same lease, backoff and give-up rules as alert notifications.
 pub async fn deliver_briefings(
@@ -899,20 +1105,25 @@ pub async fn deliver_briefings(
                WHERE (status='pending' AND next_attempt_at<=$1)
                   OR (status='delivering' AND locked_until<=$1)
                ORDER BY next_attempt_at,id LIMIT 1 FOR UPDATE SKIP LOCKED)
-             RETURNING id,subscription_id,subject,body,attempts",
+             RETURNING id,subscription_id,subject,body,attempts,brand_name,body_html,logo_type,logo",
         )
         .bind(now)
         .bind(lease)
         .fetch_optional(pool)
         .await?;
-        let Some((id, subscription, subject, body, attempts)) = claimed else {
+        let Some(claim) = claimed else {
             break;
         };
+        let (id, subscription, attempts) = (claim.id, claim.subscription_id, claim.attempts);
         let target: Option<(bool, String, bool)> = sqlx::query_as(
             "SELECT s.enabled,u.email,u.disabled_at IS NULL FROM briefing_subscriptions s
              JOIN users u ON u.id=s.user_id JOIN briefing_deliveries d ON d.subscription_id=s.id
              WHERE s.id=$1 AND d.id=$2 AND d.locked_until=$3 AND d.status='delivering'
              AND d.site_ids <@ ARRAY(SELECT site_id FROM site_memberships WHERE user_id=s.user_id)
+             AND (s.portfolio_id IS NULL OR EXISTS (SELECT FROM portfolio_brands b
+               WHERE b.portfolio_id=s.portfolio_id AND b.revision=d.brand_revision))
+             AND (s.portfolio_id IS NULL OR d.site_ids <@ ARRAY(
+               SELECT site_id FROM portfolio_sites WHERE portfolio_id=s.portfolio_id))
              AND EXISTS(SELECT FROM briefing_email_verifications v WHERE v.user_id=s.user_id
                AND v.email=u.email AND v.verified_at IS NOT NULL)",
         )
@@ -932,13 +1143,22 @@ pub async fn deliver_briefings(
                 let token = b::unsubscribe_token(&state.identity_secret, subscription);
                 let outgoing = OutgoingEmail {
                     to: email,
-                    subject,
-                    text: body,
+                    subject: claim.subject,
+                    text: claim.body,
                     unsubscribe_url: format!(
                         "{}/api/briefings/unsubscribe?token={token}",
                         state.public_url
                     ),
-                    message_id: format!("{id}@slimlytics"),
+                    message_id: match claim.brand_name {
+                        Some(_) => format!("{id}@reports"),
+                        None => format!("{id}@slimlytics"),
+                    },
+                    from_name: claim.brand_name,
+                    html: claim.body_html,
+                    logo: claim
+                        .logo_type
+                        .zip(claim.logo)
+                        .map(|(content_type, body)| InlineImage { content_type, body }),
                 };
                 mailer.send(&outgoing).await.map_err(|e| ("retry", e))
             }
@@ -948,7 +1168,8 @@ pub async fn deliver_briefings(
             Ok(()) => {
                 summary.delivered += 1;
                 sqlx::query(
-                    "UPDATE briefing_deliveries SET status='delivered',body='',attempts=$2,delivered_at=$3,
+                    "UPDATE briefing_deliveries SET status='delivered',body='',body_html=NULL,logo=NULL,
+                       logo_type=NULL,attempts=$2,delivered_at=$3,
                        locked_until=NULL,last_error=NULL WHERE id=$1 AND locked_until=$4",
                 )
                 .bind(id)
@@ -978,6 +1199,9 @@ pub async fn deliver_briefings(
                 sqlx::query(
                     "UPDATE briefing_deliveries SET status=$2,attempts=$3,last_error=$4,
                        body=CASE WHEN $2='cancelled' THEN '' ELSE body END,
+                       body_html=CASE WHEN $2='cancelled' THEN NULL ELSE body_html END,
+                       logo_type=CASE WHEN $2='cancelled' THEN NULL ELSE logo_type END,
+                       logo=CASE WHEN $2='cancelled' THEN NULL ELSE logo END,
                        next_attempt_at=$5,locked_until=NULL WHERE id=$1 AND locked_until=$6",
                 )
                 .bind(id)

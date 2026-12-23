@@ -6,7 +6,6 @@
 </script>
 
 <svelte:head>
-  <title>Embedded chart · Slimlytics</title>
   <meta name="referrer" content="no-referrer" />
   <meta name="robots" content="noindex" />
 </svelte:head>

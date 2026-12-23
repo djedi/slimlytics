@@ -8,6 +8,8 @@ mod ai_visibility_routes;
 mod alert_destination_routes;
 #[path = "app/alerts.rs"]
 mod alert_routes;
+#[path = "app/branding.rs"]
+mod branding_routes;
 #[path = "app/briefings.rs"]
 mod briefing_routes;
 #[path = "app/provider_revenue.rs"]
@@ -659,6 +661,7 @@ pub fn app(state: AppState) -> Router {
         .merge(alert_routes::routes())
         .merge(alert_destination_routes::routes())
         .merge(briefing_routes::routes())
+        .merge(branding_routes::routes())
         .merge(share_routes::routes())
         .route("/health", get(health))
         .route("/ready", get(ready))
