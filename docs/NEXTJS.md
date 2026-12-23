@@ -31,7 +31,8 @@ Remove any existing tracker snippet before installing. For an exact first-party 
 for `/api/collect` prefixes. This example does not create a proxy.
 
 The component is a client component wrapped in `<Suspense>`, so `useSearchParams` does not force
-static routes to render dynamically.
+static routes to render dynamically. In projects with both `app/` and `pages/`, the component waits
+until both navigation hooks are ready. An empty query still counts as a ready route.
 
 ### Pages Router
 

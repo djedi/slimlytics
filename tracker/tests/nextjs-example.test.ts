@@ -20,6 +20,12 @@ describe('Next.js example', () => {
     expect(read('app/layout.tsx')).toContain('<SlimlyticsAnalytics />');
   });
 
+  it('waits for both navigation hooks in hybrid apps without skipping empty queries', () => {
+    const source = read('app/slimlytics.tsx');
+    expect(source).toContain('useSearchParams()?.toString()');
+    expect(source).toMatch(/useEffect\(\(\) => \{\s*if \(pathname == null \|\| search == null\) return;\s*const instance = analytics\(\);/);
+  });
+
   it('exposes only NEXT_PUBLIC_ variables to client code', () => {
     for (const path of files(join(root, 'app'))) {
       const source = readFileSync(path, 'utf8');

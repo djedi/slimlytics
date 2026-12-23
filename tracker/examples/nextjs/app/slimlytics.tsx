@@ -22,8 +22,9 @@ export const setConsent = (granted: boolean) => analytics().consent(granted ? 'g
 
 function RouteTracker() {
   const pathname = usePathname();
-  const search = useSearchParams().toString();
+  const search = useSearchParams()?.toString();
   useEffect(() => {
+    if (pathname == null || search == null) return;
     const instance = analytics();
     instance.route(pathname, search);
     if (process.env.NODE_ENV !== 'production') console.info(describeDiagnostics(instance.diagnostics()));
