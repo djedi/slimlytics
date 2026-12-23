@@ -18,9 +18,18 @@
   const read = () => { try { return localStorage.getItem(KEY); } catch { return null; } };
   const show = (asking) => { form.hidden = !asking; change.hidden = asking; };
 
-  const saved = read();
-  if (saved === 'granted') analytics.consent('granted');
-  show(saved !== 'granted' && saved !== 'denied');
+  const syncChoice = () => {
+    const saved = read();
+    analytics.consent(saved === 'granted' ? 'granted' : 'denied');
+    show(saved !== 'granted' && saved !== 'denied');
+  };
+  syncChoice();
+  window.addEventListener('storage', (event) => {
+    if (event.key === KEY || event.key === null) syncChoice();
+  });
+  window.addEventListener('pageshow', (event) => {
+    if (event.persisted) syncChoice();
+  });
   panel.hidden = false;
 
   change.addEventListener('click', () => show(true));

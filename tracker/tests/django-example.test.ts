@@ -125,6 +125,20 @@ describe('Django static script on whole pages', () => {
     expect(third.requests).toHaveLength(0);
   });
 
+  it('honors withdrawal in other tabs and on history restoration', () => {
+    for (const type of ['storage', 'pageshow']) {
+      const { window } = load('/', { write_key: randomUUID(), require_consent: true }, banner,
+        { 'analytics-consent': 'granted' });
+      expect(window.slimlytics.diagnostics().consent).toBe('granted');
+      window.localStorage.setItem('analytics-consent', 'denied');
+      window.dispatchEvent(type === 'storage'
+        ? new window.StorageEvent(type, { key: 'analytics-consent' })
+        : new window.PageTransitionEvent(type, { persisted: true }));
+      expect(window.slimlytics.diagnostics().consent).toBe('denied');
+      window.close();
+    }
+  });
+
   it('hides the banner when consent is not required', () => {
     const page = load('/', { write_key: randomUUID() }, banner);
     expect(page.window.document.getElementById('analytics-consent').hidden).toBe(true);

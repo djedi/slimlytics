@@ -90,7 +90,8 @@ With `REQUIRE_CONSENT`, nothing is sent until `slimlytics.consent('granted')`, w
 once. `slimlytics.consent('denied')` stops collection and drops queued events. Each Django page is a new
 document that starts without consent again, so remember the visitor's answer. The example's
 [`site.js`](../tracker/examples/django/demo/static/demo/site.js) keeps it in `localStorage`, reapplies it on each
-page and lets the visitor change it. It sets no cookie.
+page and lets the visitor change it. Open tabs and pages restored from the back/forward cache recheck
+the saved choice so withdrawal takes effect there too. It sets no cookie.
 
 `DISABLED` installs no navigation listeners and sends nothing. Do Not Track and `#slimlytics-ignore` also suppress
 collection. Global Privacy Control defaults to reduced collection without custom properties.
