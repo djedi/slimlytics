@@ -85,6 +85,10 @@ pub fn map_event(body: &Value, live_mode: bool) -> Mapped {
     if event["environment"].as_str() != Some(expected) {
         return Mapped::Ignored("webhook environment does not match the connection");
     }
+    // Family access can carry the purchaser's price without a separate payment.
+    if event["is_family_share"] == true {
+        return Mapped::Ignored("family sharing does not represent a payment");
+    }
     let kind = event["type"].as_str().unwrap_or("");
     let refund = match kind {
         "INITIAL_PURCHASE" | "RENEWAL" | "NON_RENEWING_PURCHASE" => false,
@@ -211,6 +215,30 @@ mod tests {
         assert!(!valid_authorization("short"));
         assert!(!valid_authorization(&format!("{} x", random_value())));
         assert!(!valid_authorization(&"a".repeat(257)));
+    }
+
+    #[test]
+    fn family_access_never_creates_sales_or_refunds() {
+        for kind in EVENTS {
+            let price = if *kind == "CANCELLATION" { -9.99 } else { 9.99 };
+            let mut body = event(
+                kind,
+                "SANDBOX",
+                json!({
+                    "is_family_share": true, "cancel_reason": "CUSTOMER_SUPPORT",
+                    "price_in_purchased_currency": price
+                }),
+            );
+            assert!(
+                matches!(map_event(&body, false), Mapped::Ignored(_)),
+                "{kind}"
+            );
+            body["event"]["is_family_share"] = json!(false);
+            assert!(
+                !matches!(map_event(&body, false), Mapped::Ignored(_)),
+                "{kind}"
+            );
+        }
     }
 
     #[test]

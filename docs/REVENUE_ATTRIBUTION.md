@@ -256,6 +256,8 @@ POST   /api/integrations/revenuecat/{connectionId}/webhook    (Authorization req
 | `CANCELLATION` with `cancel_reason=CUSTOMER_SUPPORT` and negative price | Full refund of that transaction, key `…:{transaction_id}:refund`, time `event_timestamp_ms` |
 | Free trials (zero price), other cancellations, `PRODUCT_CHANGE`, `EXPIRATION`, `TEST`, wrong environment, missing transaction/currency/price, transaction IDs ending in `:refund`, or no usable timestamp (sales fall back to `event_timestamp_ms`) | Ignored with `200` |
 
+Family Sharing grants and revocations (`is_family_share: true`) are ignored even if they include a price. Only the paying purchaser's transaction counts.
+
 Amounts are `price_in_purchased_currency` in the purchased `currency`; the USD estimate `price` is not used and currencies are never converted. Store prices include any tax or store fee RevenueCat reports in that field. `original_app_user_id` (or `app_user_id`) is stored only as the site-keyed HMAC.
 
 ### Delivery, retries and ordering
