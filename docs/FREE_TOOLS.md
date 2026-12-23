@@ -44,7 +44,8 @@ it does not fetch the site's robots.txt or send the pasted text anywhere.
   longest matching pattern wins and `Allow` wins ties. An empty `Disallow:` matches nothing.
   The exact `/robots.txt` URI is implicitly allowed even under `Disallow: /` (RFC 9309 §2.2.2).
 * **Wildcards.** `*` matches any sequence and a trailing `$` anchors the end. The query string is
-  part of the path. Non-ASCII characters and `%xx` escapes are normalized before matching.
+  part of the path. Consecutive stars count as one; a final `*` or `*$` adds no specificity.
+  Non-ASCII characters and `%xx` escapes are normalized before matching.
   Matching searches literal segments without regex backtracking. Paths and URLs are limited to 8192 characters.
 * **Malformed input.** Lines without `:`, rules before any `User-agent`, misspelled directives,
   paths not starting with `/` and HTML are flagged (first 20 problems shown with line numbers).

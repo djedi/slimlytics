@@ -153,11 +153,13 @@ export function evaluate(parsed: ParsedRobots, token: string, path: string): Eva
     return { allowed: true, rule: null, group, groupLines: [], implicit: true };
   }
   for (const rule of selected.flatMap(g => g.rules)) {
-    const pattern = canonical(rule.pattern);
+    const pattern = canonical(rule.pattern).replace(/\*+/g, '*');
     if (!matches(pattern, target)) continue;
-    if (pattern.length > bestLen || (pattern.length === bestLen && rule.allow && !best?.allow)) {
+    // Strip only for scoring: removing a star can expose a literal $ as an anchor.
+    const specificity = pattern.replace(/\*\$?$/, '').length;
+    if (specificity > bestLen || (specificity === bestLen && rule.allow && !best?.allow)) {
       best = rule;
-      bestLen = pattern.length;
+      bestLen = specificity;
     }
   }
   return { allowed: best ? best.allow : true, rule: best, group, groupLines: selected.flatMap(g => g.lines) };

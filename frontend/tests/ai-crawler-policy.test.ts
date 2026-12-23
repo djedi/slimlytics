@@ -109,6 +109,15 @@ describe('group selection and precedence', () => {
 });
 
 describe('wildcards', () => {
+  it.each(['GPTBot', 'Google-Extended'])('ignores redundant wildcards in specificity for %s', token => {
+    const rules = 'User-agent: *\nDisallow: /private***\nAllow: /private\nAllow: /****************\nDisallow: /private/data';
+    expect(verdictFor(rules, token, '/private/data').status).toBe('blocked');
+    expect(verdictFor('User-agent: *\nDisallow: /private***\nAllow: /private', token, '/private').status).toBe('allowed');
+    expect(verdictFor('User-agent: *\nDisallow: /a***b\nAllow: /a*b', token, '/axb').status).toBe('allowed');
+    expect(verdictFor('User-agent: *\nDisallow: /a*$\nAllow: /a', token, '/abc').status).toBe('allowed');
+    expect(verdictFor('User-agent: *\nDisallow: /a$*', token, '/a$bc').status).toBe('blocked');
+  });
+
   const parsed = parseRobots('User-agent: *\nDisallow: /*.pdf$\nDisallow: /*?session=\nDisallow: /a*b*c\nAllow: /a$\n');
   it.each([
     ['/files/report.pdf', false],
