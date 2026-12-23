@@ -178,13 +178,29 @@ describe('heatmap collection', () => {
   it.each([
     '<input>', '<textarea></textarea>', '<select><option>x</option></select>', '<label>x</label>',
     '<form><button>x</button></form>', '<div contenteditable="true">x</div>', '<div role="textbox">x</div>',
-    '<iframe></iframe>', '<div data-slimlytics-ignore><a>x</a></div>', '<opaque-widget></opaque-widget>'
+    '<iframe></iframe>', '<div data-slimlytics-ignore><a>x</a></div>'
   ])('never records clicks in %s', (html) => {
     start();
     const root = el(html);
     click(root.querySelector('button,option,a') ?? root);
     hide();
     expect(heat()[0].properties?.clicks).toBe('');
+  });
+
+  it.each(['password', 'cc-number', 'one-time-code', 'closed'])('drops the entire sample for nested shadow surfaces: %s', (kind) => {
+    start();
+    click(el('<p>public</p>'));
+    const outer = el('<div></div>');
+    const root = outer.attachShadow({ mode: 'open' });
+    const inner = root.appendChild(document.createElement('private-field'));
+    const shadow = inner.attachShadow({ mode: kind === 'closed' ? 'closed' : 'open' });
+    shadow.innerHTML = kind === 'password' ? '<input type="password">' : `<input autocomplete="${kind}">`;
+    if (kind === 'password') {
+      shadow.querySelector('input')!.dispatchEvent(new Event('focusin', { bubbles: true, composed: true }));
+      outer.remove();
+    }
+    hide();
+    expect(heat()).toEqual([]);
   });
 
   it('looks inside open shadow roots for sensitive fields', () => {

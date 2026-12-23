@@ -65,9 +65,11 @@ for rate limiting and to drop bot traffic, and does not store them with heatmap 
 
 - Clicks on or inside form fields, labels, forms, editable content, embedded frames and anything marked
   `data-slimlytics-ignore`. Add that attribute to any other element you want left out.
-- Clicks on a custom element that hides its contents (a closed shadow root).
 - Keyboard activations and right clicks.
-- **The whole page view** if the page shows a password, payment-card or one-time-code field.
+- **The whole page view** if a password, payment-card or one-time-code field is detected,
+  including inside nested open shadow roots. Custom elements without an accessible shadow
+  root also suppress the sample. Browsers do not expose closed roots on ordinary elements;
+  never enable a page with private embedded content, even if it is normally hidden.
 
 ## Alignment
 

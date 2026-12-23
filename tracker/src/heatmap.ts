@@ -81,6 +81,24 @@ const SENSITIVE_ELEMENTS = 'input,textarea,select,option,label,form,fieldset,ifr
 const SENSITIVE_PAGE = 'input[type="password"],[autocomplete*="cc-"],[autocomplete*="one-time-code"],'
   + '[autocomplete*="current-password"],[autocomplete*="new-password"]';
 
+// Selectors do not cross shadow boundaries. Check at interaction and send time, never per scroll.
+function sensitivePage(): boolean {
+  const roots: (Document | ShadowRoot)[] = [document];
+  while (roots.length) {
+    const root = roots.pop()!;
+    if (root.querySelector(SENSITIVE_PAGE)) return true;
+    const elements = root.querySelectorAll('*');
+    for (let i = 0; i < elements.length; i++) {
+      const element = elements[i];
+      const shadow = element.shadowRoot;
+      if (shadow) roots.push(shadow);
+      // A custom element without an accessible root may hide credentials in a closed one.
+      else if (element.localName.includes('-')) return true;
+    }
+  }
+  return false;
+}
+
 interface Visit { path: string; viewport: HeatmapViewport; cells: Set<number>; bottom: number; height: number }
 interface PageState { key?: string; visit?: Visit }
 // Per collector address, so recreating the tracker neither splits nor repeats a page view.
@@ -112,7 +130,7 @@ export function startHeatmap(options: HeatmapOptions | undefined, host: HeatmapH
   let timer: number | undefined;
 
   const drop = () => { state.visit = undefined; };
-  const usable = () => host.allowed() && !document.querySelector(SENSITIVE_PAGE);
+  const usable = () => host.allowed() && !sensitivePage();
   const measure = (visit: Visit) => {
     const height = document.documentElement.scrollHeight;
     if (!height) return;
