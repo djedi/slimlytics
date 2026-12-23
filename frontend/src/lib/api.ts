@@ -362,6 +362,23 @@ export interface RevenueAttributionReport {
   byCurrency: RevenueCurrencyReport[];
   limits: string[];
 }
+/** Setup status of the opt-in Stripe revenue adapter. The signing secret is never returned. */
+export interface StripeRevenueStatus {
+  connected: boolean;
+  canEdit: boolean;
+  /** False until the endpoint signing secret is pasted; events are refused until then. */
+  secretConfigured?: boolean;
+  liveMode?: boolean;
+  /** Path on the API origin to paste into Stripe as the webhook endpoint. */
+  webhookPath?: string;
+  events?: string[];
+  connectedAt?: string;
+  lastEventAt?: string | null;
+  lastEventType?: string | null;
+  lastStatus?: 'recorded' | 'duplicate' | 'deferred' | 'ignored' | 'rejected' | null;
+  lastError?: string | null;
+  pendingRefunds?: number;
+}
 export type WebVitalMetric = 'LCP' | 'INP' | 'CLS';
 export type WebVitalRating = 'good' | 'needs-improvement' | 'poor';
 export interface WebVitalSummary {
@@ -539,6 +556,8 @@ export class ApiClient {
     this.fetcher = fetcher.bind(globalThis);
   }
   onUnauthorized?: () => void;
+  /** Origin that serves the API, for showing absolute webhook URLs. */
+  get apiOrigin() { return new URL(this.base || '/', globalThis.location?.href ?? 'http://localhost').origin; }
   setToken(token: string) { this.token = token; }
   /** Keeps the session in `store` and refreshes expired access tokens transparently. */
   useSession(store: SessionStore) {
@@ -935,6 +954,9 @@ export class ApiClient {
     const path = filter.path ? `&path=${encodeURIComponent(filter.path)}` : '';
     return this.request<WebVitalsReport>(`/sites/${id}/web-vitals?${dateQuery(period, this.zone(id))}${device}${path}`);
   }
+  stripeRevenue(id: string) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`); }
+  connectStripeRevenue(id: string, signingSecret: string | null, liveMode: boolean) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`, { method: 'PUT', body: JSON.stringify({ signingSecret, liveMode }) }); }
+  disconnectStripeRevenue(id: string) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`, { method: 'DELETE' }); }
   setRevenueAttribution(id: string, enabled: boolean) { return this.request<{ enabled: boolean }>(`/sites/${id}/revenue-attribution`, { method: 'PUT', body: JSON.stringify({ enabled }) }); }
   aiVisibility(id: string, period: Period = 28) { return this.request<AiVisibilityReport>(`/sites/${id}/ai-visibility?${dateQuery(period, this.zone(id))}`); }
   searchLandings(id: string, period: Period = 28) { return this.request<SearchLandingsReport>(`/sites/${id}/reports/search-landings?${dateQuery(period, this.zone(id))}`); }

@@ -128,6 +128,7 @@ Returns the complete JavaScript tracker plus a site initializer targeting the ex
 - `GET /api/sites/{siteId}/excluded-traffic?from=2026-07-01&to=2026-07-28`
 - `GET /api/sites/{siteId}/ai-visibility?from=2026-07-01&to=2026-07-28` (AI assistant referrals vs. search/training/agent crawls vs. traditional search; see [AI_VISIBILITY.md](AI_VISIBILITY.md))
 - `POST /api/conversions` with `X-Slimlytics-Server-Key` (idempotent server conversion/refund webhook), `GET|PUT /api/sites/{siteId}/revenue-attribution` (channel revenue report; opt-in toggle for editors); see [REVENUE_ATTRIBUTION.md](REVENUE_ATTRIBUTION.md)
+- `GET|PUT|DELETE /api/sites/{siteId}/integrations/stripe` (opt-in Stripe adapter setup status, connect, disconnect) and `POST /api/integrations/stripe/{connectionId}/webhook` (Stripe-signed events); see [REVENUE_ATTRIBUTION.md](REVENUE_ATTRIBUTION.md#stripe-adapter)
 - `GET /api/sites/{siteId}/web-vitals?from=2026-07-01&to=2026-07-28[&device=mobile][&path=/pricing]` (p75 LCP, INP and CLS with samples and coverage, by device, page and day; p75 is null below 20 samples; see [WEB_VITALS.md](WEB_VITALS.md))
 - `GET /api/sites/{siteId}/visitors`
 - `GET /api/sites/{siteId}/events`
