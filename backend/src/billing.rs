@@ -231,7 +231,10 @@ pub fn verify_webhook_signature(
     let Some(timestamp) = timestamp else {
         return false;
     };
-    if (now - timestamp).abs() > tolerance_seconds || signatures.is_empty() {
+    if tolerance_seconds < 0
+        || now.abs_diff(timestamp) > tolerance_seconds as u64
+        || signatures.is_empty()
+    {
         return false;
     }
     let mut mac =
@@ -286,6 +289,13 @@ mod tests {
     fn verifies_stripe_signatures_and_rejects_tampering_and_replays() {
         let payload = r#"{"id":"evt_1","type":"invoice.paid"}"#;
         let header = sign(payload, "whsec_test", 1_000);
+        assert!(!verify_webhook_signature(
+            b"{}",
+            "t=-9223372036854775808,v1=00",
+            "test",
+            1100,
+            300
+        ));
         assert!(verify_webhook_signature(
             payload.as_bytes(),
             &header,

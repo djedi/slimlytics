@@ -142,6 +142,7 @@
   import AiVisibility from '#lib/components/insights/AiVisibility.svelte';
   import { RevenueSettings } from '#lib/revenue-settings.ts';
   import RevenueAttribution from '#lib/components/insights/RevenueAttribution.svelte';
+  import StripeRevenue from '#lib/components/insights/StripeRevenue.svelte';
   import WebVitals from '#lib/components/insights/WebVitals.svelte';
   import SearchConsoleView from '#lib/components/SearchConsoleView.svelte';
   import BingWebmasterView from '#lib/components/BingWebmasterView.svelte';
@@ -2179,6 +2180,16 @@
               if (site?.id === revenueSite && revenueAttribution) revenueAttribution = { ...revenueAttribution, enabled };
             }}
           />
+          {#if revenueAttribution}
+            {#key revenueSite}
+              <StripeRevenue
+                load={() => api.stripeRevenue(revenueSite)}
+                onConnect={(signingSecret, liveMode) => api.connectStripeRevenue(revenueSite, signingSecret, liveMode)}
+                onDisconnect={() => api.disconnectStripeRevenue(revenueSite)}
+                apiOrigin={api.apiOrigin}
+              />
+            {/key}
+          {/if}
         {/if}
         {#if (webVitals || webVitalsFailed) && site && revenueWindow === viewWindowStart}
           <WebVitals

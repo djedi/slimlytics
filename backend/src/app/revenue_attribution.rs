@@ -66,6 +66,60 @@ async fn record_conversion(
     }
     let input: ConversionInput = serde_json::from_value(body)
         .map_err(|e| ApiError::BadRequest(format!("invalid conversion: {e}")))?;
+    let mut tx = s.pool.begin().await?;
+    let outcome = record(&mut tx, &s, site, enabled, input, false).await?;
+    tx.commit().await?;
+    Ok(match outcome {
+        Outcome::Created { id, channel } => (
+            StatusCode::CREATED,
+            Json(json!({"id": id, "duplicate": false, "channel": channel})),
+        )
+            .into_response(),
+        Outcome::Duplicate { id, channel } => (
+            StatusCode::OK,
+            Json(json!({"id": id, "duplicate": true, "channel": channel})),
+        )
+            .into_response(),
+        Outcome::Conflict => (
+            StatusCode::CONFLICT,
+            Json(json!({"error": "idempotencyKey was already used for a different conversion"})),
+        )
+            .into_response(),
+        Outcome::UnknownSale => {
+            return Err(ApiError::BadRequest(
+                "refundOf does not match a recorded conversion".into(),
+            ))
+        }
+    })
+}
+
+/// The result of recording through the shared pipeline.
+#[derive(Debug)]
+pub(super) enum Outcome {
+    Created {
+        id: Uuid,
+        channel: String,
+    },
+    Duplicate {
+        id: Uuid,
+        channel: String,
+    },
+    /// The idempotency key was used for a different payload.
+    Conflict,
+    /// A refund whose sale has not been recorded (yet).
+    UnknownSale,
+}
+
+/// Validates and records a conversion or refund for `site`: idempotency, refund rules and
+/// opt-in first-party attribution. Shared by the conversion webhook and provider adapters.
+pub(super) async fn record(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    s: &AppState,
+    site: Uuid,
+    enabled: bool,
+    input: ConversionInput,
+    sandbox: bool,
+) -> Result<Outcome, ApiError> {
     let explicit_time = input.occurred_at.is_some();
     let c = validate_conversion(input, Utc::now())
         .map_err(|message| ApiError::BadRequest(message.into()))?;
@@ -76,8 +130,7 @@ async fn record_conversion(
         .map(|id| customer_hash(&s.identity_secret, &site_str, id));
     let hash = payload_hash(&c, explicit_time, customer.as_deref());
 
-    let mut tx = s.pool.begin().await?;
-    if let Some(response) = existing(&mut tx, site, &c.idempotency_key, &hash).await? {
+    if let Some(response) = existing(tx, site, &c.idempotency_key, &hash).await? {
         return Ok(response);
     }
     let (event_name, visitor, channel_name, customer, refund_of) = if let Some(of) = &c.refund_of {
@@ -85,18 +138,19 @@ async fn record_conversion(
         let sale: Option<SaleRow> = sqlx::query_as(
             "SELECT id,event_name,trim(currency),visitor_id,channel,customer_hash,occurred_at
                  FROM revenue_conversions
-                 WHERE site_id=$1 AND idempotency_key=$2 AND kind='conversion' FOR UPDATE",
+                 WHERE site_id=$1 AND idempotency_key=$2 AND kind='conversion' AND sandbox=$3 FOR UPDATE",
         )
         .bind(site)
         .bind(of)
-        .fetch_optional(&mut *tx)
+        .bind(sandbox)
+        .fetch_optional(&mut **tx)
         .await?;
-        let (id, event_name, currency, visitor, channel_name, sale_customer, sold_at) = sale
-            .ok_or_else(|| {
-                ApiError::BadRequest("refundOf does not match a recorded conversion".into())
-            })?;
+        let Some((id, event_name, currency, visitor, channel_name, sale_customer, sold_at)) = sale
+        else {
+            return Ok(Outcome::UnknownSale);
+        };
         // A duplicate may have committed while we waited for the sale lock.
-        if let Some(response) = existing(&mut tx, site, &c.idempotency_key, &hash).await? {
+        if let Some(response) = existing(tx, site, &c.idempotency_key, &hash).await? {
             return Ok(response);
         }
         if c.occurred_at < sold_at {
@@ -117,7 +171,7 @@ async fn record_conversion(
         )
         .bind(id)
         .bind(c.amount)
-        .fetch_one(&mut *tx)
+        .fetch_one(&mut **tx)
         .await?;
         if exceeds {
             return Err(ApiError::BadRequest(
@@ -156,7 +210,7 @@ async fn record_conversion(
             .bind(site)
             .bind(&id)
             .bind(c.occurred_at)
-            .fetch_optional(&mut *tx)
+            .fetch_optional(&mut **tx)
             .await?;
             if let Some((host, source)) = landing {
                 channel_name = channel(host.as_deref(), source.as_deref()).to_owned();
@@ -167,8 +221,8 @@ async fn record_conversion(
     };
     let id: Option<Uuid> = sqlx::query_scalar(
         "INSERT INTO revenue_conversions(site_id,idempotency_key,kind,event_name,amount,currency,
-           occurred_at,customer_hash,visitor_id,channel,refund_of,payload_hash)
-         VALUES($1,$2,$3,$4,$5::float8::numeric,$6,$7,$8,$9,$10,$11,$12)
+           occurred_at,customer_hash,visitor_id,channel,refund_of,payload_hash,sandbox)
+         VALUES($1,$2,$3,$4,$5::float8::numeric,$6,$7,$8,$9,$10,$11,$12,$13)
          ON CONFLICT(site_id,idempotency_key) DO NOTHING RETURNING id",
     )
     .bind(site)
@@ -183,22 +237,19 @@ async fn record_conversion(
     .bind(&channel_name)
     .bind(refund_of)
     .bind(&hash)
-    .fetch_optional(&mut *tx)
+    .bind(sandbox)
+    .fetch_optional(&mut **tx)
     .await?;
     let Some(id) = id else {
         // A concurrent retry won the insert.
-        tx.rollback().await?;
-        let mut tx = s.pool.begin().await?;
-        return existing(&mut tx, site, &c.idempotency_key, &hash)
+        return existing(tx, site, &c.idempotency_key, &hash)
             .await?
             .ok_or(ApiError::Internal);
     };
-    tx.commit().await?;
-    Ok((
-        StatusCode::CREATED,
-        Json(json!({"id": id, "duplicate": false, "channel": channel_name})),
-    )
-        .into_response())
+    Ok(Outcome::Created {
+        id,
+        channel: channel_name,
+    })
 }
 
 async fn existing(
@@ -206,7 +257,7 @@ async fn existing(
     site: Uuid,
     key: &str,
     hash: &str,
-) -> Result<Option<Response>, ApiError> {
+) -> Result<Option<Outcome>, ApiError> {
     let row: Option<(Uuid, String, String)> = sqlx::query_as(
         "SELECT id,channel,payload_hash FROM revenue_conversions WHERE site_id=$1 AND idempotency_key=$2",
     )
@@ -214,21 +265,11 @@ async fn existing(
     .bind(key)
     .fetch_optional(&mut **tx)
     .await?;
-    Ok(row.map(|(id, channel_name, stored)| {
+    Ok(row.map(|(id, channel, stored)| {
         if stored == hash {
-            (
-                StatusCode::OK,
-                Json(json!({"id": id, "duplicate": true, "channel": channel_name})),
-            )
-                .into_response()
+            Outcome::Duplicate { id, channel }
         } else {
-            (
-                StatusCode::CONFLICT,
-                Json(
-                    json!({"error": "idempotencyKey was already used for a different conversion"}),
-                ),
-            )
-                .into_response()
+            Outcome::Conflict
         }
     }))
 }
@@ -359,6 +400,7 @@ async fn report(
            COALESCE(sum(amount) FILTER (WHERE kind='refund'),0)::float8
          FROM revenue_conversions
          WHERE site_id=$1 AND occurred_at >= $2 AND occurred_at < $3
+           AND NOT sandbox
          GROUP BY GROUPING SETS ((currency, channel), (currency), (currency, event_name))",
     )
     .bind(site)

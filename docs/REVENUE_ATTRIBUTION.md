@@ -50,6 +50,70 @@ Responses:
 
 A refund takes the channel, visitor and event of the sale it refunds. Its timestamp cannot precede the sale. Partial refunds are allowed, as long as all refunds together stay within the sale amount.
 
+## Stripe adapter
+
+If you sell through Stripe, you can connect a Stripe webhook instead of calling the conversion webhook yourself. The adapter is **off until you connect it**. It sends Stripe events through the same pipeline as `POST /api/conversions`, with the same validation, idempotency, refund rules, currencies and opt-in attribution.
+
+Slimlytics never asks for or stores a Stripe API key. It only receives events that Stripe signs. It never calls Stripe, so it **cannot change subscriptions, issue refunds or charge customers**.
+
+### Setup
+
+Owners and editors set this up in **Insights → Stripe sales and refunds**. Viewers can see the status but cannot change it.
+
+1. Click **Connect Stripe**. Leave **Live mode** unchecked to start with sandbox (test-mode) events. Slimlytics shows a webhook endpoint URL, `https://…/api/integrations/stripe/{connectionId}/webhook`.
+2. In Stripe (sandbox first), open **Developers → Webhooks**, add that URL as an endpoint, and select these events: `checkout.session.completed`, `checkout.session.async_payment_succeeded`, `invoice.paid`, `refund.created` and `refund.updated`.
+3. Copy the endpoint's signing secret (`whsec_…`) and paste it into **Webhook signing secret**. Slimlytics refuses every event until you do. It also rejects anything that is not a `whsec_` secret, such as an API key.
+4. Send a test event from Stripe. The panel shows the last event's type, time and outcome (`recorded`, `duplicate`, `deferred`, `ignored` or `rejected`, with a reason), along with any refunds that are waiting for their sale.
+
+To switch to live mode, disconnect, then connect again with **Live mode** checked, and add the new URL to a live-mode Stripe endpoint. Sandbox events use separate `test:` keys and are excluded from revenue reports even after disconnect. Click **Refresh status** to check delivery.
+
+**Disconnect** deletes the connection, the encrypted secret and any held refunds. The endpoint URL stops working (`404`), and the revenue already recorded is kept. Connecting again issues a new URL. Remove the old endpoint in Stripe as well.
+
+The same steps are available through the API:
+
+```text
+GET    /api/sites/{siteId}/integrations/stripe
+PUT    /api/sites/{siteId}/integrations/stripe   {"liveMode": false}                       → issues webhookPath
+PUT    /api/sites/{siteId}/integrations/stripe   {"signingSecret": "whsec_…", "liveMode": false}
+DELETE /api/sites/{siteId}/integrations/stripe
+```
+
+`PUT` with a new `signingSecret` replaces the secret but keeps the URL. Viewers get `403` on `PUT` and `DELETE`. Non-members get `404`. Responses never include the secret.
+
+### How events map
+
+| Stripe event | Recorded as |
+| --- | --- |
+| `checkout.session.completed` / `…async_payment_succeeded` with `mode=payment` and `payment_status=paid` | Conversion `purchase`, key `stripe:{payment_intent}`, amount `amount_total` |
+| `invoice.paid` with `amount_paid > 0` | Conversion `subscription_payment`, key `stripe:{payment_intent}`, or `stripe:{invoice id}` when the invoice has no payment intent |
+| `refund.created` / `refund.updated` with `status=succeeded` | Refund, key `stripe:{refund id}`, `refundOf` `stripe:{payment_intent}` |
+| Everything else, including unpaid sessions, subscription-mode checkouts (counted from their invoices), pending refunds and events from the other mode | Ignored with `200` |
+
+Amounts are converted from Stripe's minor units with each currency's exponent. JPY, KRW and other zero-decimal currencies are used as is, and BHD, KWD and other three-decimal currencies are divided by 1,000. Currencies are never converted into each other. The Stripe customer ID, when present, is stored only as the site-keyed HMAC described above.
+
+### Delivery, retries and ordering
+
+- **Authenticity.** Every request must carry a valid `Stripe-Signature` for this connection's secret, with a timestamp within 5 minutes. Missing, forged, tampered or stale requests get `400`. Unknown or disconnected endpoints get `404`.
+- **Tenant isolation.** Each site has its own unguessable endpoint and its own secret, stored encrypted. An event can only be recorded for the site whose endpoint and secret it matches.
+- **Retries.** Stripe redeliveries use the same keys and payloads, so they are recorded as `duplicate`. `refund.created` followed by `refund.updated` for the same refund counts once.
+- **Out-of-order refunds.** A refund that arrives before its sale is held (`deferred`) and applied as soon as the sale arrives.
+- **Permanent failures**, such as a refund that would exceed its sale, a currency mismatch, or a sale older than the 7-day conversion window, return `200` with `status: "rejected"` so Stripe stops retrying. The reason appears in the setup status. Database failures return `5xx`, so Stripe retries those later.
+
+### Attribution and missing attribution
+
+Stripe does not see the visitor's browser, so Stripe sales are recorded with the `unknown` channel unless both of these are true:
+
+1. First-party attribution is enabled for the site.
+2. Your server copied the buyer's request IP and User-Agent into the Checkout Session's metadata, as `slimlytics_client_ip` and `slimlytics_user_agent`. For invoices, use the invoice or subscription metadata.
+
+Slimlytics uses these values only to derive the rotating visitor ID, then discards them. They are, however, stored in your Stripe account, so add them only with the visitor's consent and under your own privacy policy. If either value is missing, or the visit was on an earlier UTC day, the sale is recorded as `unknown`.
+
+### Limits
+
+- Payments without Checkout or invoices, such as bare PaymentIntents, are not read, and neither are disputes.
+- The adapter reads a direct payment intent or a single paid entry in `payments.data`. If an invoice lacks an unambiguous payment intent, its sale is keyed by invoice ID. A refund of that sale cannot be linked to it and stays in the pending-refunds count. Disconnecting clears pending refunds.
+- The conversion window is 7 days. Stripe retries for up to 3 days, so normal retries fit.
+
 ## Opt-in first-party attribution
 
 Attribution is **off by default**. While it is off, every conversion is recorded with the `unknown` channel. Owners and editors can turn it on or off with **Enable attribution** in the panel, or with:
@@ -79,5 +143,7 @@ Visitors come from sessions with a human page view in the range. The first human
 ```bash
 cargo test --manifest-path backend/Cargo.toml --lib revenue
 TEST_DATABASE_URL=postgres://… cargo test --manifest-path backend/Cargo.toml --test revenue_attribution -- --include-ignored
-cd frontend && npm test -- tests/revenue-attribution.test.ts
+cargo test --manifest-path backend/Cargo.toml --lib stripe_revenue
+TEST_DATABASE_URL=postgres://… cargo test --manifest-path backend/Cargo.toml --test stripe_revenue -- --include-ignored
+cd frontend && npm test -- tests/revenue-attribution.test.ts tests/stripe-revenue.test.ts
 ```
