@@ -136,7 +136,7 @@ function matches(pattern: string, path: string): boolean {
   return offset + suffix.length <= path.length && path.endsWith(suffix);
 }
 
-export interface Evaluation { allowed: boolean; rule: Rule | null; group: string | null; groupLines: number[] }
+export interface Evaluation { allowed: boolean; rule: Rule | null; group: string | null; groupLines: number[]; implicit?: boolean }
 
 export function evaluate(parsed: ParsedRobots, token: string, path: string): Evaluation {
   const wanted = token.toLowerCase();
@@ -149,6 +149,9 @@ export function evaluate(parsed: ParsedRobots, token: string, path: string): Eva
   let best: Rule | null = null;
   let bestLen = -1;
   const target = canonical(path);
+  if (target === '/robots.txt') {
+    return { allowed: true, rule: null, group, groupLines: [], implicit: true };
+  }
   for (const rule of selected.flatMap(g => g.rules)) {
     const pattern = canonical(rule.pattern);
     if (!matches(pattern, target)) continue;
@@ -195,10 +198,12 @@ export function checkAiCrawlers(robots: string, path: string): CheckResult {
       : 'no rule matches this path';
     const ruled = ev.allowed ? 'allows' : 'restricts';
     let status: Status = ev.allowed ? 'allowed' : 'blocked';
-    let reason = `${where}; ${why}, so the file ${ruled} this path.`;
+    let reason = ev.implicit
+      ? 'Fetching /robots.txt is implicitly allowed by RFC 9309 §2.2.2, regardless of the listed rules.'
+      : `${where}; ${why}, so the file ${ruled} this path.`;
     const lines = new Set(ev.groupLines);
     const dirty = parsed.issues.find(i => lines.has(i.line));
-    if (parsed.ambiguous) {
+    if (parsed.ambiguous && !ev.implicit) {
       status = 'uncertain';
       reason = 'The file contains malformed or ungrouped records. Check the reported lines before relying on this interpretation. ' + reason;
     } else if (dirty) {

@@ -49,6 +49,20 @@ describe('robots.txt parsing', () => {
 });
 
 describe('group selection and precedence', () => {
+  it('implicitly allows only the robots.txt URI even under a blanket ban', () => {
+    const robots = 'User-agent: *\nDisallow: /\nDisallow: /robots.txt$';
+    for (const path of ['/robots.txt', '/%72obots.txt']) {
+      const result = verdictFor(robots, 'GPTBot', path);
+      expect(result.status).toBe('allowed');
+      expect(result.rule).toBeNull();
+      expect(result.reason).toMatch(/implicitly allowed/i);
+      expect(result.reason).not.toMatch(/restricts|no rule matches/i);
+    }
+    for (const path of ['/Robots.txt', '/robots.txt.bak', '/robots.txt?x=1']) {
+      expect(verdictFor(robots, 'GPTBot', path).status).toBe('blocked');
+    }
+  });
+
   it.each(['User-agent GPTBot\nDisallow: /', 'User-agent: GPTBot\nDisallow /', '<html>', 'User-agent: GPTBot, ClaudeBot\nDisallow: /'])('avoids false certainty for %s', robots => {
     expect(verdictFor(robots, 'GPTBot').status).toBe('uncertain');
   });
