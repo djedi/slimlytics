@@ -57,6 +57,19 @@
           <p>Never put an API token in a <code>NEXT_PUBLIC_</code> variable; Next.js embeds it at build time.</p>
           <a href="https://github.com/djedi/slimlytics/blob/main/docs/NEXTJS.md">Build the package and copy the client component</a>
         </article>
+        <article id="sveltekit" class="feature-card docs-card">
+          <Code2 size={22} aria-hidden="true" />
+          <h2>SvelteKit</h2>
+          <p>
+            Install <code>@slimlytics/tracker</code>, set <code>PUBLIC_SLIMLYTICS_WRITE_KEY</code> to the site write
+            key, and call <code>recordNavigation</code> from <code>afterNavigate</code> in
+            <code>src/routes/+layout.svelte</code>. <code>@slimlytics/tracker/sveltekit</code> records each route once,
+            supports custom events, consent and disabling, and reports misconfiguration through
+            <code>diagnostics()</code>.
+          </p>
+          <p>Never put an API token in a <code>PUBLIC_</code> variable; SvelteKit sends those to the browser.</p>
+          <a href="https://github.com/djedi/slimlytics/blob/main/docs/SVELTEKIT.md">Read the SvelteKit guide</a>
+        </article>
         <article class="feature-card docs-card">
           <Bot size={22} aria-hidden="true" />
           <h2>MCP for agents</h2>
