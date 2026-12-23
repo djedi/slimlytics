@@ -1,0 +1,10 @@
+{
+  "expo": {
+    "name": "Slimlytics Example",
+    "slug": "slimlytics-react-native-example",
+    "version": "1.0.0",
+    "platforms": ["ios", "android"],
+    "ios": { "bundleIdentifier": "com.example.slimlytics", "supportsTablet": true },
+    "android": { "package": "com.example.slimlytics" }
+  }
+}

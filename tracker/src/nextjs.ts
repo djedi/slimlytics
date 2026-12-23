@@ -128,7 +128,7 @@ function createNextAnalytics(options: NextAnalyticsOptions, prior?: RouteState):
   let reason: NextAnalyticsDiagnostics['reason'] = !check.ok ? check.reason
     : options.disabled ? 'disabled'
     : typeof window === 'undefined' ? 'serverRender'
-    : hasScriptInstall() ? 'duplicateInstall'
+    : !options.pageUrl && hasScriptInstall() ? 'duplicateInstall'
     : undefined;
   let status: NextAnalyticsStatus = !check.ok ? 'misconfigured' : reason ? 'disabled' : 'active';
   let consentState: 'granted' | 'denied' = options.consent === false || options.consent === 'denied' ? 'denied' : 'granted';
@@ -155,7 +155,8 @@ function createNextAnalytics(options: NextAnalyticsOptions, prior?: RouteState):
     console.warn(describeDiagnostics({ status, reason, endpoint, consent: consentState, pageViews, duplicatesSkipped }, writeKeyVariable));
   }
 
-  const stopObserving = tracker && observePrivacyFragments();
+  // `pageUrl` marks a host without a DOM: no scripts, History API or address bar fragments.
+  const stopObserving = tracker && !options.pageUrl ? observePrivacyFragments() : undefined;
   const record = () => {
     const id = tracker?.page();
     lastRecorded = id;
