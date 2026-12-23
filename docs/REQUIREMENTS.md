@@ -28,7 +28,7 @@ This matrix distinguishes the implemented Version 1 product from explicitly defe
 
 These are listed under “Later Features” or “Non-Goals for the MVP” in the source specification and are not falsely advertised as Version 1 functionality:
 
-- Funnels and retention cohorts
+- Funnels and retention cohorts (since added; cohorts are same-day only, see [RETENTION_COHORTS.md](RETENTION_COHORTS.md))
 - Revenue attribution beyond goal values
 - Scheduled reports and configurable external alerts
 - Public/password-protected dashboards and expanded team roles

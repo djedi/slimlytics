@@ -409,6 +409,38 @@ export interface WebVitalsReport {
   pages: (WebVitalsBreakdown & { path: string })[];
   trend: { date: string; metrics: WebVitalSummary[] }[];
 }
+/** `insufficient` means too few eligible visitors; `incomplete` means the UTC day has not ended. */
+export type RetentionStatus = 'available' | 'insufficient' | 'incomplete' | 'unavailable';
+export interface RetentionCell {
+  key: string;
+  status: RetentionStatus;
+  /** Visitors whose whole window was observable; null unless the day is complete. */
+  eligible: number | null;
+  /** Null unless `available`: a withheld count is never zero. */
+  returned: number | null;
+  rate: number | null;
+}
+export interface RetentionCohort {
+  /** UTC day. */
+  date: string;
+  status: 'complete' | 'incomplete' | 'unavailable';
+  reason: 'in-progress' | 'retention' | null;
+  visitors: number | null;
+  intervals: RetentionCell[];
+}
+export interface RetentionCohortsReport {
+  from: string;
+  to: string;
+  timezone: 'UTC';
+  minEligible: number;
+  inactivityMinutes: number;
+  intervals: { key: string; startMinutes: number; endMinutes: number }[];
+  /** Every complete day in the range, pooled. */
+  summary: RetentionCell[];
+  cohorts: RetentionCohort[];
+  /** Retention across days, which daily identifier rotation makes unmeasurable. */
+  longTerm: { key: 'next-day' | 'next-week' | 'next-month'; status: 'unavailable'; reason: 'identifier-rotation' }[];
+}
 export interface AiVisibilityReport {
   from: string;
   to: string;
@@ -967,6 +999,7 @@ export class ApiClient {
     const path = filter.path ? `&path=${encodeURIComponent(filter.path)}` : '';
     return this.request<WebVitalsReport>(`/sites/${id}/web-vitals?${dateQuery(period, this.zone(id))}${device}${path}`);
   }
+  retentionCohorts(id: string, period: Period = 28) { return this.request<RetentionCohortsReport>(`/sites/${id}/retention-cohorts?${dateQuery(period, this.zone(id))}`); }
   stripeRevenue(id: string) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`); }
   connectStripeRevenue(id: string, signingSecret: string | null, liveMode: boolean) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`, { method: 'PUT', body: JSON.stringify({ signingSecret, liveMode }) }); }
   disconnectStripeRevenue(id: string) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`, { method: 'DELETE' }); }

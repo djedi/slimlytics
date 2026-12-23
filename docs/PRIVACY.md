@@ -9,6 +9,7 @@ Slimlytics is cookieless by default and designed to answer site-analytics questi
 - No form-field capture
 - No session replay
 - Visitor identifiers are site-scoped and derived from privacy-reduced inputs with a rotating server secret
+- Visitor identifiers are replaced at every UTC midnight and never linked, so [return cohorts](RETENTION_COHORTS.md) cover a single day, leave out visitors with Global Privacy Control, and report retention across days as unavailable
 - Sensitive query parameters are removed before URLs are stored
 - Do Not Track stops collection by default
 - Global Privacy Control defaults to privacy-reduced collection: no title, custom properties, region, or city

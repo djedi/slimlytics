@@ -218,6 +218,41 @@
         }
       }
     },
+    "/api/sites/{siteId}/retention-cohorts": {
+      "get": {
+        "tags": ["Reporting"],
+        "summary": "Same-day return cohorts by UTC day; retention across days is always unavailable",
+        "description": "Of the visitors who arrived on a UTC day, how many came back later that day after at least `inactivityMinutes` without activity. Visitor identifiers rotate at UTC midnight, so next-day, next-week and next-month retention are reported as `unavailable`. `from` and `to` are UTC days. See docs/RETENTION_COHORTS.md.",
+        "operationId": "getRetentionCohorts",
+        "parameters": [
+          {"name": "siteId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+          {"name": "from", "in": "query", "required": true, "schema": {"type": "string", "format": "date"}},
+          {"name": "to", "in": "query", "required": true, "schema": {"type": "string", "format": "date"}}
+        ],
+        "responses": {
+          "200": {"description": "Aggregate cohorts, oldest day first", "content": {"application/json": {"schema": {"type": "object", "required": ["from", "to", "timezone", "minEligible", "inactivityMinutes", "intervals", "summary", "cohorts", "longTerm"], "properties": {
+            "from": {"type": "string", "format": "date"},
+            "to": {"type": "string", "format": "date"},
+            "timezone": {"type": "string", "const": "UTC"},
+            "minEligible": {"type": "integer"},
+            "inactivityMinutes": {"type": "integer"},
+            "intervals": {"type": "array", "description": "Windows from entry; start inclusive, end exclusive", "items": {"type": "object", "properties": {"key": {"type": "string"}, "startMinutes": {"type": "integer"}, "endMinutes": {"type": "integer"}}}},
+            "summary": {"type": "array", "description": "All complete days pooled", "items": {"$ref": "#/components/schemas/RetentionCell"}},
+            "cohorts": {"type": "array", "items": {"type": "object", "properties": {
+              "date": {"type": "string", "format": "date"},
+              "status": {"type": "string", "enum": ["complete", "incomplete", "unavailable"]},
+              "reason": {"type": ["string", "null"], "enum": ["in-progress", "retention", null]},
+              "visitors": {"type": ["integer", "null"]},
+              "intervals": {"type": "array", "items": {"$ref": "#/components/schemas/RetentionCell"}}
+            }}},
+            "longTerm": {"type": "array", "items": {"type": "object", "properties": {"key": {"type": "string", "enum": ["next-day", "next-week", "next-month"]}, "status": {"type": "string", "const": "unavailable"}, "reason": {"type": "string", "const": "identifier-rotation"}}}}
+          }}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
     "/api/sites/{siteId}/alerts": {
       "get": {
         "tags": ["Sites"],
@@ -9122,6 +9157,17 @@
               "$ref": "#/components/schemas/HourTotal"
             }
           }
+        }
+      },
+      "RetentionCell": {
+        "type": "object",
+        "required": ["key", "status", "eligible", "returned", "rate"],
+        "properties": {
+          "key": {"type": "string", "enum": ["30m-2h", "2h-6h", "6h-12h"]},
+          "status": {"type": "string", "enum": ["available", "insufficient", "incomplete", "unavailable"]},
+          "eligible": {"type": ["integer", "null"], "description": "Visitors whose whole window ended before their identifier rotated. Null unless the day is complete."},
+          "returned": {"type": ["integer", "null"], "description": "Eligible visitors who returned in the window. Null unless available."},
+          "rate": {"type": ["number", "null"], "description": "returned / eligible (0-1). Null unless available."}
         }
       },
       "WebVitalSummary": {

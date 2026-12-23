@@ -14,6 +14,8 @@ mod branding_routes;
 mod briefing_routes;
 #[path = "app/provider_revenue.rs"]
 mod provider_revenue_routes;
+#[path = "app/retention_cohorts.rs"]
+mod retention_cohort_routes;
 #[path = "app/revenue_attribution.rs"]
 mod revenue_attribution_routes;
 #[path = "app/web_vitals.rs"]
@@ -657,6 +659,7 @@ pub fn app(state: AppState) -> Router {
         .merge(revenue_attribution_routes::routes())
         .merge(provider_revenue_routes::routes())
         .merge(web_vitals_routes::routes())
+        .merge(retention_cohort_routes::routes())
         .merge(seo_task_routes::routes())
         .merge(alert_routes::routes())
         .merge(alert_destination_routes::routes())
