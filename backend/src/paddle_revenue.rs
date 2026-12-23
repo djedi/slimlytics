@@ -103,7 +103,7 @@ fn minor(value: &Value) -> Option<i64> {
 }
 
 /// Optional first-party attribution hints the merchant passed as `custom_data`.
-fn hints(custom: &Value) -> (Option<String>, Option<String>) {
+pub(crate) fn hints(custom: &Value) -> (Option<String>, Option<String>) {
     let ip = text(&custom["slimlytics_client_ip"]);
     let ua = text(&custom["slimlytics_user_agent"]);
     match (ip, ua) {

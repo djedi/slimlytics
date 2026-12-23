@@ -1,7 +1,8 @@
-//! Opt-in billing-provider adapters (Stripe, Paddle): per-site setup status, connect and
-//! disconnect, and the signed webhook receivers that feed `revenue_attribution_routes::record`.
-//! Slimlytics never stores a provider API key and never calls a provider. Mapping lives in
-//! `crate::stripe_revenue` and `crate::paddle_revenue`.
+//! Opt-in billing-provider adapters (Stripe, Paddle, Lemon Squeezy): per-site setup status,
+//! connect and disconnect, and the signed webhook receivers that feed
+//! `revenue_attribution_routes::record`. Slimlytics never stores a provider API key and never
+//! calls a provider. Mapping lives in `crate::stripe_revenue`, `crate::paddle_revenue` and
+//! `crate::lemonsqueezy_revenue`.
 use super::revenue_attribution_routes::{record, Outcome, Source};
 use super::*;
 use crate::revenue::ConversionInput;
@@ -10,7 +11,7 @@ use axum::body::Bytes;
 
 pub(super) fn routes() -> Router<AppState> {
     let mut router = Router::new();
-    for p in [Provider::Stripe, Provider::Paddle] {
+    for p in [Provider::Stripe, Provider::Paddle, Provider::LemonSqueezy] {
         router = router
             .route(
                 &format!("/api/sites/{{site_id}}/integrations/{}", p.name()),
@@ -30,6 +31,7 @@ pub(super) fn routes() -> Router<AppState> {
 pub(super) enum Provider {
     Stripe,
     Paddle,
+    LemonSqueezy,
 }
 
 impl Provider {
@@ -37,12 +39,14 @@ impl Provider {
         match self {
             Self::Stripe => "stripe",
             Self::Paddle => "paddle",
+            Self::LemonSqueezy => "lemonsqueezy",
         }
     }
     fn label(self) -> &'static str {
         match self {
             Self::Stripe => "Stripe",
             Self::Paddle => "Paddle",
+            Self::LemonSqueezy => "Lemon Squeezy",
         }
     }
     /// Static table name; never derived from input.
@@ -50,6 +54,7 @@ impl Provider {
         match self {
             Self::Stripe => "stripe_connections",
             Self::Paddle => "paddle_connections",
+            Self::LemonSqueezy => "lemonsqueezy_connections",
         }
     }
     fn events(self) -> &'static [&'static str] {
@@ -62,6 +67,7 @@ impl Provider {
                 "refund.updated",
             ],
             Self::Paddle => crate::paddle_revenue::EVENTS,
+            Self::LemonSqueezy => crate::lemonsqueezy_revenue::EVENTS,
         }
     }
     fn sealing_key(self, identity_secret: &[u8]) -> [u8; 32] {
@@ -71,6 +77,7 @@ impl Provider {
         mac.update(match self {
             Self::Stripe => b"slimlytics-stripe-revenue-signing-secret".as_slice(),
             Self::Paddle => b"slimlytics-paddle-revenue-secret-key".as_slice(),
+            Self::LemonSqueezy => b"slimlytics-lemonsqueezy-revenue-signing-secret".as_slice(),
         });
         mac.finalize().into_bytes().into()
     }
@@ -78,6 +85,7 @@ impl Provider {
         match self {
             Self::Stripe => crate::stripe_revenue::valid_signing_secret(secret),
             Self::Paddle => crate::paddle_revenue::valid_secret_key(secret),
+            Self::LemonSqueezy => crate::lemonsqueezy_revenue::valid_signing_secret(secret),
         }
     }
     fn invalid_secret_message(self) -> &'static str {
@@ -87,6 +95,9 @@ impl Provider {
             }
             Self::Paddle => {
                 "secretKey must be a Paddle notification destination secret key, not an API key"
+            }
+            Self::LemonSqueezy => {
+                "signingSecret must be the Lemon Squeezy webhook signing secret (16-40 characters), not an API key"
             }
         }
     }
@@ -113,14 +124,18 @@ impl Provider {
                 now,
                 crate::paddle_revenue::SIGNATURE_TOLERANCE_SECONDS,
             ),
+            Self::LemonSqueezy => {
+                crate::lemonsqueezy_revenue::verify_signature(body, header("x-signature"), secret)
+            }
         }
     }
     fn event_type(self, event: &Value) -> String {
         let field = match self {
-            Self::Stripe => "type",
-            Self::Paddle => "event_type",
+            Self::Stripe => &event["type"],
+            Self::Paddle => &event["event_type"],
+            Self::LemonSqueezy => &event["meta"]["event_name"],
         };
-        event[field]
+        field
             .as_str()
             .unwrap_or("unknown")
             .chars()
@@ -131,6 +146,7 @@ impl Provider {
         match self {
             Self::Stripe => crate::stripe_revenue::map_event(event, live_mode),
             Self::Paddle => crate::paddle_revenue::map_event(event),
+            Self::LemonSqueezy => crate::lemonsqueezy_revenue::map_event(event, live_mode),
         }
     }
 }
@@ -403,7 +419,7 @@ async fn receive(
             }
             outcome
         }
-        Mapped::Refund(input) => {
+        Mapped::Refund(mut input) => {
             let held = (
                 input.idempotency_key.clone(),
                 input.refund_of.clone().unwrap_or_default(),
@@ -411,6 +427,13 @@ async fn receive(
                 input.currency.clone(),
                 input.occurred_at,
             );
+            if !cumulative_to_delta(tx, &d, &mut input).await? {
+                note(tx, p, site, &kind, "ignored", None).await?;
+                return Ok(ack(
+                    "ignored",
+                    json!({"reason": "an equal or larger refund total was already recorded"}),
+                ));
+            }
             match record_or_reject(tx, s, &d, input).await? {
                 Ok(Outcome::UnknownSale) => {
                     let (key, of, amount, currency, at) = held;
@@ -498,7 +521,7 @@ async fn apply_pending(
     .fetch_all(&mut **tx)
     .await?;
     for (key, amount, currency, at) in held {
-        let input = ConversionInput {
+        let mut input = ConversionInput {
             idempotency_key: key.clone(),
             kind: Some("refund".into()),
             event_name: None,
@@ -511,8 +534,10 @@ async fn apply_pending(
             refund_of: Some(payment.to_owned()),
         };
         // Whatever the outcome (recorded, duplicate or a rule violation), the hold is done.
-        if let Err(reason) = record_or_reject(tx, s, d, input).await? {
-            warning = Some(format!("Held refund rejected: {reason}"));
+        if cumulative_to_delta(tx, d, &mut input).await? {
+            if let Err(reason) = record_or_reject(tx, s, d, input).await? {
+                warning = Some(format!("Held refund rejected: {reason}"));
+            }
         }
         sqlx::query(
             "DELETE FROM revenue_pending_refunds WHERE site_id=$1 AND provider=$2 AND idempotency_key=$3",
@@ -524,4 +549,49 @@ async fn apply_pending(
         .await?;
     }
     Ok(warning)
+}
+
+/// Lemon Squeezy refund webhooks carry the cumulative refunded total. Rewrites `input.amount`
+/// to the part not yet recorded for the sale; returns `false` when nothing is left to add
+/// (a late, smaller total). A redelivery keeps its originally recorded amount so it stays a
+/// duplicate. Other providers report each refund separately and pass through unchanged.
+async fn cumulative_to_delta(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    d: &Delivery,
+    input: &mut ConversionInput,
+) -> Result<bool, ApiError> {
+    if d.p != Provider::LemonSqueezy {
+        return Ok(true);
+    }
+    let recorded: Option<f64> = sqlx::query_scalar(
+        "SELECT amount::float8 FROM revenue_conversions WHERE site_id=$1 AND idempotency_key=$2",
+    )
+    .bind(d.site)
+    .bind(&input.idempotency_key)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if let Some(amount) = recorded {
+        input.amount = amount;
+        return Ok(true);
+    }
+    // Deliveries for a connection are serialized by `receive`, so two totals cannot both
+    // add the same difference. Compared in numeric so rounding matches what is stored. With no sale yet the sum is
+    // zero and the cumulative total is held as-is.
+    let delta: f64 = sqlx::query_scalar(
+        "SELECT (round($3::float8::numeric,4) - COALESCE(sum(r.amount),0))::float8
+         FROM revenue_conversions sale JOIN revenue_conversions r ON r.refund_of=sale.id
+         WHERE sale.site_id=$1 AND sale.idempotency_key=$2 AND sale.kind='conversion'
+           AND sale.sandbox=$4",
+    )
+    .bind(d.site)
+    .bind(input.refund_of.as_deref().unwrap_or_default())
+    .bind(input.amount)
+    .bind(d.sandbox)
+    .fetch_one(&mut **tx)
+    .await?;
+    if delta <= 0.0 {
+        return Ok(false);
+    }
+    input.amount = delta;
+    Ok(true)
 }

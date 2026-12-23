@@ -168,6 +168,59 @@ Paddle sales are `unknown` unless attribution is enabled and you pass the buyer'
 - Credits, credit-note-only adjustments and `chargeback_reverse` are ignored, so a reversed chargeback stays counted as a refund.
 - The conversion window is 7 days; Paddle's retry schedule fits within it.
 
+## Lemon Squeezy adapter
+
+If you sell through Lemon Squeezy, you can connect a store webhook. Like the other adapters it is **off until you connect it**, uses the same pipeline (validation, idempotency, refund rules, currencies, opt-in attribution, held out-of-order refunds), and is configured per site.
+
+Slimlytics never asks for or stores a Lemon Squeezy API key and never calls Lemon Squeezy. It only receives webhooks signed with a secret you choose, so it **cannot change subscriptions, issue refunds or charge customers**.
+
+### Setup
+
+Owners and editors use **Insights → Lemon Squeezy sales and refunds** (viewers see status only).
+
+1. Click **Connect Lemon Squeezy**. Leave **Live mode** unchecked to start with your store's **test mode**. Slimlytics shows `https://…/api/integrations/lemonsqueezy/{connectionId}/webhook`.
+2. In Lemon Squeezy (test mode first), open **Settings → Webhooks → +**, paste that URL, and select `order_created`, `order_refunded`, `subscription_payment_success` and `subscription_payment_refunded`.
+3. Generate a random **signing secret** of 16–40 printable characters (for example `openssl rand -hex 16`), enter it in Lemon Squeezy and paste the same value into **Webhook signing secret**. Every webhook is refused until you do. Values starting with `eyJ` (Lemon Squeezy API keys) are rejected.
+4. Make a test-mode purchase (or use **Send test webhook**). The panel shows the last webhook's event, time and outcome and any refunds waiting for their sale.
+
+Webhooks carry `meta.test_mode`; it must match the connection (`liveMode=false` accepts only test-mode webhooks and vice versa), anything else is `ignored`. Test-mode sales use `test:` keys and are excluded from reports. To go live, disconnect and connect again with **Live mode** checked. **Disconnect** deletes the connection, the encrypted secret and Lemon Squeezy's held refunds (other providers on the same site are untouched); the URL then returns `404` and recorded revenue is kept.
+
+```text
+GET    /api/sites/{siteId}/integrations/lemonsqueezy
+PUT    /api/sites/{siteId}/integrations/lemonsqueezy   {"liveMode": false}                          → issues webhookPath
+PUT    /api/sites/{siteId}/integrations/lemonsqueezy   {"signingSecret": "…", "liveMode": false}
+DELETE /api/sites/{siteId}/integrations/lemonsqueezy
+POST   /api/integrations/lemonsqueezy/{connectionId}/webhook    (X-Signature required)
+```
+
+### How webhooks map
+
+| Lemon Squeezy webhook | Recorded as |
+| --- | --- |
+| `order_created` with `status` `paid` (or already `refunded`/`partial_refund`) and positive `total` | Conversion `purchase`, key `lemonsqueezy:order:{id}`, time `created_at` |
+| `subscription_payment_success` with a non-`initial` `billing_reason` | Conversion `subscription_payment`, key `lemonsqueezy:subscription-invoice:{id}` |
+| `subscription_payment_success` with `billing_reason=initial` | Ignored: the subscription's first payment is already counted by its `order_created` |
+| `order_refunded` / `subscription_payment_refunded` with positive `refunded_amount` | Refund of the order / invoice, key `…:{id}:refunded:{refunded_amount}`, time `refunded_at` |
+| Everything else (unpaid, zero total, wrong mode, other events) | Ignored with `200` |
+
+Lemon Squeezy reports the **cumulative** `refunded_amount`. Slimlytics records only the part not yet recorded for that sale: refunds of 20.00 then 50.00 total record 20.00 and 30.00. A redelivery is a `duplicate`; a late webhook with a smaller or equal total is `ignored`. Amounts are integers in the lowest denomination, converted with the same exponents as Stripe; currencies are never converted. `customer_id` is stored only as the site-keyed HMAC.
+
+### Delivery, retries and ordering
+
+- **Authenticity.** Requests need `X-Signature`: hex HMAC-SHA256 of the raw body with the connection's signing secret, compared in constant time. Missing, forged or tampered requests get `400`; unknown or disconnected endpoints get `404`.
+- **Tenant isolation, retries, out-of-order refunds and permanent failures** behave as for Stripe: each site has its own URL and secret; a refund before its order is held (`deferred`) and applied, cumulatively, when the sale arrives; rule violations return `200` with `status: "rejected"`, database failures `5xx` so Lemon Squeezy retries.
+
+### Attribution
+
+Sales are `unknown` unless attribution is enabled and you pass the buyer's request IP and User-Agent as checkout custom data `slimlytics_client_ip` and `slimlytics_user_agent` (`checkout[custom][…]` on checkout links or `checkout_data.custom` in the API). They arrive as `meta.custom_data`. The same consent caveats as Stripe metadata apply.
+
+### Limits
+
+- Lemon Squeezy signs no timestamp, so a captured webhook can be replayed; replays only ever produce `duplicate` because every key is idempotent.
+- `subscription_payment_refunded` for an `initial` invoice is ignored; that refund counts only if Lemon Squeezy also sends `order_refunded` for the order.
+- Lemon Squeezy reports no chargebacks or disputes as webhooks; they are not counted.
+- Signing secrets shorter than 16 characters (allowed by Lemon Squeezy) are refused to keep HMAC keys strong.
+
 ## Opt-in first-party attribution
 
 Attribution is **off by default**. While it is off, every conversion is recorded with the `unknown` channel. Owners and editors can turn it on or off with **Enable attribution** in the panel, or with:

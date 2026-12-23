@@ -130,6 +130,7 @@ Returns the complete JavaScript tracker plus a site initializer targeting the ex
 - `POST /api/conversions` with `X-Slimlytics-Server-Key` (idempotent server conversion/refund webhook), `GET|PUT /api/sites/{siteId}/revenue-attribution` (channel revenue report; opt-in toggle for editors); see [REVENUE_ATTRIBUTION.md](REVENUE_ATTRIBUTION.md)
 - `GET|PUT|DELETE /api/sites/{siteId}/integrations/stripe` (opt-in Stripe adapter setup status, connect, disconnect) and `POST /api/integrations/stripe/{connectionId}/webhook` (Stripe-signed events); see [REVENUE_ATTRIBUTION.md](REVENUE_ATTRIBUTION.md#stripe-adapter)
 - `GET|PUT|DELETE /api/sites/{siteId}/integrations/paddle` (opt-in Paddle Billing adapter setup status, connect with `secretKey`, disconnect) and `POST /api/integrations/paddle/{connectionId}/webhook` (`Paddle-Signature`-signed notifications); see [REVENUE_ATTRIBUTION.md](REVENUE_ATTRIBUTION.md#paddle-adapter)
+- `GET|PUT|DELETE /api/sites/{siteId}/integrations/lemonsqueezy` (opt-in Lemon Squeezy adapter setup status, connect with `signingSecret`, disconnect) and `POST /api/integrations/lemonsqueezy/{connectionId}/webhook` (`X-Signature`-signed webhooks); see [REVENUE_ATTRIBUTION.md](REVENUE_ATTRIBUTION.md#lemon-squeezy-adapter)
 - `GET /api/sites/{siteId}/web-vitals?from=2026-07-01&to=2026-07-28[&device=mobile][&path=/pricing]` (p75 LCP, INP and CLS with samples and coverage, by device, page and day; p75 is null below 20 samples; see [WEB_VITALS.md](WEB_VITALS.md))
 - `GET /api/sites/{siteId}/visitors`
 - `GET /api/sites/{siteId}/events`
