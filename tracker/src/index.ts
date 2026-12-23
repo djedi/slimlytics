@@ -346,7 +346,15 @@ export interface Tracker {
   destroy(): void;
 }
 
+interface VitalsScope {
+  cleanup: Array<() => void>;
+  stop?(): void;
+  sync(): boolean;
+  flush(): Promise<boolean>;
+}
+
 interface Delivery {
+  vitals?: VitalsScope;
   sending?: Promise<boolean>;
   failures: number;
   epoch: number;
@@ -366,8 +374,7 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
   const disposers: Array<() => void> = [];
   const batchSize = Math.max(1, options.batchSize ?? 10);
   const batchInterval = Math.max(50, options.batchInterval ?? 5_000);
-  let consentEpoch = 0;
-  let cancelVitals: (() => void) | undefined;
+
   let allowed = options.consent !== false && options.consent !== 'denied';
   let destroyed = false;
   let timer: number | undefined;
@@ -406,7 +413,7 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
   const discardIfIgnored = (force = false) => {
     if (force || isIgnored()) optOutGeneration += 1;
     if (queueGeneration === optOutGeneration) return false;
-    cancelVitals?.();
+    delivery.vitals?.stop?.();
     queueGeneration = optOutGeneration;
     discardQueue();
     return true;
@@ -577,13 +584,24 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
     });
   }
 
+  if (handoff?.previous && enabled()) {
+    const prior = pending.get(handoff.previous)?.(endpoint, options);
+    if (prior) {
+      delivery = Object.assign(prior.delivery, { enabled, finish });
+      if (delivery.vitals) Object.assign(delivery.vitals, { sync: discardIfIgnored, flush });
+      handoff.accepted?.();
+      prior.items.forEach(enqueue);
+      scheduleFlush();
+    }
+  }
+
   // Automatic events. Listeners are attached once per tracker (never per navigation) and read
   // only URLs, attributes the site author sets for analytics, and numeric positions: never form
   // values, DOM text, query strings or fragments.
   if (typeof window !== 'undefined' && typeof document !== 'undefined') {
-    const listen = (target: EventTarget, type: string, handler: (event: Event) => void, capture = true) => {
+    const listen = (target: EventTarget, type: string, handler: (event: Event) => void, capture = true, cleanup = disposers) => {
       target.addEventListener(type, handler, { capture, passive: true });
-      disposers.push(() => target.removeEventListener(type, handler, capture));
+      cleanup.push(() => target.removeEventListener(type, handler, capture));
     };
 
 
@@ -717,7 +735,11 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
 
     // Core Web Vitals: sampled once per tracker, observed passively and reported once, when the
     // page is first hidden. Values only: no element selectors, URLs or attribution details.
-    if (vitalsSampled(options.webVitals) && typeof PerformanceObserver !== 'undefined' && enabled() && !signals().gpc && !documentIgnored()) {
+    // Keep sampling, observers and retry timers with the document, not the interaction listeners.
+    const owner = delivery;
+    const inherited = owner.vitals;
+    const scope: VitalsScope = owner.vitals ??= { cleanup: [], sync: discardIfIgnored, flush };
+    if (!inherited && vitalsSampled(options.webVitals) && typeof PerformanceObserver !== 'undefined' && enabled() && !signals().gpc && !documentIgnored()) {
       const supported = (PerformanceObserver as { supportedEntryTypes?: readonly string[] }).supportedEntryTypes ?? [];
       const landing = pageUrl(false);
       const timestamp = initialPageTime ?? new Date().toISOString();
@@ -762,8 +784,8 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
         interactions.clear();
         observers.splice(0).forEach((observer) => observer.disconnect());
       };
-      cancelVitals = stop;
-      disposers.push(stop);
+      scope.stop = stop;
+      scope.cleanup.push(stop);
       if (lcpOpen) observe('largest-contentful-paint', (entry) => {
         if (lcpOpen && entry.startTime < firstHidden) lcp = entry.startTime;
       });
@@ -791,11 +813,11 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
         if (lcpOpen) drains.forEach((drain) => drain());
         lcpOpen = false;
       };
-      for (const type of ['keydown', 'pointerdown']) listen(window, type, closeLcp);
+      for (const type of ['keydown', 'pointerdown']) listen(window, type, closeLcp, true, scope.cleanup);
 
       const report = () => {
         applyIgnoreToggle();
-        discardIfIgnored();
+        scope.sync();
         if (reported) return;
         drains.forEach((drain) => drain());
         // ID gaps cannot reveal fast interactions after the last observed entry.
@@ -811,9 +833,9 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
         // GPC strips event properties, so vitals would be empty; ignored documents opt out.
         if (!landing || landing.length > 2048) return;
         const epoch = optOutGeneration;
-        const consentAtSend = consentEpoch;
-        const valid = () => epoch === optOutGeneration && consentAtSend === consentEpoch
-          && enabled() && !signals().gpc && !documentIgnored();
+        const consentAtSend = owner.epoch;
+        const valid = () => owner.vitals === scope && epoch === optOutGeneration && consentAtSend === owner.epoch
+          && owner.enabled() && !signals().gpc && !documentIgnored();
         if (!valid()) return;
         const events: TrackerEvent[] = [];
         for (const [metric, value] of values) {
@@ -832,12 +854,12 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
           } catch { /* same retry policy as a failed response */ }
           if (attempt >= MAX_RETRIES || !valid()) return;
           const timer = window.setTimeout(() => void deliver(event, attempt + 1), batchInterval * 2 ** attempt);
-          disposers.push(() => window.clearTimeout(timer));
+          scope.cleanup.push(() => window.clearTimeout(timer));
         };
         for (const event of events) void deliver(event);
       };
-      listen(document, 'visibilitychange', () => { if (document.visibilityState === 'hidden') report(); });
-      listen(window, 'pagehide', () => { report(); void flush(); });
+      listen(document, 'visibilitychange', () => { if (document.visibilityState === 'hidden') report(); }, true, scope.cleanup);
+      listen(window, 'pagehide', () => { report(); void scope.flush(); }, true, scope.cleanup);
     }
   }
 
@@ -847,15 +869,6 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
     disposers.push(() => document.removeEventListener('visibilitychange', onHidden));
   }
 
-  if (handoff?.previous && enabled()) {
-    const prior = pending.get(handoff.previous)?.(endpoint, options);
-    if (prior) {
-      delivery = Object.assign(prior.delivery, { enabled, finish });
-      handoff.accepted?.();
-      prior.items.forEach(enqueue);
-      scheduleFlush();
-    }
-  }
   const instance: Tracker = {
     page,
     event,
@@ -863,7 +876,7 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
     syncPrivacy() { discardIfIgnored(); },
     consent(value) {
       allowed = value === true || value === 'granted';
-      if (!allowed) { cancelVitals?.(); consentEpoch += 1; delivery.epoch += 1; discardQueue(); }
+      if (!allowed) { delivery.vitals?.stop?.(); delivery.epoch += 1; discardQueue(); }
     },
     async flush() {
       // An explicit router flush also covers events queued behind a successful request.
@@ -876,6 +889,7 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
       void flush();
       destroyed = true;
       clearTimer();
+      delivery.vitals?.cleanup.splice(0).forEach(dispose => dispose());
       disposers.splice(0).forEach((dispose) => dispose());
     }
   };
@@ -884,6 +898,10 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
       || discardIfIgnored() || !enabled()) return undefined;
     const items = queue.splice(0);
     items.forEach(item => queuedIds.delete(item.id));
+    if (JSON.stringify(next.webVitals) !== JSON.stringify(options.webVitals)) {
+      delivery.vitals?.cleanup.splice(0).forEach(dispose => dispose());
+      delivery.vitals = undefined;
+    }
     const prior = { items, delivery };
     delivery = { failures: 0, epoch: 0, enabled, finish };
     return prior;

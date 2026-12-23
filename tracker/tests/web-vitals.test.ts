@@ -1,3 +1,4 @@
+import { getNextAnalytics, resetNextAnalytics } from '../src/nextjs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   computeCls,
@@ -70,6 +71,7 @@ beforeEach(() => {
   history.replaceState({}, '', '/landing');
 });
 afterEach(() => {
+  resetNextAnalytics();
   tracker?.destroy();
   tracker = undefined;
   vi.unstubAllGlobals();
@@ -77,6 +79,25 @@ afterEach(() => {
 });
 
 describe('web vitals collection', () => {
+  it('keeps one landing measurement before and after Next.js tuning', () => {
+    sent = [];
+    const options: TrackerOptions = {
+      writeKey: '00000000-0000-4000-8000-000000000169', webVitals: true,
+      transport: async (_, payload) => { sent.push(...payload.events); return true; }
+    };
+    getNextAnalytics(options);
+    emit('largest-contentful-paint', [{ startTime: 123 }]);
+    history.pushState({}, '', '/pricing');
+    getNextAnalytics({ ...options, batchSize: 3 });
+    hide();
+    setVisibility('visible');
+    getNextAnalytics({ ...options, autoEvents: { forms: true } });
+    hide();
+    expect(vitals().map(e => e.properties?.metric)).toEqual(['LCP', 'CLS']);
+    expect(byMetric().LCP).toBe(123);
+    expect(vitals().every(e => new URL(e.url).pathname === '/landing')).toBe(true);
+  });
+
   it('is off unless explicitly enabled', async () => {
     start();
     expect(FakeObserver.instances).toHaveLength(0);
