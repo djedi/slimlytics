@@ -105,7 +105,18 @@ function observePrivacyFragments() {
   };
 }
 
-function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
+interface RouteState {
+  tracker: Tracker;
+  pageViews: number;
+  duplicatesSkipped: number;
+  lastRoute?: string;
+  lastRecorded?: string;
+}
+
+// Keep the unredacted deduplication key and core instance off the public API.
+const detach = new WeakMap<NextAnalytics, () => RouteState>();
+
+function createNextAnalytics(options: NextAnalyticsOptions, prior?: RouteState): NextAnalytics {
   const endpoint = options.endpoint ?? '/api/collect';
   const check = validatePublicWriteKey(options.writeKey);
   const key = check.ok ? options.writeKey!.trim() : undefined;
@@ -123,7 +134,12 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
 
   const { disabled: _disabled, writeKey: _writeKey, ...trackerOptions } = options;
   const tracker: Tracker | undefined = status === 'active'
-    ? createTracker({ ...trackerOptions, writeKey: key!, endpoint, autoTrack: false })
+    ? createTracker({ ...trackerOptions, writeKey: key!, endpoint, autoTrack: false }, prior && {
+      previous: prior.tracker,
+      accepted() {
+        ({ pageViews, duplicatesSkipped, lastRoute, lastRecorded } = prior);
+      }
+    })
     : undefined;
   if (status !== 'active' && typeof console !== 'undefined' && reason !== 'serverRender' && reason !== 'disabled') {
     console.warn(describeDiagnostics({ status, reason, endpoint, consent: consentState, pageViews, duplicatesSkipped }));
@@ -137,7 +153,7 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
     return id;
   };
 
-  return {
+  const analytics: NextAnalytics = {
     route(pathname, search) {
       if (!tracker) return undefined;
       const next = routeKey(pathname, search);
@@ -177,6 +193,7 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
       };
     },
     destroy() {
+      detach.delete(analytics);
       stopObserving?.();
       tracker?.consent(false); // Core destroy flushes; never drain a superseded configuration.
       tracker?.destroy();
@@ -184,6 +201,11 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
       reason = undefined;
     }
   };
+  if (tracker) detach.set(analytics, () => {
+    stopObserving?.();
+    return { tracker, pageViews, duplicatesSkipped, lastRoute, lastRecorded };
+  });
+  return analytics;
 }
 
 let current: { signature: string; transport: TrackerOptions['transport']; site: string | undefined; deniedByDefault: boolean; analytics: NextAnalytics } | undefined;
@@ -211,8 +233,8 @@ export function getNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
   const choice = current?.deniedByDefault === deniedByDefault
     ? current.analytics.diagnostics().consent : undefined;
   const consent = choice === 'denied' || current?.site === site ? choice ?? options.consent : options.consent;
+  const analytics = createNextAnalytics({ ...options, consent }, current && detach.get(current.analytics)?.());
   current?.analytics.destroy();
-  const analytics = createNextAnalytics({ ...options, consent });
   current = { signature, transport, site, deniedByDefault, analytics };
   return current.analytics;
 }

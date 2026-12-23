@@ -346,7 +346,10 @@ export interface Tracker {
   destroy(): void;
 }
 
-export function createTracker(options: TrackerOptions): Tracker {
+// Only transfer unsent events between live trackers with identical collection boundaries.
+const pending = new WeakMap<Tracker, (target: string, options: TrackerOptions) => TrackerEvent[] | undefined>();
+
+export function createTracker(options: TrackerOptions, handoff?: { previous: Tracker; accepted(): void }): Tracker {
   if (!options.writeKey?.trim()) throw new Error('Slimlytics: writeKey is required');
   const endpoint = collectorUrl(options.endpoint ?? '/api/collect', options.writeKey, options.appendWriteKey);
   const transport = options.transport ?? defaultTransport;
@@ -839,7 +842,14 @@ export function createTracker(options: TrackerOptions): Tracker {
     disposers.push(() => document.removeEventListener('visibilitychange', onHidden));
   }
 
-  return {
+  if (handoff && enabled()) {
+    const items = pending.get(handoff.previous)?.(endpoint, options);
+    if (items) {
+      handoff.accepted();
+      items.forEach(enqueue);
+    }
+  }
+  const instance: Tracker = {
     page,
     event,
     notFound,
@@ -857,6 +867,14 @@ export function createTracker(options: TrackerOptions): Tracker {
       disposers.splice(0).forEach((dispose) => dispose());
     }
   };
+  pending.set(instance, (target, next) => {
+    if (target !== endpoint || next.writeKey !== options.writeKey || next.transport !== options.transport
+      || discardIfIgnored() || !enabled()) return undefined;
+    const items = queue.splice(0);
+    items.forEach(item => queuedIds.delete(item.id));
+    return items;
+  });
+  return instance;
 }
 
 let singleton: Tracker | undefined;

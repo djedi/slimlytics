@@ -70,6 +70,9 @@ useEffect(() => {
   Your app must store the visitor's choice; the minimal example banner asks on every load.
 * `disabled: true` (example: `NEXT_PUBLIC_SLIMLYTICS_DISABLED=true`, or `NODE_ENV !== 'production'`)
   creates no tracker and sends nothing.
+* Changing batching or interaction settings preserves pending events and route deduplication while
+  both trackers allow collection with the same write key, resolved endpoint and transport. Keep custom
+  transports stable. Changing destinations, switching transports or disabling discards pending events.
 * Do Not Track, Global Privacy Control (`gpcMode`) and the visitor opt-out (`#slimlytics-ignore=on`)
   apply as with the script tag.
 

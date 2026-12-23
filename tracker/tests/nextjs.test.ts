@@ -224,6 +224,26 @@ describe('Next.js integration', () => {
     expect(replacement).toHaveBeenCalledOnce();
   });
 
+  it.each([1, 10])('keeps pending conversions and route identity across tuning (batch size %i)', async batchSize => {
+    const options = { writeKey, transport: send, batchSize, consent: false };
+    const first = getNextAnalytics(options);
+    first.consent(true);
+    first.route('/');
+    first.event('signup');
+    const next = getNextAnalytics({ ...options, batchSize: 5, autoEvents: { forms: false } });
+    next.route('/');
+    await next.flush();
+    expect(sentEvents(send).map(event => event.name ?? event.type)).toEqual(['page', 'signup']);
+    expect(next.diagnostics().pageViews).toBe(1);
+  });
+
+  it.each([{ disabled: true }, { writeKey: randomUUID() }, { endpoint: '/other' }])('discards pending events at a collection boundary %o', async change => {
+    const options = { writeKey, transport: send };
+    getNextAnalytics(options).event('private');
+    await getNextAnalytics({ ...options, ...change }).flush();
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it('keeps a runtime grant across batching changes without granting another site', async () => {
     const options = { writeKey, transport: send, consent: false };
     getNextAnalytics(options).consent('granted');
