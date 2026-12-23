@@ -37,6 +37,8 @@ pub struct Site {
     pub internal_domains: Vec<String>,
     /// Path patterns whose events are never collected; see `path_rules`.
     pub excluded_paths: Vec<String>,
+    /// Exact public pages with aggregate heatmaps; empty means off. See `heatmaps`.
+    pub heatmap_paths: Vec<String>,
     pub created_at: DateTime<Utc>,
 }
 
@@ -69,6 +71,11 @@ pub struct InternalDomainsInput {
 
 #[derive(Debug, Deserialize)]
 pub struct ExcludedPathsInput {
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct HeatmapPagesInput {
     pub paths: Vec<String>,
 }
 

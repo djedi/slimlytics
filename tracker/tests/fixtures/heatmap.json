@@ -1,0 +1,36 @@
+{
+  "note": "Synthetic. Shared by tracker/tests/heatmap.test.ts and backend/tests/heatmaps.rs so both sides agree on the grid and on which pages are eligible.",
+  "columns": 10,
+  "rows": 20,
+  "alignment": [
+    { "name": "phone hero button", "innerWidth": 390, "viewport": "mobile", "page": [390, 4000], "scroll": [0, 0], "client": [195, 400], "column": 5, "row": 2 },
+    { "name": "same button on a tablet", "innerWidth": 820, "viewport": "tablet", "page": [820, 3200], "scroll": [0, 0], "client": [410, 320], "column": 5, "row": 2 },
+    { "name": "same button on a desktop", "innerWidth": 1440, "viewport": "desktop", "page": [1440, 2000], "scroll": [0, 0], "client": [720, 200], "column": 5, "row": 2 },
+    { "name": "same button on a wide screen", "innerWidth": 1920, "viewport": "wide", "page": [1920, 2000], "scroll": [0, 0], "client": [960, 200], "column": 5, "row": 2 },
+    { "name": "same button after scrolling", "innerWidth": 1440, "viewport": "desktop", "page": [1440, 2000], "scroll": [0, 150], "client": [720, 50], "column": 5, "row": 2 },
+    { "name": "footer right edge", "innerWidth": 1440, "viewport": "desktop", "page": [1440, 2000], "scroll": [0, 1200], "client": [1439, 799], "column": 9, "row": 19 },
+    { "name": "horizontally scrolled page", "innerWidth": 400, "viewport": "mobile", "page": [800, 1000], "scroll": [400, 0], "client": [300, 10], "column": 8, "row": 0 },
+    { "name": "fixed header stays at the top", "innerWidth": 1440, "viewport": "desktop", "page": [1440, 2000], "scroll": [0, 1200], "client": [72, 20], "pinned": true, "column": 0, "row": 0 }
+  ],
+  "viewports": [
+    [320, "mobile"], [767, "mobile"], [768, "tablet"], [1023, "tablet"],
+    [1024, "desktop"], [1599, "desktop"], [1600, "wide"], [3840, "wide"]
+  ],
+  "eligiblePaths": [
+    ["/", "/"],
+    ["/pricing", "/pricing"],
+    ["/pricing/", "/pricing"],
+    ["/blog/2026/release-notes.html", "/blog/2026/release-notes.html"],
+    ["/blog/checkout-optimization", "/blog/checkout-optimization"],
+    ["/apple", "/apple"]
+  ],
+  "refusedPaths": [
+    "", "pricing", "/*", "/blog/*", "/pricing?plan=pro", "/pricing#faq", "/a b", "/caf%C3%A9",
+    "/login", "/Login/", "/login.php", "/sign-in", "/sign_up", "/wp-admin", "/wp-login.php",
+    "/account", "/account/orders", "/admin/reports", "/app", "/app/home", "/dashboard",
+    "/checkout", "/cart", "/billing", "/user/jane", "/settings", "/messages",
+    "/reset-password", "/invite/abc", "/verify", "/magic-link", "/oauth/callback",
+    "/report/1234567", "/share/0f8fad5bd9cb469fa165",
+    "/this-single-segment-is-longer-than-thirty-two"
+  ]
+}

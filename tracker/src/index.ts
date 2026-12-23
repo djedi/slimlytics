@@ -1,3 +1,6 @@
+import { HEATMAP_EVENT, heatmapOptionsFromScript, startHeatmap, type Heatmap, type HeatmapOptions } from './heatmap';
+export { HEATMAP_EVENT, heatmapOptionsFromScript, type HeatmapOptions };
+
 export type Consent = boolean | 'granted' | 'denied';
 export type EventProperties = Record<string, string | number | boolean | null>;
 
@@ -46,6 +49,8 @@ export interface TrackerOptions {
    * default 1) is the share of page loads that observe and report anything at all.
    */
   webVitals?: boolean | { sampleRate?: number };
+  /** Aggregate click and scroll heatmaps, only for the listed public pages. Off by default. */
+  heatmap?: HeatmapOptions;
 }
 
 export type WebVitalMetric = 'LCP' | 'INP' | 'CLS';
@@ -325,7 +330,23 @@ function automated(): boolean {
   return typeof navigator !== 'undefined' && navigator.webdriver === true;
 }
 
-export function toCollectInput(event: TrackerEvent) {
+export interface CollectInput {
+  name: string | undefined;
+  url: string;
+  properties: EventProperties;
+  eventId?: string;
+  title?: string;
+  referrer?: string;
+  occurredAt?: string;
+  screenWidth?: number;
+  privacyControl?: 'gpc';
+  trackerVersion?: string;
+  webdriver?: true;
+}
+
+export function toCollectInput(event: TrackerEvent): CollectInput {
+  // Aggregate bins only: no event id, time, title, referrer or screen size.
+  if (event.name === HEATMAP_EVENT) return { name: event.name, url: event.url, properties: event.properties ?? {} };
   const referrer = event.referrer?.trim() ? event.referrer : undefined;
   const privacyReduced = event.privacyControl === 'gpc';
   return {
@@ -394,6 +415,7 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
   let allowed = options.consent !== false && options.consent !== 'denied';
   let destroyed = false;
   let timer: number | undefined;
+  let heatmap: Heatmap | undefined;
 
   const clearTimer = () => {
     if (timer !== undefined) {
@@ -430,6 +452,7 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
     if (force || isIgnored()) optOutGeneration += 1;
     if (queueGeneration === optOutGeneration) return false;
     delivery.vitals?.stop?.();
+    heatmap?.drop();
     queueGeneration = optOutGeneration;
     discardQueue();
     return true;
@@ -501,6 +524,7 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
       properties
     });
     currentPage();
+    heatmap?.sync();
     return sent;
   };
   const page = (properties?: EventProperties) => {
@@ -750,6 +774,26 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
       for (const type of ['play', 'timeupdate', 'ended']) listen(document, type, onMedia);
     }
 
+    const heatmapAllowed = () => {
+      applyIgnoreToggle();
+      discardIfIgnored();
+      return enabled() && !signals().gpc && !automated() && !documentIgnored();
+    };
+    heatmap = startHeatmap(options.heatmap, {
+      key: endpoint,
+      allowed: heatmapAllowed,
+      listen,
+      onDispose: (dispose) => disposers.push(dispose),
+      // Sent once and never queued: a lost sample is harmless, a repeated one would count twice.
+      send: (path, properties) => {
+        const report: TrackerEvent = {
+          id: id(), type: 'event', timestamp: new Date().toISOString(),
+          url: location.origin + path, name: HEATMAP_EVENT, properties
+        };
+        void (async () => transport(endpoint, { sentAt: report.timestamp, events: [report] }, heatmapAllowed))().catch(() => false);
+      }
+    });
+
     // Core Web Vitals: sampled once per tracker, observed passively and reported once, when the
     // page is first hidden. Values only: no element selectors, URLs or attribution details.
     // Keep sampling, observers and retry timers with the document, not the interaction listeners.
@@ -893,7 +937,8 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
     syncPrivacy() { discardIfIgnored(); },
     consent(value) {
       allowed = value === true || value === 'granted';
-      if (!allowed) { delivery.vitals?.stop?.(); delivery.epoch += 1; discardQueue(); }
+      if (!allowed) { delivery.vitals?.stop?.(); heatmap?.drop(); delivery.epoch += 1; discardQueue(); }
+      else heatmap?.sync();
     },
     async flush() {
       // An explicit router flush also covers events queued behind a successful request.
@@ -948,13 +993,15 @@ export function trackerOptionsFromScript(script: HTMLScriptElement | null): Trac
     gpcMode: script.dataset.gpcMode === 'deny' ? 'deny' : 'reduce',
     consent: script.dataset.consent === 'denied' ? 'denied' : 'granted',
     ...autoEventOptionsFromScript(script),
-    ...webVitalsOptionsFromScript(script)
+    ...webVitalsOptionsFromScript(script),
+    ...heatmapOptionsFromScript(script)
   };
 }
 
 if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   (window as typeof window & { Slimlytics?: unknown }).Slimlytics = {
-    init, page, event, consent, notFound, createTracker, isIgnored, autoEventOptionsFromScript, webVitalsOptionsFromScript
+    init, page, event, consent, notFound, createTracker, isIgnored, autoEventOptionsFromScript, webVitalsOptionsFromScript,
+    heatmapOptionsFromScript
   };
   const options = trackerOptionsFromScript(document.currentScript as HTMLScriptElement | null);
   if (options) init(options);

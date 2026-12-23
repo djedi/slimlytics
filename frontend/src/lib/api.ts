@@ -35,7 +35,7 @@ export interface BillingStatus {
   checkoutAvailable?: boolean;
 }
 /** `serverWriteKey` and `proxyKey` are only returned to site owners and admins (`canManageKeys`); everyone gets the `…abcd` hints. */
-export interface Site { id: string; name: string; domain: string; writeKey: string; serverWriteKey?: string; proxyKey?: string; serverWriteKeyHint?: string; proxyKeyHint?: string; canManageKeys?: boolean; timezone?: string; allowedOrigins?: string[]; retentionDays?: number; antiAdblockServer: AntiAdblockServer; antiAdblockJsPath: string; antiAdblockBeaconPath: string; iconMode?: SiteIconMode; iconBackground?: string | null; iconBackgroundEnd?: string | null; iconForeground?: string | null; iconUpdatedAt?: string | null; internalDomains?: string[]; excludedPaths?: string[]; overview?: SiteOverview }
+export interface Site { id: string; name: string; domain: string; writeKey: string; serverWriteKey?: string; proxyKey?: string; serverWriteKeyHint?: string; proxyKeyHint?: string; canManageKeys?: boolean; timezone?: string; allowedOrigins?: string[]; retentionDays?: number; antiAdblockServer: AntiAdblockServer; antiAdblockJsPath: string; antiAdblockBeaconPath: string; iconMode?: SiteIconMode; iconBackground?: string | null; iconBackgroundEnd?: string | null; iconForeground?: string | null; iconUpdatedAt?: string | null; internalDomains?: string[]; excludedPaths?: string[]; heatmapPaths?: string[]; overview?: SiteOverview }
 export type SiteIconMode = 'initials' | 'favicon';
 /** Colors are #rrggbb; empty or null means automatic. */
 export interface SiteIconSettings { mode: SiteIconMode; background?: string | null; backgroundEnd?: string | null; foreground?: string | null }
@@ -408,6 +408,31 @@ export interface WebVitalsReport {
   devices: (WebVitalsBreakdown & { device: string })[];
   pages: (WebVitalsBreakdown & { path: string })[];
   trend: { date: string; metrics: WebVitalSummary[] }[];
+}
+export type HeatmapViewport = 'mobile' | 'tablet' | 'desktop' | 'wide';
+export interface HeatmapFilter { path?: string | null; viewport?: HeatmapViewport | null }
+/** Aggregate bins of one enabled page. Counts are sampled page views, rounded down to a multiple of `minCount`. */
+export interface HeatmapReport {
+  from: string;
+  to: string;
+  /** Enabled pages; empty while heatmaps are off. */
+  pages: string[];
+  path: string | null;
+  viewport: HeatmapViewport;
+  viewports: { viewport: HeatmapViewport; views: number | null }[];
+  columns: number;
+  rows: number;
+  minViews: number;
+  minCount: number;
+  retentionDays: number;
+  sufficient: boolean;
+  /** Null below `minViews`. */
+  views: number | null;
+  clicks: { row: number; column: number; views: number }[];
+  /** Some clicked cells had fewer than `minCount` views. */
+  clicksWithheld: boolean;
+  /** Views that saw each row; null means withheld, never zero. */
+  scroll: { row: number; views: number | null }[];
 }
 /** `insufficient` means too few eligible visitors; `incomplete` means the UTC day has not ended. */
 export type RetentionStatus = 'available' | 'insufficient' | 'incomplete' | 'unavailable';
@@ -795,6 +820,8 @@ export class ApiClient {
   }
   async updateSite(id: string, site: Partial<Site>) { return this.remember(normalizeSite(await this.request<WireSite>(`/sites/${id}`, { method: 'PUT', body: JSON.stringify(site) }, () => ({ ...demoSites[0], ...site, id })))); }
   async updateExcludedPaths(id: string, paths: string[]) { return this.remember(normalizeSite(await this.request<WireSite>(`/sites/${id}/excluded-paths`, { method: 'PUT', body: JSON.stringify({ paths }) }, () => ({ ...demoSites[0], id, excludedPaths: paths })))); }
+  /** Replaces the pages with heatmaps; pages left out lose their collected data. */
+  async updateHeatmapPages(id: string, paths: string[]) { return this.remember(normalizeSite(await this.request<WireSite>(`/sites/${id}/heatmap-pages`, { method: 'PUT', body: JSON.stringify({ paths }) }, () => ({ ...demoSites[0], id, heatmapPaths: paths })))); }
   async updateInternalDomains(id: string, domains: string[]) { return this.remember(normalizeSite(await this.request<WireSite>(`/sites/${id}/internal-domains`, { method: 'PUT', body: JSON.stringify({ domains }) }, () => ({ ...demoSites[0], id, internalDomains: domains })))); }
   async updateSiteIcon(id: string, settings: SiteIconSettings) { return normalizeSite(await this.request<WireSite>(`/sites/${id}/icon`, { method: 'PUT', body: JSON.stringify(settings) }, () => ({ ...demoSites[0], id, iconMode: settings.mode, iconBackground: settings.background || null, iconBackgroundEnd: settings.backgroundEnd || null, iconForeground: settings.foreground || null }))); }
   async updateAntiAdblock(id: string, settings: AntiAdblockSettings) { return normalizeSite(await this.request<WireSite>(`/sites/${id}/anti-adblock`, { method: 'PUT', body: JSON.stringify(settings) }, () => ({ ...demoSites[0], id, antiAdblockServer: settings.serverType, antiAdblockJsPath: settings.jsPath, antiAdblockBeaconPath: settings.beaconPath }))); }
@@ -998,6 +1025,11 @@ export class ApiClient {
     const device = filter.device ? `&device=${encodeURIComponent(filter.device)}` : '';
     const path = filter.path ? `&path=${encodeURIComponent(filter.path)}` : '';
     return this.request<WebVitalsReport>(`/sites/${id}/web-vitals?${dateQuery(period, this.zone(id))}${device}${path}`);
+  }
+  heatmap(id: string, period: Period = 28, filter: HeatmapFilter = {}) {
+    const path = filter.path ? `&path=${encodeURIComponent(filter.path)}` : '';
+    const viewport = filter.viewport ? `&viewport=${filter.viewport}` : '';
+    return this.request<HeatmapReport>(`/sites/${id}/heatmaps?${dateQuery(period, this.zone(id))}${path}${viewport}`);
   }
   retentionCohorts(id: string, period: Period = 28) { return this.request<RetentionCohortsReport>(`/sites/${id}/retention-cohorts?${dateQuery(period, this.zone(id))}`); }
   stripeRevenue(id: string) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`); }

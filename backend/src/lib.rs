@@ -13,6 +13,7 @@ pub mod destinations;
 pub mod enrichment;
 pub mod error;
 pub mod goals;
+pub mod heatmaps;
 pub mod identity;
 pub mod lemonsqueezy_revenue;
 pub mod maintenance;

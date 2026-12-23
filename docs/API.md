@@ -136,6 +136,7 @@ Returns the complete JavaScript tracker plus a site initializer targeting the ex
 - `GET|PUT|DELETE /api/sites/{siteId}/integrations/revenuecat` (opt-in RevenueCat adapter setup status, connect with `authorizationHeader`, disconnect) and `POST /api/integrations/revenuecat/{connectionId}/webhook` (`Authorization`-authenticated webhooks); see [REVENUE_ATTRIBUTION.md](REVENUE_ATTRIBUTION.md#revenuecat-adapter)
 - `GET /api/sites/{siteId}/web-vitals?from=2026-07-01&to=2026-07-28[&device=mobile][&path=/pricing]` (p75 LCP, INP and CLS with samples and coverage, by device, page and day; p75 is null below 20 samples; see [WEB_VITALS.md](WEB_VITALS.md))
 - `GET /api/sites/{siteId}/retention-cohorts?from=2026-07-01&to=2026-07-28` (share of each UTC day's visitors who came back later that day; retention across days is always `unavailable`; see [RETENTION_COHORTS.md](RETENTION_COHORTS.md))
+- `GET /api/sites/{siteId}/heatmaps?from=2026-07-01&to=2026-07-28[&path=/pricing][&viewport=mobile]` (aggregate click and scroll bins of one enabled page; hidden below 20 sampled views and withheld below 5 per bin) and `PUT /api/sites/{siteId}/heatmap-pages` with `{"paths": ["/pricing"]}` (owners and admins; pages left out lose their data); see [HEATMAPS.md](HEATMAPS.md)
 - `GET /api/sites/{siteId}/visitors`
 - `GET /api/sites/{siteId}/events`
 
@@ -177,7 +178,7 @@ The global tracker provides:
 - `notFound()`
 - `flush()`
 
-Initialization options include the collector endpoint, site write key, batching interval, automatic SPA/page tracking, granular automatic events (`autoEvents`, `scrollThresholds`), DNT/GPC behavior, and initial consent state. See [Automatic events](AUTO_EVENTS.md) for the opt-ins, event names, properties and privacy rules. Sampled Core Web Vitals (`webVitals`, `data-web-vitals`) are described in [WEB_VITALS.md](WEB_VITALS.md).
+Initialization options include the collector endpoint, site write key, batching interval, automatic SPA/page tracking, granular automatic events (`autoEvents`, `scrollThresholds`), DNT/GPC behavior, and initial consent state. See [Automatic events](AUTO_EVENTS.md) for the opt-ins, event names, properties and privacy rules. Sampled Core Web Vitals (`webVitals`, `data-web-vitals`) are described in [WEB_VITALS.md](WEB_VITALS.md), and aggregate heatmaps (`heatmap`, `data-heatmap-pages`) in [HEATMAPS.md](HEATMAPS.md).
 
 ### Ignore my visits
 

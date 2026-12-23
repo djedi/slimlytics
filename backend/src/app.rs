@@ -12,6 +12,8 @@ mod alert_routes;
 mod branding_routes;
 #[path = "app/briefings.rs"]
 mod briefing_routes;
+#[path = "app/heatmaps.rs"]
+mod heatmap_routes;
 #[path = "app/provider_revenue.rs"]
 mod provider_revenue_routes;
 #[path = "app/retention_cohorts.rs"]
@@ -659,6 +661,7 @@ pub fn app(state: AppState) -> Router {
         .merge(revenue_attribution_routes::routes())
         .merge(provider_revenue_routes::routes())
         .merge(web_vitals_routes::routes())
+        .merge(heatmap_routes::routes())
         .merge(retention_cohort_routes::routes())
         .merge(seo_task_routes::routes())
         .merge(alert_routes::routes())
@@ -1446,7 +1449,7 @@ async fn list_sites(
     caller: Caller,
 ) -> Result<Json<Vec<Value>>, ApiError> {
     let user = caller.user_id;
-    let sites: Vec<Site> = sqlx::query_as("SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.excluded_paths,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 AND ($2::uuid[] IS NULL OR s.id=ANY($2)) ORDER BY s.created_at").bind(user).bind(&caller.site_ids).fetch_all(&state.pool).await?;
+    let sites: Vec<Site> = sqlx::query_as("SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.excluded_paths,s.heatmap_paths,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 AND ($2::uuid[] IS NULL OR s.id=ANY($2)) ORDER BY s.created_at").bind(user).bind(&caller.site_ids).fetch_all(&state.pool).await?;
     let roles: HashMap<Uuid, String> = sqlx::query_as::<_, (Uuid, String)>(
         "SELECT site_id,role::text FROM site_memberships WHERE user_id=$1",
     )
@@ -1507,7 +1510,7 @@ async fn create_site(
     input.domain = canonical_domain(&input.domain)?;
     let mut tx = state.pool.begin().await?;
     billing_routes::ensure_site_allowance(&state, &mut tx, user).await?;
-    let site: Site = sqlx::query_as("INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,created_at")
+    let site: Site = sqlx::query_as("INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,heatmap_paths,created_at")
         .bind(input.name)
         .bind(input.domain)
         .bind(input.timezone)
@@ -1562,7 +1565,7 @@ async fn ensure_site(
         billing_routes::lock_account_sites(&mut tx, user).await?;
     }
     let inserted: Option<Site> = sqlx::query_as(
-        "INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) ON CONFLICT (lower(domain)) DO NOTHING RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,created_at",
+        "INSERT INTO sites(name,domain,timezone,allowed_origins,retention_days) VALUES($1,$2,$3,$4,$5) ON CONFLICT (lower(domain)) DO NOTHING RETURNING id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,heatmap_paths,created_at",
     )
     .bind(&input.name)
     .bind(&input.domain)
@@ -1583,7 +1586,7 @@ async fn ensure_site(
         (true, site)
     } else {
         let site = sqlx::query_as(
-            "SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.excluded_paths,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 AND lower(s.domain)=lower($2)",
+            "SELECT s.id,s.name,s.domain,s.timezone,s.allowed_origins,s.retention_days,s.write_key,s.server_write_key,s.proxy_key,s.anti_adblock_server,s.anti_adblock_js_path,s.anti_adblock_beacon_path,s.icon_mode,s.icon_background,s.icon_background_end,s.icon_foreground,s.icon_updated_at,s.internal_domains,s.excluded_paths,s.heatmap_paths,s.created_at FROM sites s JOIN site_memberships m ON m.site_id=s.id WHERE m.user_id=$1 AND lower(s.domain)=lower($2)",
         )
         .bind(user)
         .bind(&input.domain)
@@ -1805,7 +1808,7 @@ async fn site_keys(
     })))
 }
 async fn fetch_site(pool: &PgPool, id: Uuid) -> Result<Site, ApiError> {
-    sqlx::query_as("SELECT id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,created_at FROM sites WHERE id=$1").bind(id).fetch_optional(pool).await?.ok_or(ApiError::NotFound)
+    sqlx::query_as("SELECT id,name,domain,timezone,allowed_origins,retention_days,write_key,server_write_key,proxy_key,anti_adblock_server,anti_adblock_js_path,anti_adblock_beacon_path,icon_mode,icon_background,icon_background_end,icon_foreground,icon_updated_at,internal_domains,excluded_paths,heatmap_paths,created_at FROM sites WHERE id=$1").bind(id).fetch_optional(pool).await?.ok_or(ApiError::NotFound)
 }
 async fn update_site(
     State(state): State<AppState>,
@@ -2405,13 +2408,6 @@ async fn collect(
         );
         response_headers.insert(header::VARY, "Origin".parse().unwrap());
     }
-    let ids = derive_ids(
-        &state.identity_secret,
-        &site.to_string(),
-        &ip.to_string(),
-        ua,
-        at,
-    );
     let referrer = input
         .referrer
         .as_deref()
@@ -2458,6 +2454,30 @@ async fn collect(
     if path_excluded(&meta.excluded_paths, parsed.path()) {
         return Ok((response_headers, StatusCode::ACCEPTED));
     }
+    // Heatmap reports only add to daily counters: never stored, streamed or billed as events.
+    if input.name == crate::heatmaps::HEATMAP_EVENT {
+        let Some(bins) = crate::heatmaps::parse_bins(&input.properties) else {
+            record_collection_rejection(&state.pool, site, "invalid_heatmap").await;
+            return Err(ApiError::BadRequest("invalid heatmap report".into()));
+        };
+        if class == "human"
+            && input.privacy_control.is_none()
+            && !headers.contains_key("sec-gpc")
+            && !headers.contains_key("dnt")
+            && parsed.query().is_none()
+            && parsed.fragment().is_none()
+        {
+            heatmap_routes::record(&state.pool, site, &parsed, &bins).await?;
+        }
+        return Ok((response_headers, StatusCode::ACCEPTED));
+    }
+    let ids = derive_ids(
+        &state.identity_secret,
+        &site.to_string(),
+        &ip.to_string(),
+        ua,
+        at,
+    );
     let privacy_mode = match input.privacy_control.as_deref() {
         None => "standard",
         Some("gpc") => "gpc",

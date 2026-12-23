@@ -33,6 +33,7 @@ These are listed under “Later Features” or “Non-Goals for the MVP” in th
 - Scheduled reports and configurable external alerts
 - Public/password-protected dashboards and expanded team roles
 - Data imports
-- Heatmaps, uptime monitoring, white-labeling, and plugins
+- Heatmaps (since added as opt-in aggregates only, see [HEATMAPS.md](HEATMAPS.md))
+- Uptime monitoring, white-labeling, and plugins
 - Session replay, form capture, cross-site identity, ad profiles, and invasive fingerprinting
 - Native mobile analytics SDKs

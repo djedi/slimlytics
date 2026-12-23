@@ -233,6 +233,20 @@ pub async fn prune_auth_state(pool: &PgPool) -> Result<u64, sqlx::Error> {
     Ok(challenges + sessions)
 }
 
+/// Delete heatmap counters older than `heatmaps::RETENTION_DAYS`, or than the site's own
+/// retention when that is shorter.
+pub async fn prune_heatmaps(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query(
+        "DELETE FROM heatmap_bins h USING sites s
+         WHERE h.site_id=s.id
+           AND h.day <= (now() AT TIME ZONE s.timezone)::date - LEAST(s.retention_days,$1)",
+    )
+    .bind(crate::heatmaps::RETENTION_DAYS)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected())
+}
+
 /// Remove old SSE replay rows; live streams only replay recent events on reconnect.
 pub async fn prune_stream_events(pool: &PgPool, max_age_hours: i32) -> Result<u64, sqlx::Error> {
     let hours = max_age_hours.clamp(1, 168);
