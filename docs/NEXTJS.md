@@ -91,15 +91,16 @@ It detects Next.js as an SPA, CSP and origin problems.
 ## Credentials
 
 The write key is public: it only accepts events for allowed origins. Never put API tokens or server
-ingestion secrets in `NEXT_PUBLIC_*` variables, because Next.js inlines those into client bundles. The
-optional proxy in `next.config.mjs` reads a server-only `SLIMLYTICS_ORIGIN`.
+ingestion secrets in `NEXT_PUBLIC_*` variables, because Next.js inlines those into client bundles.
+Use the collector URL directly. Avoid external Next.js rewrites: they can forward application cookies
+and Authorization headers. Any first-party proxy must strip both before forwarding collection requests.
 
 ## Platform limits
 
 * The adapter requires a browser. On the server it reports `serverRender` and does nothing. Server
   components, route handlers and middleware are not tracked. Use [server ingestion](SERVER_INGESTION.md) for crawlers.
 * `NEXT_PUBLIC_*` values are inlined at build time. Rebuild after changing them.
-* Static exports (`output: 'export'`) cannot use the rewrite proxy. Point the endpoint at the Slimlytics host instead.
+* Static exports (`output: 'export'`) need a separate collector URL or proxy.
 * Prefetching does not record page views; only rendered routes do.
 * The installation check reads served HTML, and the npm integration is bundled JavaScript. So the
   `scriptTag` check may not see it. Confirm collection with the `ingestion` check or the Network panel.

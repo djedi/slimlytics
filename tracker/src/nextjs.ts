@@ -87,7 +87,7 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
   let pageViews = 0;
   let duplicatesSkipped = 0;
   let lastRoute: string | undefined;
-  let lastRecorded = false;
+  let lastRecorded: string | undefined;
 
   const { disabled: _disabled, writeKey: _writeKey, ...trackerOptions } = options;
   const tracker: Tracker | undefined = status === 'active'
@@ -99,7 +99,7 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
 
   const record = () => {
     const id = tracker?.page();
-    lastRecorded = Boolean(id);
+    lastRecorded = id;
     if (id) pageViews += 1;
     return id;
   };
@@ -118,6 +118,11 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
     consent(value) {
       if (!tracker) return;
       consentState = value === true || value === 'granted' ? 'granted' : 'denied';
+      // Revocation clears unsent events. Never replay a dispatched page or a custom event.
+      if (consentState === 'denied' && lastRecorded && tracker.isQueued(lastRecorded)) {
+        lastRecorded = undefined;
+        pageViews -= 1;
+      }
       tracker.consent(value);
       // The visitor accepted on this screen: count it once, without waiting for navigation.
       if (consentState === 'granted' && lastRoute !== undefined && !lastRecorded) record();

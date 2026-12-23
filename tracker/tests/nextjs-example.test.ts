@@ -29,6 +29,12 @@ describe('Next.js example', () => {
     }
   });
 
+  it('does not proxy application cookies via Next rewrites', () => {
+    for (const file of readdirSync(root).filter(name => name.startsWith('next.config.'))) {
+      expect(read(file)).not.toContain('rewrites');
+    }
+  });
+
   it('ships an empty env template without credentials', () => {
     const env = read('.env.example');
     expect(env).toMatch(/^NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY=$/m);

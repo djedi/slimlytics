@@ -64,6 +64,19 @@ describe('Next.js integration', () => {
     expect(events.every((e) => !e.url.includes('abc'))).toBe(true);
   });
 
+  it.each([true, false])('restores only discarded screens after consent returns (flushed: %s)', async (flushed) => {
+    const analytics = getNextAnalytics({ writeKey, transport: send });
+    analytics.route('/');
+    if (flushed) await analytics.flush();
+    analytics.event('discard');
+    analytics.consent(false);
+    analytics.consent(true);
+    analytics.consent(true);
+    analytics.route('/');
+    await analytics.flush();
+    expect(sentEvents(send).map(event => event.type)).toEqual(['page']);
+  });
+
   it('waits for consent, then records the current screen once', async () => {
     const analytics = getNextAnalytics({ writeKey, transport: send, consent: 'denied' });
     analytics.route('/', '');
