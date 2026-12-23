@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slimlytics-django"
+version = "1.4.0"
+description = "Cookieless Slimlytics analytics for Django templates"
+license = "MIT"
+requires-python = ">=3.10"
+dependencies = ["Django>=5.2"]
+# Unreleased: this classifier makes package indexes reject accidental uploads.
+classifiers = ["Private :: Do Not Upload", "Framework :: Django"]
+
+[tool.setuptools]
+packages = ["slimlytics_django", "slimlytics_django.templatetags"]
+
+[tool.setuptools.package-data]
+slimlytics_django = ["templates/slimlytics_django/*.html", "static/slimlytics_django/*.js"]

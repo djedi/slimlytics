@@ -1,0 +1,48 @@
+name: Django integration
+
+on:
+  pull_request:
+    paths:
+      - tracker/**
+      - .github/workflows/django-integration.yml
+  push:
+    branches: [main]
+    paths:
+      - tracker/**
+      - .github/workflows/django-integration.yml
+
+permissions:
+  contents: read
+
+jobs:
+  django:
+    # PR code (including forks) only runs on a fresh GitHub-hosted VM here. Uses its Python 3.12.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        django: ["5.2", "6.0"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the static script
+        working-directory: tracker
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Install the app as a user would
+        env:
+          DJANGO: ${{ matrix.django }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet "Django~=$DJANGO.0" ./tracker/django
+      - name: Test the template tag and system checks
+        working-directory: tracker/django
+        run: '"$RUNNER_TEMP/venv/bin/python" -m django test --settings tests.settings'
+      - name: Check and test the example with the installed package
+        working-directory: tracker/examples/django
+        env:
+          SLIMLYTICS_DISABLED: "true"
+        run: |
+          "$RUNNER_TEMP/venv/bin/python" manage.py check --fail-level WARNING
+          "$RUNNER_TEMP/venv/bin/python" manage.py test

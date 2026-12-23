@@ -1,0 +1,4 @@
+# Built by `npm run build` in tracker/
+/slimlytics_django/static/
+*.egg-info/
+.venv/

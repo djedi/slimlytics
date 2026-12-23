@@ -1,5 +1,6 @@
 {
   "extends": "./tsconfig.json",
   "compilerOptions": { "rootDir": "src", "emitDeclarationOnly": true, "types": [] },
-  "include": ["src"]
+  "include": ["src"],
+  "exclude": ["src/django.ts", "src/django-static.ts"]
 }
