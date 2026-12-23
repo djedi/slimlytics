@@ -50,7 +50,19 @@ export interface BriefingPreview {
   period: { from: string; to: string; timezone: string };
 }
 
-export const WEEKDAYS = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
+/** A portfolio's white-label reports: the same schedule, sent to the caller's own address. */
+export type ClientReportSettings = Pick<BriefingSettings, 'email' | 'emailAvailable' | 'emailVerified' | 'subscriptions'>;
+
+export interface ClientReportPreview {
+  cadence: BriefingCadence;
+  subject: string;
+  text: string;
+  /** Only ever shown in a fully sandboxed iframe. */
+  html: string;
+  period: { from: string; to: string; timezone: string };
+}
+
+export const WEEKDAYS =['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'];
 export const CADENCE_LABEL: Record<BriefingCadence, string> = { daily: 'Daily briefing', weekly: 'Weekly report' };
 
 export const hourLabel = (hour: number) => `${String(hour).padStart(2, '0')}:00`;

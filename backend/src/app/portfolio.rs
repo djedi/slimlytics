@@ -40,24 +40,32 @@ async fn get_portfolio(
     .bind(user)
     .fetch_all(&state.pool)
     .await?;
-    let groups: Vec<(Uuid, String, Vec<Uuid>)> = sqlx::query_as(
+    let groups: Vec<(Uuid, String, Vec<Uuid>, Option<Value>)> = sqlx::query_as(&format!(
         "SELECT p.id, p.name,
-                COALESCE(array_agg(ps.site_id ORDER BY ps.site_id) FILTER (WHERE ps.site_id IS NOT NULL), '{}')
+                COALESCE(array_agg(ps.site_id ORDER BY ps.site_id) FILTER (WHERE ps.site_id IS NOT NULL), '{{}}'),
+                {BRAND_SUMMARY}
          FROM portfolios p LEFT JOIN portfolio_sites ps ON ps.portfolio_id=p.id
          WHERE p.user_id=$1
-         GROUP BY p.id ORDER BY lower(p.name), p.id",
-    )
+         GROUP BY p.id ORDER BY lower(p.name), p.id"
+    ))
     .bind(user)
     .fetch_all(&state.pool)
     .await?;
     Ok(Json(json!({
         "favorites": favorites,
-        "groups": groups.into_iter().map(|(id, name, sites)| group_json(id, &name, &sites)).collect::<Vec<_>>(),
+        "groups": groups
+            .into_iter()
+            .map(|(id, name, sites, brand)| group_json(id, &name, &sites, brand))
+            .collect::<Vec<_>>(),
     })))
 }
 
-fn group_json(id: Uuid, name: &str, site_ids: &[Uuid]) -> Value {
-    json!({"id": id, "name": name, "siteIds": site_ids})
+/// White-label branding (#161) in brief: whether a group has it, and what clients may see.
+const BRAND_SUMMARY: &str = "(SELECT jsonb_build_object('displayName', b.display_name, \
+     'template', b.template) FROM portfolio_brands b WHERE b.portfolio_id=p.id)";
+
+fn group_json(id: Uuid, name: &str, site_ids: &[Uuid], brand: Option<Value>) -> Value {
+    json!({"id": id, "name": name, "siteIds": site_ids, "brand": brand})
 }
 
 fn clean_name(name: &str) -> Result<String, ApiError> {
@@ -146,7 +154,10 @@ async fn create_group(
             .map_err(map_conflict)?;
     replace_sites(&mut tx, id, user, &sites).await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(group_json(id, &name, &sites))))
+    Ok((
+        StatusCode::CREATED,
+        Json(group_json(id, &name, &sites, None)),
+    ))
 }
 
 async fn update_group(
@@ -162,9 +173,10 @@ async fn update_group(
         None => None,
     };
     let mut tx = state.pool.begin().await?;
-    let name: String = sqlx::query_scalar(
-        "UPDATE portfolios SET name=COALESCE($3,name) WHERE id=$1 AND user_id=$2 RETURNING name",
-    )
+    let (name, brand): (String, Option<Value>) = sqlx::query_as(&format!(
+        "UPDATE portfolios p SET name=COALESCE($3,p.name) WHERE p.id=$1 AND p.user_id=$2
+         RETURNING p.name, {BRAND_SUMMARY}"
+    ))
     .bind(group)
     .bind(user)
     .bind(new_name)
@@ -182,7 +194,7 @@ async fn update_group(
     .fetch_all(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(Json(group_json(group, &name, &sites)))
+    Ok(Json(group_json(group, &name, &sites, brand)))
 }
 
 async fn delete_group(
@@ -202,7 +214,7 @@ async fn delete_group(
 }
 
 // Membership may disappear between validation and the foreign key check.
-fn membership_error(error: sqlx::Error) -> ApiError {
+pub(super) fn membership_error(error: sqlx::Error) -> ApiError {
     if error
         .as_database_error()
         .is_some_and(|db| db.is_foreign_key_violation())

@@ -3,7 +3,8 @@
   // the unlock for this tab only (sessionStorage), so closing the tab forgets it.
   import { onMount } from 'svelte';
   import SharedDashboard from '#lib/components/SharedDashboard.svelte';
-  import { accessKey, fetchShared, unlockShared, type SharedView } from '#lib/shares.ts';
+  import { safeLogo } from '#lib/branding.ts';
+  import { accessKey, fetchShared, sharedTitle, unlockShared, type SharedView } from '#lib/shares.ts';
 
   let { token, base, embed = false }: { token: string; base: string; embed?: boolean } = $props();
 
@@ -54,7 +55,21 @@
   onMount(() => {
     void load();
   });
+
+  // Without attribution the browser tab must not show the product's icon either.
+  $effect(() => {
+    if (!view || view.attribution) return;
+    const icon = (!view.locked && safeLogo(view.brand?.logo)) || 'data:,';
+    const restore = [...document.head.querySelectorAll('link[rel="icon"], link[rel="apple-touch-icon"]')].map((link) => {
+      const previous = link.getAttribute('href') ?? '';
+      link.setAttribute('href', icon);
+      return () => link.setAttribute('href', previous);
+    });
+    return () => restore.forEach((undo) => undo());
+  });
 </script>
+
+<svelte:head><title>{sharedTitle(view)}</title></svelte:head>
 
 {#if error}
   <main class="shared-message" id="main"><p role="alert">{error}</p></main>

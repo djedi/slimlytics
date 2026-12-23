@@ -41,7 +41,7 @@ impl Cadence {
             Cadence::Weekly => 7,
         }
     }
-    fn noun(self) -> &'static str {
+    pub(crate) fn noun(self) -> &'static str {
         match self {
             Cadence::Daily => "daily briefing",
             Cadence::Weekly => "weekly report",
@@ -175,7 +175,7 @@ pub struct EmailContent {
 }
 
 /// Single-line, control-free text for user-provided names and task text.
-fn clean(value: &str, max: usize) -> String {
+pub(crate) fn clean(value: &str, max: usize) -> String {
     let cleaned: String = value
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
@@ -263,17 +263,32 @@ pub fn top_action(b: &Briefing) -> String {
     "Nothing needs your attention right now.".into()
 }
 
-fn period_days(b: &Briefing) -> i64 {
+pub(crate) fn period_days(b: &Briefing) -> i64 {
     (b.to - b.from).num_days() + 1
 }
 
-fn period_label(b: &Briefing) -> String {
+pub(crate) fn period_label(b: &Briefing) -> String {
     let fmt = |d: NaiveDate| d.format("%a %-d %b %Y").to_string();
     if b.from == b.to {
         fmt(b.to)
     } else {
         format!("{} – {}", fmt(b.from), fmt(b.to))
     }
+}
+
+/// "12 visitors from AI assistants (+200%)", over every site in the briefing.
+pub(crate) fn ai_visitors_label(b: &Briefing) -> String {
+    let now: i64 = b.sites.iter().map(|s| s.ai_visitors).sum();
+    let before: i64 = b.sites.iter().map(|s| s.previous_ai_visitors).sum();
+    format!(
+        "{} visitors from AI assistants ({})",
+        thousands(now),
+        if b.sites.iter().all(|s| s.comparison_available) {
+            change_label(now, before)
+        } else {
+            "comparison unavailable".into()
+        }
+    )
 }
 
 /// The deterministic email. Identical input always gives identical text; an optional AI summary
@@ -423,17 +438,7 @@ pub fn compose(
     }
     line("");
     line("AI REFERRALS");
-    let ai: i64 = b.sites.iter().map(|s| s.ai_visitors).sum();
-    let ai_previous: i64 = b.sites.iter().map(|s| s.previous_ai_visitors).sum();
-    line(&format!(
-        "  {} visitors from AI assistants ({})",
-        thousands(ai),
-        if comparisons_available {
-            change_label(ai, ai_previous)
-        } else {
-            "comparison unavailable".into()
-        }
-    ));
+    line(&format!("  {}", ai_visitors_label(b)));
     for s in b.sites.iter().filter(|s| s.ai_visitors > 0) {
         line(&format!(
             "  {}: {} ({})",
@@ -599,13 +604,26 @@ pub fn verify_unsubscribe_token(secret: &[u8], token: &str) -> Option<Uuid> {
     bool::from(mac.as_slice().ct_eq(&token_mac(secret, id))).then_some(id)
 }
 
+/// An image shown inside an HTML email, referenced by its Content-ID.
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InlineImage {
+    pub content_type: String,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OutgoingEmail {
     pub to: String,
     pub subject: String,
     pub text: String,
     pub unsubscribe_url: String,
     pub message_id: String,
+    /// Sender display name for client reports (#161); `None` is "Slimlytics".
+    pub from_name: Option<String>,
+    /// An HTML alternative to `text`, for branded client reports.
+    pub html: Option<String>,
+    /// The brand logo `html` refers to.
+    pub logo: Option<InlineImage>,
 }
 
 /// A conservative address check that also rules out header and SMTP command injection.
@@ -624,18 +642,85 @@ pub fn valid_address(value: &str) -> bool {
         })
 }
 
-/// RFC 5322 message: UTF-8 text/plain, base64 body, one-click unsubscribe (RFC 8058).
+/// RFC 2047 encoded words of at most 75 characters each.
+fn encoded_words(value: &str) -> Vec<String> {
+    let mut words = vec![];
+    let mut remaining = value;
+    while !remaining.is_empty() {
+        let end = remaining.floor_char_boundary(39);
+        words.push(format!(
+            "=?utf-8?B?{}?=",
+            STANDARD.encode(&remaining[..end])
+        ));
+        remaining = &remaining[end..];
+    }
+    words
+}
+
+fn base64_lines(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in STANDARD.encode(bytes).as_bytes().chunks(76) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Every part is base64, so these boundaries can never occur inside one.
+const ALTERNATIVE: &str = "=_alternative";
+const RELATED: &str = "=_related";
+
+/// The text part, then the HTML part together with its inline logo.
+fn multipart_body(text: &str, html: &str, logo: Option<&InlineImage>) -> String {
+    let part = |headers: &str, body: &[u8]| {
+        format!(
+            "{headers}\r\nContent-Transfer-Encoding: base64\r\n\r\n{}",
+            base64_lines(body)
+        )
+    };
+    let mut out = format!(
+        "--{ALTERNATIVE}\r\n{}--{ALTERNATIVE}\r\n\
+         Content-Type: multipart/related; boundary=\"{RELATED}\"\r\n\r\n--{RELATED}\r\n{}",
+        part("Content-Type: text/plain; charset=utf-8", text.as_bytes()),
+        part("Content-Type: text/html; charset=utf-8", html.as_bytes()),
+    );
+    if let Some(logo) = logo {
+        let headers = format!(
+            "Content-Type: {}\r\nContent-ID: <{}>\r\nContent-Disposition: inline",
+            clean(&logo.content_type, 40),
+            crate::branding::LOGO_CID
+        );
+        out.push_str(&format!("--{RELATED}\r\n{}", part(&headers, &logo.body)));
+    }
+    out.push_str(&format!("--{RELATED}--\r\n--{ALTERNATIVE}--\r\n"));
+    out
+}
+
+/// RFC 5322 message: UTF-8 text/plain (plus HTML for client reports), base64 bodies, one-click
+/// unsubscribe (RFC 8058).
 pub fn render_message(from: &str, email: &OutgoingEmail, date: DateTime<Utc>) -> String {
-    let body = STANDARD.encode(email.text.as_bytes());
+    let sender = email
+        .from_name
+        .as_deref()
+        .map(|name| encoded_words(&clean(name, 80)).join(" "))
+        .unwrap_or_else(|| "Slimlytics".into());
+    let (content_type, encoding) = if email.html.is_some() {
+        (
+            format!("multipart/alternative; boundary=\"{ALTERNATIVE}\""),
+            "7bit",
+        )
+    } else {
+        ("text/plain; charset=utf-8".into(), "base64")
+    };
     let mut out = String::new();
     for (name, value) in [
-        ("From", format!("Slimlytics <{from}>")),
+        ("From", format!("{sender} <{from}>")),
         ("To", format!("<{}>", email.to)),
         ("Date", date.to_rfc2822()),
         ("Message-ID", format!("<{}>", email.message_id)),
         ("MIME-Version", "1.0".into()),
-        ("Content-Type", "text/plain; charset=utf-8".into()),
-        ("Content-Transfer-Encoding", "base64".into()),
+        ("Content-Type", content_type),
+        ("Content-Transfer-Encoding", encoding.into()),
         ("Auto-Submitted", "auto-generated".into()),
         ("List-Unsubscribe", format!("<{}>", email.unsubscribe_url)),
         ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click".into()),
@@ -647,23 +732,17 @@ pub fn render_message(from: &str, email: &OutgoingEmail, date: DateTime<Utc>) ->
     }
     // Leave room for the field name and RFC 2047 delimiters on the first line.
     let subject = clean(&email.subject, 200);
-    let mut remaining = subject.as_str();
     out.push_str("Subject:");
-    while !remaining.is_empty() {
-        let end = remaining.floor_char_boundary(39);
-        out.push_str(&format!(
-            " =?utf-8?B?{}?=\r\n",
-            STANDARD.encode(&remaining[..end])
-        ));
-        remaining = &remaining[end..];
+    for word in encoded_words(&subject) {
+        out.push_str(&format!(" {word}\r\n"));
     }
     if subject.is_empty() {
         out.push_str("\r\n");
     }
     out.push_str("\r\n");
-    for chunk in body.as_bytes().chunks(76) {
-        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
-        out.push_str("\r\n");
+    match &email.html {
+        Some(html) => out.push_str(&multipart_body(&email.text, html, email.logo.as_ref())),
+        None => out.push_str(&base64_lines(email.text.as_bytes())),
     }
     out
 }
@@ -1288,6 +1367,7 @@ mod tests {
             text: ".hidden\nRésumé line\n".into(),
             unsubscribe_url: "https://app.example.test/api/briefings/unsubscribe?token=t".into(),
             message_id: format!("{}@slimlytics", Uuid::new_v4()),
+            ..Default::default()
         }
     }
 

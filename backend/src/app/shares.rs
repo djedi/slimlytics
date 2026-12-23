@@ -54,6 +54,8 @@ struct CreateInput {
     attribution: Option<bool>,
     /// Badges only: `milestone` (default) or `exact`.
     precision: Option<String>,
+    /// Applies one of the caller's portfolio brands (#161). Not for badges.
+    portfolio_id: Option<Uuid>,
 }
 
 #[derive(Deserialize)]
@@ -68,6 +70,8 @@ struct UpdateInput {
     expires_at: Option<Option<DateTime<Utc>>>,
     attribution: Option<bool>,
     precision: Option<String>,
+    #[serde(default, deserialize_with = "nullable")]
+    portfolio_id: Option<Option<Uuid>>,
 }
 
 #[derive(Deserialize)]
@@ -92,12 +96,20 @@ struct LinkRow {
     created_at: DateTime<Utc>,
     updated_at: DateTime<Utc>,
     badge_precision: String,
+    portfolio_id: Option<Uuid>,
+    /// `None` when unbranded, or while the branding does not apply to this site.
+    brand_name: Option<String>,
     #[sqlx(default)]
     excluded_paths: Vec<String>,
 }
 
 const LINK_COLUMNS: &str = "id,site_id,kind,label,token_hint,metrics,range_days,password_hash,\
-     expires_at,attribution,revoked_at,last_viewed_at,created_at,updated_at,badge_precision";
+     expires_at,attribution,revoked_at,last_viewed_at,created_at,updated_at,badge_precision,portfolio_id,\
+     (SELECT b.display_name FROM portfolio_brands b \
+        JOIN portfolio_sites ps ON ps.portfolio_id=b.portfolio_id AND ps.site_id=share_links.site_id \
+        JOIN site_memberships bm ON bm.site_id=ps.site_id AND bm.user_id=b.user_id \
+          AND bm.role IN ('owner','admin') \
+        WHERE b.portfolio_id=share_links.portfolio_id) AS brand_name";
 
 impl LinkRow {
     fn status(&self, now: DateTime<Utc>) -> &'static str {
@@ -123,6 +135,10 @@ impl LinkRow {
             "expiresAt": self.expires_at,
             "attribution": self.attribution,
             "precision": (self.kind == "badge").then_some(&self.badge_precision),
+            "branding": self.portfolio_id.map(|_| json!({
+                "name": self.brand_name,
+                "active": self.brand_name.is_some(),
+            })),
             "status": self.status(Utc::now()),
             "revokedAt": self.revoked_at,
             "lastViewedAt": self.last_viewed_at,
@@ -154,6 +170,57 @@ async fn lock_manager(tx: &mut sqlx::PgConnection, user: Uuid, site: Uuid) -> Re
         return Err(ApiError::Forbidden);
     }
     Ok(())
+}
+
+fn may_brand(caller: &Caller, kind: &str) -> Result<(), ApiError> {
+    if kind == "badge" {
+        return Err(bad("badges cannot carry client branding".into()));
+    }
+    // Site-limited keys cannot see portfolios, so they cannot publish with one either.
+    if caller.site_ids.is_some() {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(())
+}
+
+/// Branding may only be applied by the user who owns it, to a site in that portfolio.
+async fn lock_brand_for_site(
+    tx: &mut sqlx::PgConnection,
+    user: Uuid,
+    site: Uuid,
+    portfolio: Uuid,
+) -> Result<(), ApiError> {
+    sqlx::query_scalar::<_, Uuid>(
+        "SELECT b.portfolio_id FROM portfolio_brands b
+         JOIN portfolio_sites ps ON ps.portfolio_id=b.portfolio_id AND ps.site_id=$3
+         WHERE b.portfolio_id=$1 AND b.user_id=$2 FOR SHARE OF b,ps",
+    )
+    .bind(portfolio)
+    .bind(user)
+    .bind(site)
+    .fetch_optional(tx)
+    .await?
+    .map(|_| ())
+    .ok_or(ApiError::NotFound)
+}
+
+/// Checks the metrics against the template and holds it stable, so a concurrent template change
+/// either sees this link and narrows it, or is seen here.
+async fn lock_template(
+    tx: &mut sqlx::PgConnection,
+    portfolio: Uuid,
+    metrics: &[String],
+) -> Result<(), ApiError> {
+    let key: Option<String> =
+        sqlx::query_scalar("SELECT template FROM portfolio_brands WHERE portfolio_id=$1 FOR SHARE")
+            .bind(portfolio)
+            .fetch_optional(tx)
+            .await?;
+    let template = key
+        .as_deref()
+        .and_then(crate::branding::template)
+        .ok_or(ApiError::NotFound)?;
+    crate::branding::metrics_allowed(template, metrics).map_err(bad)
 }
 
 async fn fetch_link(pool: &PgPool, site: Uuid, id: Uuid) -> Result<LinkRow, ApiError> {
@@ -223,6 +290,9 @@ async fn create_link(
     } else {
         DEFAULT_PRECISION.to_owned()
     };
+    if input.portfolio_id.is_some() {
+        may_brand(&caller, &kind)?;
+    }
     let expires_at = validate_expiry(input.expires_at, Utc::now()).map_err(bad)?;
     let password_hash = match input.password {
         Some(password) => Some(hash_password(password).await?),
@@ -236,6 +306,10 @@ async fn create_link(
         .execute(&mut *tx)
         .await?;
     lock_manager(&mut tx, caller.user_id, site).await?;
+    if let Some(portfolio) = input.portfolio_id {
+        lock_brand_for_site(&mut tx, caller.user_id, site, portfolio).await?;
+        lock_template(&mut tx, portfolio, &metrics).await?;
+    }
     let active: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM share_links WHERE site_id=$1 AND revoked_at IS NULL
            AND (expires_at IS NULL OR expires_at > now())",
@@ -250,8 +324,8 @@ async fn create_link(
     }
     let row: LinkRow = sqlx::query_as(&format!(
         "INSERT INTO share_links(site_id,created_by,kind,label,token_hash,token_hint,metrics,
-           range_days,password_hash,expires_at,attribution,badge_precision)
-         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING {LINK_COLUMNS}"
+           range_days,password_hash,expires_at,attribution,badge_precision,portfolio_id)
+         VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING {LINK_COLUMNS}"
     ))
     .bind(site)
     .bind(caller.user_id)
@@ -265,6 +339,7 @@ async fn create_link(
     .bind(expires_at)
     .bind(input.attribution.unwrap_or(true))
     .bind(&precision)
+    .bind(input.portfolio_id)
     .fetch_one(&mut *tx)
     .await?;
     tx.commit().await?;
@@ -330,12 +405,23 @@ async fn update_link(
         Some(None) => None,
         None => current.password_hash.clone(),
     };
+    if let Some(Some(_)) = input.portfolio_id {
+        may_brand(&caller, &current.kind)?;
+    }
+    let portfolio = input.portfolio_id.unwrap_or(current.portfolio_id);
     let mut tx = state.pool.begin().await?;
     lock_manager(&mut tx, caller.user_id, site).await?;
+    if let Some(Some(chosen)) = input.portfolio_id {
+        lock_brand_for_site(&mut tx, caller.user_id, site, chosen).await?;
+    }
+    // Any manager may edit a branded link, but only within its client-safe template.
+    if let Some(portfolio) = portfolio {
+        lock_template(&mut tx, portfolio, &metrics).await?;
+    }
     // updated_at is part of the cache key, so the next view recomputes with the new settings.
     let row: LinkRow = sqlx::query_as(&format!(
         "UPDATE share_links SET label=$3,metrics=$4,range_days=$5,expires_at=$6,password_hash=$7,
-           attribution=$8,badge_precision=$10,updated_at=clock_timestamp()
+           attribution=$8,badge_precision=$10,portfolio_id=$11,updated_at=clock_timestamp()
          WHERE id=$1 AND site_id=$2 AND revoked_at IS NULL AND updated_at=$9
            AND (expires_at IS NULL OR expires_at > clock_timestamp()) RETURNING {LINK_COLUMNS}"
     ))
@@ -349,6 +435,7 @@ async fn update_link(
     .bind(input.attribution.unwrap_or(current.attribution))
     .bind(current.updated_at)
     .bind(&precision)
+    .bind(portfolio)
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(|| bad("link changed or expired; reload before editing".into()))?;
@@ -490,6 +577,10 @@ async fn view_shared(
     if !state.limiter.check(&format!("share:{}:{source}", link.id)) {
         return Err(ApiError::RateLimited);
     }
+    // Read on every request, never cached: a site that leaves the portfolio loses the branding
+    // on the next view.
+    let brand = super::branding_routes::brand_for_link(&state.pool, link.id).await?;
+    let attribution = link.attribution && brand.as_ref().is_none_or(|b| b.attribution);
     if let Some(hash) = &link.password_hash {
         let unlocked = headers
             .get(ACCESS_HEADER)
@@ -506,7 +597,7 @@ async fn view_shared(
         if !unlocked {
             // Nothing about the site is revealed before the password is entered.
             return Ok(shared_response(
-                json!({"locked": true, "kind": link.kind, "attribution": link.attribution}),
+                json!({"locked": true, "kind": link.kind, "attribution": attribution}),
             ));
         }
     }
@@ -527,6 +618,8 @@ async fn view_shared(
         .await?
         .1
         .clone();
+    body["attribution"] = json!(attribution);
+    body["brand"] = brand.map_or(Value::Null, |b| b.public_json());
     // Reapply current exclusions even to historical rows on warm cache hits.
     if let Some(rows) = body
         .pointer_mut("/data/reports/pages")
@@ -713,7 +806,6 @@ async fn compute(state: &AppState, link: &LinkRow) -> Result<Value, ApiError> {
         "kind": link.kind,
         "label": link.label,
         "siteName": name,
-        "attribution": link.attribution,
         "metrics": link.metrics,
         "range": {"from": from, "to": to, "days": link.range_days},
         "data": public_payload(&link.metrics, &overview, &reports),

@@ -102,7 +102,8 @@
             "rangeDays": {"type": "integer", "minimum": 1, "maximum": 365},
             "password": {"type": "string", "minLength": 8, "maxLength": 200},
             "expiresAt": {"type": "string", "format": "date-time"},
-            "attribution": {"type": "boolean", "default": true}
+            "attribution": {"type": "boolean", "default": true},
+            "portfolioId": {"type": "string", "format": "uuid", "description": "Applies one of your portfolio brands. The site must be in that portfolio and metrics must be within its template."}
           }}}}
         },
         "responses": {
@@ -117,7 +118,7 @@
     "/api/sites/{siteId}/shares/{shareId}": {
       "patch": {
         "tags": ["Sites"],
-        "summary": "Change a share link's label, metrics, range, password, expiry or attribution (null clears password/expiry)",
+        "summary": "Change a share link's label, metrics, range, password, expiry, attribution or portfolioId (null clears password/expiry/branding)",
         "operationId": "updateShareLink",
         "parameters": [
           {"name": "siteId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
@@ -459,6 +460,118 @@
         "parameters": [{"name": "token", "in": "query", "required": true, "schema": {"type": "string"}}],
         "responses": {
           "200": {"description": "Unsubscribed", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/portfolios/{groupId}/brand": {
+      "get": {
+        "tags": ["Account"],
+        "summary": "Read the white-label branding of one of your portfolios",
+        "operationId": "getPortfolioBrand",
+        "parameters": [{"name": "groupId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "200": {"description": "{ brand }: displayName, accentColor, footer, attribution, template and logo (a data URL), or null", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      },
+      "put": {
+        "tags": ["Account"],
+        "summary": "Create or change a portfolio's branding",
+        "description": "Omitted fields keep their values; an empty accentColor or footer clears it. A narrower template permanently removes other metrics from links using this branding, and is refused if an active link would show nothing.",
+        "operationId": "savePortfolioBrand",
+        "parameters": [{"name": "groupId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "properties": {"displayName": {"type": "string", "maxLength": 60, "description": "Required the first time"}, "accentColor": {"type": "string", "pattern": "^(#[0-9a-fA-F]{6})?$"}, "footer": {"type": "string", "maxLength": 160}, "attribution": {"type": "boolean", "default": true}, "template": {"type": "string", "enum": ["overview", "acquisition", "full"], "default": "overview"}}}}}},
+        "responses": {
+          "200": {"description": "The saved branding", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      },
+      "delete": {
+        "tags": ["Account"],
+        "summary": "Remove a portfolio's branding",
+        "description": "Its share links keep working without branding, and its client reports are deleted.",
+        "operationId": "deletePortfolioBrand",
+        "parameters": [{"name": "groupId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "204": {"description": "Removed"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/portfolios/{groupId}/brand/logo": {
+      "put": {
+        "tags": ["Account"],
+        "summary": "Upload a portfolio's logo",
+        "description": "The body is the image itself: PNG or JPEG, up to 128 KB, 16-2048 pixels per side. The bytes are inspected (not the declared type) and stored without metadata.",
+        "operationId": "savePortfolioLogo",
+        "parameters": [{"name": "groupId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "requestBody": {"required": true, "content": {"image/png": {"schema": {"type": "string", "format": "binary"}}, "image/jpeg": {"schema": {"type": "string", "format": "binary"}}}},
+        "responses": {
+          "200": {"description": "The branding with its logo", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"},
+          "413": {"description": "The image is too large"}
+        }
+      },
+      "delete": {
+        "tags": ["Account"],
+        "summary": "Remove a portfolio's logo",
+        "operationId": "deletePortfolioLogo",
+        "parameters": [{"name": "groupId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "200": {"description": "The branding without a logo", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/portfolios/{groupId}/reports": {
+      "get": {
+        "tags": ["Account"],
+        "summary": "White-label email report settings for one of your portfolios",
+        "description": "Session only. Reports go to your own verified account address.",
+        "operationId": "listClientReports",
+        "parameters": [{"name": "groupId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}],
+        "responses": {
+          "200": {"description": "email, emailVerified, emailAvailable and both cadences", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "403": {"description": "API tokens cannot manage email reports"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/portfolios/{groupId}/reports/{cadence}": {
+      "put": {
+        "tags": ["Account"],
+        "summary": "Turn a white-label daily or weekly report on, off or change its schedule",
+        "description": "Session only. The same body as PUT /api/account/briefings/{cadence}; aiSummary must not be true. The portfolio needs branding first.",
+        "operationId": "saveClientReport",
+        "parameters": [{"name": "groupId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}, {"name": "cadence", "in": "path", "required": true, "schema": {"type": "string", "enum": ["daily", "weekly"]}}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false, "properties": {"enabled": {"type": "boolean"}, "timezone": {"type": "string"}, "sendHour": {"type": "integer", "minimum": 0, "maximum": 23}, "weekday": {"type": "integer", "minimum": 1, "maximum": 7}, "aiSummary": {"type": "boolean", "enum": [false]}}}}}},
+        "responses": {
+          "200": {"description": "The saved report with its next run time", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"description": "API tokens cannot manage email reports"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/portfolios/{groupId}/reports/{cadence}/preview": {
+      "get": {
+        "tags": ["Account"],
+        "summary": "Preview the white-label email that would be sent now",
+        "description": "Session only. Returns subject, text and html; render html only in a sandboxed frame.",
+        "operationId": "previewClientReport",
+        "parameters": [{"name": "groupId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}, {"name": "cadence", "in": "path", "required": true, "schema": {"type": "string", "enum": ["daily", "weekly"]}}],
+        "responses": {
+          "200": {"description": "The preview", "content": {"application/json": {"schema": {"type": "object"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "403": {"description": "API tokens cannot manage email reports"},
           "404": {"$ref": "#/components/responses/NotFound"}
         }
       }

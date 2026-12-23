@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { FolderPlus, Pencil, Trash2 } from '@lucide/svelte';
+  import { FolderPlus, Palette, Pencil, Trash2 } from '@lucide/svelte';
   import { portfolioFilters, type Portfolio, type PortfolioFilter, type PortfolioGroup } from '#lib/portfolio.ts';
 
   let {
@@ -8,7 +8,8 @@
     filter,
     onfilter,
     onsave,
-    ondelete
+    ondelete,
+    onbrand
   }: {
     sites: Array<{ id: string; name: string; domain: string }>;
     portfolio: Portfolio;
@@ -17,6 +18,8 @@
     /** Creates (no id) or updates a group; rejects with a user-facing message on failure. */
     onsave: (group: { id?: string; name: string; siteIds: string[] }) => Promise<PortfolioGroup>;
     ondelete: (id: string) => Promise<void>;
+    /** Opens white-label settings for a group; omitted where they are unavailable. */
+    onbrand?: (id: string) => void;
   } = $props();
 
   const filters = $derived(portfolioFilters(sites, portfolio));
@@ -38,7 +41,7 @@
   }
   function startEdit(group: PortfolioGroup) {
     message = '';
-    editing = { ...group, siteIds: visibleIds(group.siteIds) };
+    editing = { id: group.id, name: group.name, siteIds: visibleIds(group.siteIds) };
   }
   function toggle(id: string, checked: boolean) {
     if (!editing) return;
@@ -94,6 +97,11 @@
     <button type="button" disabled={busy || !!editing} class="icon-button" onclick={() => void remove(group)} aria-label={`Delete group ${group.name}`}
       ><Trash2 size={15} /></button
     >
+    {#if onbrand}
+      <button type="button" disabled={busy || !!editing} class="secondary" onclick={() => onbrand(group.id)}
+        ><Palette size={15} aria-hidden="true" /> Client branding</button
+      >
+    {/if}
   {/if}
   <button type="button" class="secondary" disabled={busy || !!editing} onclick={startNew}><FolderPlus size={15} aria-hidden="true" /> New group</button>
 </div>
