@@ -1,5 +1,7 @@
 # Coexisting with older Slimlytics repositories
 
+Migrating a customer from Google Analytics 4? See [GA4_MIGRATION.md](GA4_MIGRATION.md).
+
 This repository is a clean rewrite. It intentionally does not replace, force-push, or rewrite either historical repository:
 
 - https://github.com/djedi/slimlytics

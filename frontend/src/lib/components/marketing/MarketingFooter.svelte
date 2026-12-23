@@ -31,6 +31,7 @@
       <a href="/tools/utm-builder">Free UTM builder</a>
       <a href="/tools/ai-crawler-checker">Free AI crawler checker</a>
       <a href="/tools/privacy-analytics-comparison">Privacy analytics comparison</a>
+      <a href="/tools/ga4-migration">GA4 migration guide</a>
     </nav>
   </div>
   <p class="mkt-footer-copy">© {new Date().getFullYear()} Red Seam, Inc. Independent analytics for independent teams.</p>
