@@ -9,11 +9,22 @@
   "main": "dist/slimlytics.js",
   "module": "dist/slimlytics.es.js",
   "types": "dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/slimlytics.es.js",
+      "default": "./dist/slimlytics.js"
+    },
+    "./nextjs": {
+      "types": "./dist/nextjs.d.ts",
+      "import": "./dist/nextjs.js"
+    }
+  },
   "scripts": {
     "test": "vitest",
     "check": "tsc --noEmit",
     "lint": "tsc --noEmit",
-    "build": "vite build"
+    "build": "vite build && vite build -c vite.nextjs.config.ts && tsc -p tsconfig.build.json"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

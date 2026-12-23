@@ -1,0 +1,169 @@
+/**
+ * Next.js (App Router and Pages Router) integration core.
+ *
+ * Framework-free so it can be unit tested and used without a React dependency. The React
+ * component in `examples/nextjs/app/slimlytics.tsx` feeds it `usePathname()` +
+ * `useSearchParams()`; Pages Router apps call `route()` from `router.events`.
+ *
+ * Routing comes from Next.js rather than history patching (`autoTrack: false`), and each
+ * route is recorded once per tracker even across StrictMode double effects, re-renders and
+ * scroll-restoration `replaceState` calls.
+ */
+import { createTracker, type Consent, type EventProperties, type Tracker, type TrackerOptions } from './index';
+
+export interface NextAnalyticsOptions extends Omit<TrackerOptions, 'writeKey' | 'autoTrack'> {
+  /** The site's public write key (`NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY`). Never an API token. */
+  writeKey: string | undefined;
+  /** Turn collection off entirely, e.g. `process.env.NODE_ENV !== 'production'`. */
+  disabled?: boolean;
+}
+
+export type NextAnalyticsStatus = 'active' | 'disabled' | 'misconfigured' | 'destroyed';
+
+export interface NextAnalyticsDiagnostics {
+  status: NextAnalyticsStatus;
+  reason?: 'disabled' | 'duplicateInstall' | 'missingWriteKey' | 'privateCredential' | 'invalidWriteKey' | 'serverRender';
+  /** Last four characters only; the full key is never reported. */
+  writeKeySuffix?: string;
+  endpoint: string;
+  consent: 'granted' | 'denied';
+  pageViews: number;
+  duplicatesSkipped: number;
+  lastRoute?: string;
+}
+
+export interface NextAnalytics {
+  /** Record the current route. Returns the event id, or undefined when skipped or not allowed. */
+  route(pathname: string, search?: string): string | undefined;
+  event(name: string, properties?: EventProperties): string | undefined;
+  consent(value: Consent): void;
+  flush(): Promise<boolean>;
+  diagnostics(): NextAnalyticsDiagnostics;
+  destroy(): void;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const PRIVATE_PREFIXES = ['slyt_', 'slrt_', 'sk_', 'rk_'];
+
+export type WriteKeyCheck = { ok: true } | { ok: false; reason: 'missingWriteKey' | 'privateCredential' | 'invalidWriteKey' };
+
+export function validatePublicWriteKey(value: string | undefined | null): WriteKeyCheck {
+  const key = value?.trim();
+  if (!key) return { ok: false, reason: 'missingWriteKey' };
+  if (PRIVATE_PREFIXES.some((prefix) => key.toLowerCase().startsWith(prefix))) return { ok: false, reason: 'privateCredential' };
+  if (!UUID.test(key)) return { ok: false, reason: 'invalidWriteKey' };
+  return { ok: true };
+}
+
+export function routeKey(pathname: string, search = ''): string {
+  const query = search.startsWith('?') ? search.slice(1) : search;
+  return query ? `${pathname}?${query}` : pathname;
+}
+
+const MESSAGES: Record<NonNullable<NextAnalyticsDiagnostics['reason']>, string> = {
+  disabled: 'collection is disabled by configuration',
+  duplicateInstall: 'a data-write-key script tag is also installed; remove one installation to avoid double counting',
+  missingWriteKey: 'set NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY to the site write key from Settings',
+  privateCredential: 'an API token was supplied; use the public site write key and keep tokens on the server',
+  invalidWriteKey: 'the write key must be the site UUID shown in Settings',
+  serverRender: 'not running in a browser'
+};
+
+export function describeDiagnostics(d: NextAnalyticsDiagnostics): string {
+  return d.reason ? `Slimlytics ${d.status}: ${MESSAGES[d.reason]}` : `Slimlytics ${d.status}`;
+}
+
+function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
+  const endpoint = options.endpoint ?? '/api/collect';
+  const check = validatePublicWriteKey(options.writeKey);
+  const key = check.ok ? options.writeKey!.trim() : undefined;
+  let reason: NextAnalyticsDiagnostics['reason'] = !check.ok ? check.reason
+    : options.disabled ? 'disabled'
+    : typeof window === 'undefined' ? 'serverRender'
+    : document.querySelector('script[data-write-key]') ? 'duplicateInstall'
+    : undefined;
+  let status: NextAnalyticsStatus = !check.ok ? 'misconfigured' : reason ? 'disabled' : 'active';
+  let consentState: 'granted' | 'denied' = options.consent === false || options.consent === 'denied' ? 'denied' : 'granted';
+  let pageViews = 0;
+  let duplicatesSkipped = 0;
+  let lastRoute: string | undefined;
+  let lastRecorded = false;
+
+  const { disabled: _disabled, writeKey: _writeKey, ...trackerOptions } = options;
+  const tracker: Tracker | undefined = status === 'active'
+    ? createTracker({ ...trackerOptions, writeKey: key!, endpoint, autoTrack: false })
+    : undefined;
+  if (status !== 'active' && typeof console !== 'undefined' && reason !== 'serverRender' && reason !== 'disabled') {
+    console.warn(describeDiagnostics({ status, reason, endpoint, consent: consentState, pageViews, duplicatesSkipped }));
+  }
+
+  const record = () => {
+    const id = tracker?.page();
+    lastRecorded = Boolean(id);
+    if (id) pageViews += 1;
+    return id;
+  };
+
+  return {
+    route(pathname, search) {
+      if (!tracker) return undefined;
+      const next = routeKey(pathname, search);
+      if (next === lastRoute && lastRecorded) { duplicatesSkipped += 1; return undefined; }
+      lastRoute = next;
+      return record();
+    },
+    event(name, properties) {
+      return tracker?.event(name, properties);
+    },
+    consent(value) {
+      if (!tracker) return;
+      consentState = value === true || value === 'granted' ? 'granted' : 'denied';
+      tracker.consent(value);
+      // The visitor accepted on this screen: count it once, without waiting for navigation.
+      if (consentState === 'granted' && lastRoute !== undefined && !lastRecorded) record();
+    },
+    flush() {
+      return tracker ? tracker.flush() : Promise.resolve(true);
+    },
+    diagnostics() {
+      return {
+        status,
+        ...(reason ? { reason } : {}),
+        ...(key ? { writeKeySuffix: key.slice(-4) } : {}),
+        endpoint,
+        consent: consentState,
+        pageViews,
+        duplicatesSkipped,
+        ...(lastRoute !== undefined ? { lastRoute: lastRoute.split('?')[0] } : {})
+      };
+    },
+    destroy() {
+      tracker?.consent(false); // Core destroy flushes; never drain a superseded configuration.
+      tracker?.destroy();
+      status = 'destroyed';
+      reason = undefined;
+    }
+  };
+}
+
+let current: { signature: string; analytics: NextAnalytics } | undefined;
+
+/**
+ * Returns the page-wide instance, creating it on first use. Calls with the same key, endpoint,
+ * consent default and disabled flag reuse it, so remounts never record the same screen twice.
+ */
+export function getNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
+  if (typeof window === 'undefined') return createNextAnalytics(options);
+  const signature = JSON.stringify([options.writeKey?.trim(), options.endpoint, Boolean(options.disabled),
+    options.gpcMode, options.respectDnt, options.consent === false || options.consent === 'denied']);
+  if (current?.signature === signature && current.analytics.diagnostics().status !== 'destroyed') return current.analytics;
+  current?.analytics.destroy();
+  current = { signature, analytics: createNextAnalytics(options) };
+  return current.analytics;
+}
+
+/** Destroys the page-wide instance (tests and hot-reload). */
+export function resetNextAnalytics(): void {
+  current?.analytics.destroy();
+  current = undefined;
+}

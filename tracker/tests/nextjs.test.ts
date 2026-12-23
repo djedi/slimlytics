@@ -1,0 +1,167 @@
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
+import type { Transport } from '../src/index';
+import { randomUUID } from 'node:crypto';
+import {
+  getNextAnalytics,
+  resetNextAnalytics,
+  validatePublicWriteKey,
+  routeKey
+} from '../src/nextjs';
+
+const navigate = (path: string) => history.pushState(null, '', path);
+const sentEvents = (send: Mock<Transport>) =>
+  send.mock.calls.flatMap((call) => call[1].events as Array<{ type: string; url: string; name?: string }>);
+
+describe('Next.js integration', () => {
+  let writeKey: string;
+  let send: Mock<Transport>;
+
+  beforeEach(() => {
+    writeKey = randomUUID();
+    send = vi.fn<Transport>().mockResolvedValue(true);
+    Object.defineProperty(navigator, 'doNotTrack', { value: '0', configurable: true });
+    Object.defineProperty(navigator, 'globalPrivacyControl', { value: false, configurable: true });
+    localStorage.clear();
+    document.head.innerHTML = '';
+    navigate('/');
+  });
+  afterEach(() => resetNextAnalytics());
+
+  it('records the first screen once and each navigation exactly once', async () => {
+    const analytics = getNextAnalytics({ writeKey, endpoint: '/api/collect', transport: send });
+    analytics.route('/', '');
+    // StrictMode double effects and re-renders with the same route must not duplicate.
+    getNextAnalytics({ writeKey, endpoint: '/api/collect', transport: send }).route('/', '');
+    navigate('/pricing?plan=pro');
+    analytics.route('/pricing', '?plan=pro');
+    // Next.js also calls replaceState for scroll restoration on the same URL.
+    history.replaceState({ restored: true }, '', '/pricing?plan=pro');
+    analytics.route('/pricing', '?plan=pro');
+    navigate('/');
+    analytics.route('/', '');
+    await analytics.flush();
+
+    const pages = sentEvents(send).filter((e) => e.type === 'page');
+    expect(pages.map((e) => new URL(e.url).pathname)).toEqual(['/', '/pricing', '/']);
+    expect(analytics.diagnostics()).toMatchObject({ status: 'active', pageViews: 3, duplicatesSkipped: 2, lastRoute: '/' });
+  });
+
+  it('does not patch history itself, leaving routing to the App Router hooks', () => {
+    const push = history.pushState;
+    getNextAnalytics({ writeKey, transport: send });
+    expect(history.pushState).toBe(push);
+  });
+
+  it('sends optional custom events with redacted URLs', async () => {
+    const analytics = getNextAnalytics({ writeKey, transport: send });
+    navigate('/checkout?token=abc');
+    analytics.route('/checkout', '?token=abc');
+    expect(analytics.diagnostics().lastRoute).toBe('/checkout');
+    analytics.event('signup', { plan: 'pro' });
+    await analytics.flush();
+    const events = sentEvents(send);
+    expect(events.find((e) => e.type === 'event')).toMatchObject({ name: 'signup' });
+    expect(events.every((e) => !e.url.includes('abc'))).toBe(true);
+  });
+
+  it('waits for consent, then records the current screen once', async () => {
+    const analytics = getNextAnalytics({ writeKey, transport: send, consent: 'denied' });
+    analytics.route('/', '');
+    analytics.event('ignored');
+    await analytics.flush();
+    expect(send).not.toHaveBeenCalled();
+    expect(analytics.diagnostics()).toMatchObject({ status: 'active', consent: 'denied', pageViews: 0 });
+
+    analytics.consent('granted');
+    analytics.consent('granted');
+    await analytics.flush();
+    expect(sentEvents(send).filter((e) => e.type === 'page')).toHaveLength(1);
+
+    analytics.consent('denied');
+    navigate('/after');
+    analytics.route('/after', '');
+    await analytics.flush();
+    expect(sentEvents(send).filter((e) => e.type === 'page')).toHaveLength(1);
+  });
+
+  it('is a no-op when disabled, e.g. outside production', async () => {
+    const analytics = getNextAnalytics({ writeKey, transport: send, disabled: true });
+    analytics.route('/', '');
+    analytics.event('signup');
+    analytics.consent('granted');
+    await analytics.flush();
+    expect(send).not.toHaveBeenCalled();
+    expect(analytics.diagnostics()).toMatchObject({ status: 'disabled', reason: 'disabled' });
+  });
+
+  it('drops pending data when configuration switches to denied', async () => {
+    getNextAnalytics({ writeKey, transport: send }).route('/');
+    const denied = getNextAnalytics({ writeKey, transport: send, consent: 'denied' });
+    denied.event('blocked');
+    await denied.flush();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('honours the visitor opt-out fragment', async () => {
+    navigate('/#slimlytics-ignore=on');
+    const analytics = getNextAnalytics({ writeKey, transport: send });
+    analytics.route('/');
+    await analytics.flush();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('honours Do Not Track', async () => {
+    Object.defineProperty(navigator, 'doNotTrack', { value: '1', configurable: true });
+    const analytics = getNextAnalytics({ writeKey, transport: send });
+    analytics.route('/', '');
+    await analytics.flush();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('refuses private credentials and malformed keys without crashing the app', async () => {
+    const token = `slyt_${randomUUID().replaceAll('-', '')}`;
+    for (const bad of [undefined, '', '  ', token, `slrt_${randomUUID()}`, 'not-a-key']) {
+      resetNextAnalytics();
+      const analytics = getNextAnalytics({ writeKey: bad, transport: send });
+      expect(analytics.route('/', '')).toBeUndefined();
+      const diagnostics = analytics.diagnostics();
+      expect(diagnostics.status).toBe('misconfigured');
+      expect(JSON.stringify(diagnostics)).not.toContain(token);
+    }
+    expect(validatePublicWriteKey(token)).toMatchObject({ ok: false, reason: 'privateCredential' });
+    expect(validatePublicWriteKey(writeKey)).toEqual({ ok: true });
+    await Promise.resolve();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('reports only the write key suffix in diagnostics', () => {
+    const analytics = getNextAnalytics({ writeKey, transport: send });
+    const diagnostics = analytics.diagnostics();
+    expect(diagnostics.writeKeySuffix).toBe(writeKey.slice(-4));
+    expect(JSON.stringify(diagnostics)).not.toContain(writeKey);
+  });
+
+  it('disables itself when the script tag is also installed to avoid double counting', async () => {
+    const script = document.createElement('script');
+    script.dataset.writeKey = writeKey;
+    document.head.append(script);
+    const analytics = getNextAnalytics({ writeKey, transport: send });
+    analytics.route('/', '');
+    await analytics.flush();
+    expect(send).not.toHaveBeenCalled();
+    expect(analytics.diagnostics()).toMatchObject({ status: 'disabled', reason: 'duplicateInstall' });
+  });
+
+  it('recreates the tracker when configuration changes', () => {
+    const first = getNextAnalytics({ writeKey, transport: send });
+    const second = getNextAnalytics({ writeKey: randomUUID(), transport: send });
+    expect(second).not.toBe(first);
+    expect(first.diagnostics().status).toBe('destroyed');
+  });
+
+  it('normalises route keys without fragments', () => {
+    expect(routeKey('/a', '')).toBe('/a');
+    expect(routeKey('/a', 'b=1')).toBe('/a?b=1');
+    expect(routeKey('/a', '?b=1')).toBe('/a?b=1');
+  });
+});

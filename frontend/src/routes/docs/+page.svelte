@@ -45,6 +45,18 @@
           </ol>
           <a class="primary" href="/register">Start free in the cloud</a>
         </article>
+        <article id="nextjs" class="feature-card docs-card">
+          <Code2 size={22} aria-hidden="true" />
+          <h2>Next.js</h2>
+          <p>
+            Install <code>@slimlytics/tracker</code>, set <code>NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY</code> to the site
+            write key, and render <code>{'<SlimlyticsAnalytics />'}</code> once in <code>app/layout.tsx</code>. It
+            uses <code>@slimlytics/tracker/nextjs</code>, which records each route once and supports custom
+            events, consent and disabling. It reports misconfiguration through <code>diagnostics()</code>.
+          </p>
+          <p>Never put an API token in a <code>NEXT_PUBLIC_</code> variable; Next.js embeds it at build time.</p>
+          <a href="https://github.com/djedi/slimlytics/blob/main/docs/NEXTJS.md">Build the package and copy the client component</a>
+        </article>
         <article class="feature-card docs-card">
           <Bot size={22} aria-hidden="true" />
           <h2>MCP for agents</h2>
