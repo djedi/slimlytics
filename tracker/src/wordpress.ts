@@ -111,7 +111,8 @@ function followConsentApi(analytics: NextAnalytics, options: WordPressAnalyticsO
   addEventListener('load', () => { if (!ready) onReady(); }, { once: true, signal });
   document.addEventListener('prerenderingchange', sync, { once: true, signal });
   document.addEventListener('wp_listen_for_consent_change', sync, { signal });
-  document.addEventListener('wp_consent_type_defined', sync, { signal });
+  // Capture also covers providers dispatching a non-bubbling event on document.
+  window.addEventListener('wp_consent_type_defined', sync, { capture: true, signal });
   // The choice is a cookie, so another tab can change it without any event here.
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState !== 'hidden') sync();

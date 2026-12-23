@@ -132,6 +132,19 @@ describe('WordPress script on whole pages', () => {
     }
   });
 
+  it('hides the demo banner when a provider initializes on window', async () => {
+    const { window } = load('/', { 'write-key': randomUUID(), 'require-consent': 'true' }, banner);
+    await settle();
+    const panel = window.document.getElementById('analytics-consent');
+    expect(panel.hidden).toBe(false);
+    window.wp_consent_type = 'optin';
+    window.wp_has_consent = () => false;
+    window.dispatchEvent(new window.Event('wp_consent_type_defined'));
+    expect(panel.hidden).toBe(true);
+    expect(window.slimlytics.diagnostics().consent).toBe('denied');
+    window.close();
+  });
+
   it('never lets a saved demo choice override a later WP provider', async () => {
     const { window } = load('/', { 'write-key': randomUUID(), 'require-consent': 'true' }, banner);
     window.localStorage.setItem('analytics-consent', 'granted');

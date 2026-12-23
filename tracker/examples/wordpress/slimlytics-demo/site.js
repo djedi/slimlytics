@@ -47,7 +47,7 @@
   };
   if (document.readyState === 'complete') start();
   else document.addEventListener('DOMContentLoaded', start, { once: true });
-  document.addEventListener('wp_consent_type_defined', providerActive);
+  window.addEventListener('wp_consent_type_defined', providerActive, { capture: true });
   document.addEventListener('wp_listen_for_consent_change', providerActive);
 
 

@@ -239,7 +239,7 @@ describe('installWordPressPage (the plugin script)', () => {
     installWordPressPage();
     expect(page.slimlytics!.diagnostics()).toMatchObject({ consent: 'denied', pageViews: 0 });
     page.wp_consent_type = 'optin';
-    document.dispatchEvent(new Event('wp_consent_type_defined'));
+    window.dispatchEvent(new Event('wp_consent_type_defined'));
     expect(page.slimlytics!.diagnostics()).toMatchObject({ consent: 'granted', pageViews: 1 });
   });
 
