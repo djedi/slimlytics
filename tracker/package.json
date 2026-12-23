@@ -22,13 +22,17 @@
     "./sveltekit": {
       "types": "./dist/sveltekit.d.ts",
       "import": "./dist/sveltekit.js"
+    },
+    "./astro": {
+      "types": "./dist/astro.d.ts",
+      "import": "./dist/astro.js"
     }
   },
   "scripts": {
     "test": "vitest",
     "check": "tsc --noEmit",
     "lint": "tsc --noEmit",
-    "build": "vite build && vite build -c vite.nextjs.config.ts && vite build -c vite.sveltekit.config.ts && tsc -p tsconfig.build.json"
+    "build": "vite build && vite build -c vite.nextjs.config.ts && vite build -c vite.sveltekit.config.ts && vite build -c vite.astro.config.ts && tsc -p tsconfig.build.json"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",
