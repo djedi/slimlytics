@@ -34,8 +34,8 @@ Code: `frontend/src/lib/ga4-migration.ts` (mapping and validation),
    - counts rejected records and lists the first 50 with line numbers (bad quotes, width,
      missing event names or invalid non-negative integer counts). An unclosed quote can
      consume the rest of a file. Split samples over 50,000 records, 256 columns or 250,000 cells;
-   - counts URL values with private query parameters (`token`, `email`, …) that Slimlytics would
-     redact, without displaying them;
+   - checks decoded query keys (`token`, `%65mail`, …) and counts each flagged URL cell once
+     without displaying values. This warning is not a guarantee of tracker redaction;
    - totals events by name (using *Event count* when present, otherwise rows) and shows
      the top 200 with an explicit omission count. Use a single UTF-8 report per file.
    Files over 5 MB, binary files, empty files, header-only files and files with no recognised

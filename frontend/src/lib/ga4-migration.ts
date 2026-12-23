@@ -250,7 +250,17 @@ const MAPPED: Record<string, string> = {
 
 const IDENTIFIER = /^(userid|userpseudoid|clientid|gasessionid|sessionid|transactionid|email|emailaddress|ip|ipaddress|phone|streamid|deviceid|advertisingid)$/;
 
-const SENSITIVE_PARAM = /[?&](?:(?:access|refresh|id)?[-_]?token|auth|authorization|password|passwd|(?:client_)?secret|api[-_]?key|email|phone|session(?:_?id)?|code|signature)=/i;
+const SENSITIVE_PARAM = /^(?:(?:access|refresh|id)?[-_]?token|auth|authorization|password|passwd|(?:client_)?secret|api[-_]?key|email|phone|session(?:_?id)?|code|signature)$/i;
+
+function hasPrivateQuery(value: string): boolean {
+  const [path] = value.split('#', 1);
+  const start = path.indexOf('?');
+  if (start < 0) return false;
+  for (const key of new URLSearchParams(path.slice(start)).keys()) {
+    if (SENSITIVE_PARAM.test(key)) return true;
+  }
+  return false;
+}
 
 function classify(name: string): Omit<ColumnReport, 'nonEmpty'> {
   const key = norm(name);
@@ -326,7 +336,7 @@ export function validateExport(text: string): ExportReport {
     row.fields.forEach((value, idx) => {
       if (!value.trim()) return;
       report.columns[idx].nonEmpty++;
-      if (Object.hasOwn(URL_COLUMNS, keys[idx]) && SENSITIVE_PARAM.test(value)) report.redactedValues++;
+      if (Object.hasOwn(URL_COLUMNS, keys[idx]) && hasPrivateQuery(value)) report.redactedValues++;
     });
     if (eventIdx >= 0) {
       const name = row.fields[eventIdx].trim();

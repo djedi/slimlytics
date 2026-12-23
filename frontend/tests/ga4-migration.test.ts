@@ -54,6 +54,13 @@ describe('GA4 event mapping', () => {
 });
 
 describe('GA4 export validation', () => {
+  it('checks decoded query keys once per URL without inspecting values or fragments', () => {
+    const secret = random();
+    const report = validateExport(`Page location\nhttps://example.test/?%65mail=${secret}&%54oken=x\n/path?ref=y&access%5Ftoken=${secret}\n/?ref=%26email%3Dx\n/path#?email=x`);
+    expect(report.redactedValues).toBe(2);
+    expect(JSON.stringify(report)).not.toContain(secret);
+  });
+
   it('checks landing-page query strings without returning private values', () => {
     const email = `${random()}@example.test`;
     const report = validateExport(`Landing page + query string,Event count\n/checkout?email=${email},1\n/home?utm_source=test,2`);

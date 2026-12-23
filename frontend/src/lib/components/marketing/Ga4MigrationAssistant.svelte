@@ -139,7 +139,7 @@
         {:else}
           <p>
             {report.rowCount} row{report.rowCount === 1 ? '' : 's'} read{#if report.rejected.length}, {report.rejected.length} rejected{/if}.
-            {#if report.redactedValues}{report.redactedValues} URL value{report.redactedValues === 1 ? '' : 's'} contain private parameters that Slimlytics would redact.{/if}
+            {#if report.redactedValues}URLs with potentially private query parameters: {report.redactedValues}. Remove sensitive data before sharing.{/if}
           </p>
         {/if}
         {#if report.columns.length}
