@@ -144,6 +144,19 @@
           <p>Never enter an API token there; the settings are rendered into every page, and the app embed refuses tokens.</p>
           <a href="https://github.com/djedi/slimlytics/blob/main/docs/SHOPIFY.md">Read the Shopify guide</a>
         </article>
+        <article id="react-native" class="feature-card docs-card">
+          <Code2 size={22} aria-hidden="true" />
+          <h2>React Native</h2>
+          <p>
+            Install <code>@slimlytics/tracker</code>, call <code>getReactNativeAnalytics()</code> from
+            <code>@slimlytics/tracker/react-native</code> with the site write key, collector endpoint and an allowed
+            <code>appOrigin</code>, and report screens from <code>NavigationContainer</code> or Expo Router. It records each
+            screen once on iOS and Android, supports custom events, consent and disabling, and tests the setup with
+            <code>checkInstallation()</code>.
+          </p>
+          <p>Never put an API token in the app; anyone can unpack an app bundle, and the integration refuses tokens.</p>
+          <a href="https://github.com/djedi/slimlytics/blob/main/docs/REACT_NATIVE.md">Read the React Native guide</a>
+        </article>
         <article class="feature-card docs-card">
           <Bot size={22} aria-hidden="true" />
           <h2>MCP for agents</h2>

@@ -205,6 +205,29 @@ fn flags_browser_events_from_webdriver_or_unrecognisable_user_agents() {
     assert_eq!(browser_bot_reason(&unknown_browser, false), None);
 }
 
+/// Contract with `tracker/src/react-native.ts`: Android's default `okhttp` user agent would be
+/// recorded as automated, so the integration names the operating system itself.
+#[test]
+fn react_native_integration_user_agents_are_people_on_a_known_system() {
+    let ip: IpAddr = "203.0.113.20".parse().unwrap();
+    assert_eq!(
+        browser_bot_reason(&client_metadata("okhttp/4.12.0"), false),
+        Some("unparseable-ua")
+    );
+    for (system, os) in [
+        ("iPhone; CPU iPhone OS 18_2 like Mac OS X", "iPhone"),
+        ("iPad; CPU OS 18_2 like Mac OS X", "iPad"),
+        ("Linux; Android 15", "Android"),
+    ] {
+        let ua = format!("SlimlyticsReactNative/1.4.0 ({system})");
+        let client = client_metadata(&ua);
+        assert_eq!(traffic_class(&ua, ip, &[]), "human", "{ua}");
+        assert_eq!(browser_bot_reason(&client, false), None, "{ua}");
+        assert_eq!(client.os, os, "{ua}");
+        assert_eq!(client.device_type, "mobile", "{ua}");
+    }
+}
+
 #[test]
 fn hosting_networks_are_recognised_but_relays_are_not() {
     use slimlytics_backend::traffic::hosting_network;

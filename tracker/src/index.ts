@@ -32,6 +32,8 @@ export interface TrackerOptions {
   gpcMode?: 'reduce' | 'deny';
   consent?: Consent;
   transport?: Transport;
+  /** Page address for hosts without a DOM (React Native). Must not contain personal data. */
+  pageUrl?: () => string;
   downloadExtensions?: string[];
   /**
    * Granular interaction tracking, disabled until explicitly enabled.
@@ -276,26 +278,40 @@ function privacySignals(): { dnt: boolean; gpc: boolean } {
 const MAX_QUEUE_SIZE = 100;
 const MAX_RETRIES = 3;
 
-async function defaultTransport(url: string, payload: TrackerPayload, stillValid: () => boolean = () => true): Promise<boolean> {
+export interface FetchTransportOptions {
+  /** Extra request headers. Browsers ignore `origin` and may ignore `user-agent`; native apps need both. */
+  headers?: Record<string, string>;
+  screenWidth?: () => number | undefined;
+  /** HTTP status of each request, or undefined when the collector could not be reached. */
+  onResult?(status: number | undefined): void;
+}
+
+export function fetchTransport(extra: FetchTransportOptions = {}): Transport {
+  return (url, payload, stillValid) => sendEvents(extra, url, payload, stillValid);
+}
+
+async function sendEvents(extra: FetchTransportOptions, url: string, payload: TrackerPayload, stillValid: () => boolean = () => true): Promise<boolean> {
   const results = await Promise.all(payload.events.map(async (event) => {
-    const body = JSON.stringify(toCollectInput(event));
+    const input = toCollectInput(event);
+    const body = JSON.stringify(extra.screenWidth ? { ...input, screenWidth: extra.screenWidth() } : input);
     // Only fetch supports both origin-only referrers and credential omission, including on retry.
     if (!stillValid()) return false;
     if (typeof fetch === 'function') {
       try {
         const response = await fetch(url, {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { ...extra.headers, 'content-type': 'application/json' },
           body,
           keepalive: true,
           referrerPolicy: 'origin',
           credentials: 'omit'
         });
+        extra.onResult?.(response.status);
         if (response.ok) return true;
         // Non-retryable client error (e.g. forbidden origin, invalid payload): drop rather than retry forever.
         if (response.status >= 400 && response.status < 500 && response.status !== 429) return true;
       } catch {
-        /* let the bounded queue retry */
+        extra.onResult?.(undefined); // The bounded queue retries.
       }
     }
     applyIgnoreToggle();
@@ -328,7 +344,7 @@ export function toCollectInput(event: TrackerEvent) {
   };
 }
 
-function collectorUrl(endpoint: string, writeKey: string, appendWriteKey = true): string {
+export function collectorUrl(endpoint: string, writeKey: string, appendWriteKey = true): string {
   if (!appendWriteKey) return endpoint;
   if (endpoint.includes('{writeKey}')) return endpoint.replace('{writeKey}', encodeURIComponent(writeKey));
   return `${endpoint.replace(/\/$/, '')}/${encodeURIComponent(writeKey)}`;
@@ -368,7 +384,7 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
   const discarded = handoff?.discarded;
   if (!options.writeKey?.trim()) throw new Error('Slimlytics: writeKey is required');
   const endpoint = collectorUrl(options.endpoint ?? '/api/collect', options.writeKey, options.appendWriteKey);
-  const transport = options.transport ?? defaultTransport;
+  const transport = options.transport ?? fetchTransport();
   const queue: TrackerEvent[] = [];
   const queuedIds = new Set<string>();
   const disposers: Array<() => void> = [];
@@ -436,7 +452,7 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
   };
   const context = (campaigns = false) => ({
     timestamp: new Date().toISOString(),
-    url: pageUrl(campaigns && !signals().gpc),
+    url: options.pageUrl ? options.pageUrl() : pageUrl(campaigns && !signals().gpc),
     privacyControl: signals().gpc ? 'gpc' as const : undefined
   });
 
@@ -528,7 +544,8 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
   };
 
   // Process opt-out fragments even without auto-tracking so manual page()/event() calls respect them.
-  if (typeof window !== 'undefined') {
+  // React Native defines `window` without a document or global event listeners.
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
     applyIgnoreToggle();
     // Same-document navigation to the fragment (in-page link, address bar edit) does not re-run init.
     // hashchange is async: location.hash may already be past this event's fragment, so read newURL.
@@ -935,7 +952,7 @@ export function trackerOptionsFromScript(script: HTMLScriptElement | null): Trac
   };
 }
 
-if (typeof window !== 'undefined') {
+if (typeof window !== 'undefined' && typeof document !== 'undefined') {
   (window as typeof window & { Slimlytics?: unknown }).Slimlytics = {
     init, page, event, consent, notFound, createTracker, isIgnored, autoEventOptionsFromScript, webVitalsOptionsFromScript
   };
