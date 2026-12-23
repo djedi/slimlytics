@@ -339,8 +339,8 @@ export interface Tracker {
   event(name: string, properties?: EventProperties): string | undefined;
   /** Records a `404` event for the current page (once per page) when `autoEvents.notFound` is on. */
   notFound(): string | undefined;
-  /** Events still waiting for transport, excluding batches already in flight. */
-  isQueued(id: string): boolean;
+  /** Page IDs waiting for transport, excluding batches already in flight. */
+  queuedPageIds(): string[];
   consent(value: Consent): void;
   flush(): Promise<boolean>;
   destroy(): void;
@@ -843,7 +843,7 @@ export function createTracker(options: TrackerOptions): Tracker {
     page,
     event,
     notFound,
-    isQueued: id => queue.some(event => event.id === id),
+    queuedPageIds: () => queue.filter(event => event.type === 'page').map(event => event.id),
     consent(value) {
       allowed = value === true || value === 'granted';
       if (!allowed) { cancelVitals?.(); consentEpoch += 1; queue.length = 0; queuedIds.clear(); clearTimer(); }

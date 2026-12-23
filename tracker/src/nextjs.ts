@@ -152,9 +152,10 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
       if (!tracker) return;
       consentState = value === true || value === 'granted' ? 'granted' : 'denied';
       // Revocation clears unsent events. Never replay a dispatched page or a custom event.
-      if (consentState === 'denied' && lastRecorded && tracker.isQueued(lastRecorded)) {
-        lastRecorded = undefined;
-        pageViews -= 1;
+      if (consentState === 'denied') {
+        const discarded = tracker.queuedPageIds();
+        pageViews -= discarded.length;
+        if (lastRecorded && discarded.includes(lastRecorded)) lastRecorded = undefined;
       }
       tracker.consent(value);
       // The visitor accepted on this screen: count it once, without waiting for navigation.

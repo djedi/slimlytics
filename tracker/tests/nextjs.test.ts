@@ -80,6 +80,23 @@ describe('Next.js integration', () => {
     expect(events.every((e) => !e.url.includes('abc'))).toBe(true);
   });
 
+  it('subtracts every revoked queued page but keeps dispatched pages in diagnostics', async () => {
+    const analytics = getNextAnalytics({ writeKey, transport: send });
+    analytics.route('/');
+    await analytics.flush();
+    for (const path of ['/a', '/b']) {
+      navigate(path);
+      analytics.route(path);
+    }
+    analytics.event('discard');
+    analytics.consent(false);
+    expect(analytics.diagnostics().pageViews).toBe(1);
+    analytics.consent(true);
+    await analytics.flush();
+    expect(sentEvents(send).map(event => new URL(event.url).pathname)).toEqual(['/', '/b']);
+    expect(analytics.diagnostics().pageViews).toBe(2);
+  });
+
   it.each([true, false])('restores only discarded screens after consent returns (flushed: %s)', async (flushed) => {
     const analytics = getNextAnalytics({ writeKey, transport: send });
     analytics.route('/');
