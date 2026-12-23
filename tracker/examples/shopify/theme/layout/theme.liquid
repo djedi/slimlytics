@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Slimlytics example</title>
+    {{ content_for_header }}
+    <script src="{{ 'slimlytics-demo.js' | asset_url }}" defer></script>
+  </head>
+  <body>
+    <nav>
+      <a href="{{ routes.root_url }}">Home</a>
+      <a href="{{ collections.all.products.first.url }}">Product</a>
+      <a href="{{ routes.cart_url }}">Cart</a>
+    </nav>
+    <main>{{ content_for_layout }}</main>
+    <aside id="analytics-consent" aria-label="Analytics choice">
+      <form id="analytics-consent-form" hidden>
+        <p>May we count this visit? No cookies are used for analytics.</p>
+        <button type="button" data-analytics-consent="granted">Allow</button>
+        <button type="button" data-analytics-consent="denied">Decline</button>
+      </form>
+      <button type="button" id="analytics-consent-change" hidden>Change analytics choice</button>
+    </aside>
+  </body>
+</html>

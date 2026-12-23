@@ -1,0 +1,5 @@
+# Built by `npm run build` in tracker/
+/extensions/slimlytics/assets/
+# Local Shopify CLI state
+/.shopify/
+/shopify.app.*.toml

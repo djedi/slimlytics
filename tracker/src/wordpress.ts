@@ -8,13 +8,12 @@
  * router core in `./nextjs` provides deduplication, consent, disabling and diagnostics.
  */
 import { installFromPage, resetDjangoTracking } from './django';
+import { observeNavigation, speculative } from './history-navigation';
 import { getNextAnalytics, type NextAnalytics, type NextAnalyticsOptions } from './nextjs';
 
 export type WordPressAnalyticsOptions = Omit<NextAnalyticsOptions, 'writeKeyVariable'>;
 
 const WRITE_KEY_SETTING = 'Settings → Slimlytics → Write key';
-/** How long a Back/Forward entry must stay open before it counts; see `onPopState`. */
-const POPSTATE_DELAY = 100;
 
 /** Set by the WP Consent API plugin (https://wordpress.org/plugins/wp-consent-api/). */
 interface ConsentApiWindow {
@@ -23,58 +22,6 @@ interface ConsentApiWindow {
 }
 
 let stop: (() => void) | undefined;
-const speculative = () => (document as Document & { prerendering?: boolean }).prerendering;
-
-function observeNavigation(analytics: NextAnalytics): () => void {
-  const controller = new AbortController();
-  const { signal } = controller;
-
-  const record = () => speculative() ? undefined : analytics.route(location.pathname, location.search);
-  const first = () => {
-    // Every classic WordPress navigation is a new document: do not leave its page view to the batch timer.
-    if (record()) void analytics.flush();
-  };
-  // Speculative loading can run a page the visitor never opens.
-  if (speculative()) {
-    document.addEventListener('prerenderingchange', first, { once: true, signal });
-  } else first();
-
-  // replaceState is deliberately not counted: it refines the current screen (filters, infinite scroll).
-  const previous = history.pushState;
-  const wrapped: History['pushState'] = function (this: History, ...args) {
-    // Compare the actual URL: replaceState may have refined it since the last recorded route.
-    const { pathname, search } = location;
-    previous.apply(this, args);
-    if (!signal.aborted && (pathname !== location.pathname || search !== location.search)) {
-      cancel(); // A pending Back/Forward entry no longer owns the current URL.
-      record();
-    }
-  };
-  history.pushState = wrapped;
-
-  // A client-side router may reload when it has no copy of the page. The new document then counts
-  // itself, so an entry that is about to unload must not be counted here as well.
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const cancel = () => clearTimeout(timer);
-  const onPopState = () => {
-    cancel();
-    timer = setTimeout(record, POPSTATE_DELAY);
-  };
-  addEventListener('popstate', onPopState, { signal });
-  // Fragment traversal fires popstate before hashchange. Compare the browser's URLs,
-  // not the last recorded route, which may predate a theme's replaceState.
-  addEventListener('hashchange', ({ oldURL, newURL }) => {
-    if (newURL === location.href && oldURL.split('#')[0] === newURL.split('#')[0]) cancel();
-  }, { signal });
-  addEventListener('beforeunload', cancel, { signal });
-
-  return () => {
-    controller.abort();
-    cancel();
-    // Never overwrite a router wrapper installed after ours.
-    if (history.pushState === wrapped) history.pushState = previous;
-  };
-}
 
 /** Follow the visitor's "statistics" choice when a consent plugin supports the WP Consent API. */
 function followConsentApi(analytics: NextAnalytics, options: WordPressAnalyticsOptions) {

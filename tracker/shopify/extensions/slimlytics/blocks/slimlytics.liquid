@@ -1,0 +1,84 @@
+{%- comment -%}
+  Slimlytics app embed. Renders public settings for assets/slimlytics.js (built by `npm run build` in tracker/).
+  Everything here is visible to visitors, so a value that is not shaped like a write key, or an endpoint that could
+  carry a credential, is never rendered.
+{%- endcomment -%}
+{%- assign write_key = block.settings.write_key | strip -%}
+{%- assign key_parts = write_key | split: '-' -%}
+{%- if write_key != blank -%}
+  {%- assign residue = write_key | downcase | remove: '-' | remove: '0' | remove: '1' | remove: '2' | remove: '3' | remove: '4' | remove: '5' | remove: '6' | remove: '7' | remove: '8' | remove: '9' | remove: 'a' | remove: 'b' | remove: 'c' | remove: 'd' | remove: 'e' | remove: 'f' -%}
+  {%- if write_key.size != 36 or key_parts.size != 5 or residue != '' -%}
+    {%- assign write_key = 'invalid' -%}
+  {%- endif -%}
+{%- endif -%}
+{%- assign endpoint = block.settings.endpoint | strip -%}
+{%- assign address = endpoint | downcase -%}
+{%- if address contains '@' or address contains '?' or address contains '#' or address contains 'slyt_' or address contains 'slrt_' or address contains 'sk_' or address contains 'rk_' or address contains 'shpat_' or address contains 'shpss_' or address contains 'shpca_' or address contains 'shppa_' -%}
+  {%- assign endpoint = '' -%}
+{%- endif -%}
+{%- assign disabled = block.settings.disabled -%}
+{%- if request.design_mode -%}
+  {%- assign disabled = true -%}
+{%- endif -%}
+<meta name="slimlytics-write-key" content="{{ write_key | escape }}">
+<meta name="slimlytics-endpoint" content="{{ endpoint | escape }}">
+<meta name="slimlytics-append-write-key" content="{{ block.settings.append_write_key }}">
+<meta name="slimlytics-require-consent" content="{{ block.settings.require_consent }}">
+<meta name="slimlytics-disabled" content="{{ disabled }}">
+<meta name="slimlytics-gpc-mode" content="{{ block.settings.gpc_mode | escape }}">
+<script src="{{ 'slimlytics.js' | asset_url }}" defer></script>
+
+{% schema %}
+{
+  "name": "Slimlytics",
+  "target": "head",
+  "settings": [
+    {
+      "type": "paragraph",
+      "content": "These settings are public. Never enter an API token or password."
+    },
+    {
+      "type": "text",
+      "id": "write_key",
+      "label": "Write key",
+      "info": "The site UUID from Slimlytics Settings."
+    },
+    {
+      "type": "text",
+      "id": "endpoint",
+      "label": "Collector endpoint",
+      "info": "Full address, for example https://analytics.example.com/api/collect"
+    },
+    {
+      "type": "checkbox",
+      "id": "append_write_key",
+      "label": "Append write key to endpoint",
+      "info": "Turn off only for an exact first-party beacon address.",
+      "default": true
+    },
+    {
+      "type": "checkbox",
+      "id": "require_consent",
+      "label": "Require explicit consent everywhere",
+      "info": "When off, Shopify's customer privacy settings decide where consent is needed.",
+      "default": false
+    },
+    {
+      "type": "checkbox",
+      "id": "disabled",
+      "label": "Disable collection",
+      "default": false
+    },
+    {
+      "type": "select",
+      "id": "gpc_mode",
+      "label": "Global Privacy Control",
+      "options": [
+        { "value": "reduce", "label": "Reduce collection" },
+        { "value": "deny", "label": "Collect nothing" }
+      ],
+      "default": "reduce"
+    }
+  ]
+}
+{% endschema %}

@@ -1,0 +1,4 @@
+# Extension-only app: no server and no Admin API access.
+# `shopify app config link` fills in your own app's settings. Do not commit them.
+[access_scopes]
+scopes = ""

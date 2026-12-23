@@ -1,0 +1,5 @@
+<h1>{{ product.title | escape }}</h1>
+<form method="post" action="{{ routes.cart_add_url }}" data-product="{{ product.handle | escape }}">
+  <input type="hidden" name="id" value="{{ product.selected_or_first_available_variant.id }}">
+  <button>Add to cart</button>
+</form>

@@ -132,6 +132,18 @@
           <p>Never paste an API token there; the settings are rendered into every page, and the plugin refuses tokens.</p>
           <a href="https://github.com/djedi/slimlytics/blob/main/docs/WORDPRESS.md">Read the WordPress guide</a>
         </article>
+        <article id="shopify" class="feature-card docs-card">
+          <Code2 size={22} aria-hidden="true" />
+          <h2>Shopify</h2>
+          <p>
+            Deploy the Slimlytics theme app extension to your store, turn it on under
+            <strong>Theme editor → App embeds</strong>, and enter the site write key and collector endpoint. It records each
+            storefront page once, supports custom events and disabling, and follows Shopify's Customer Privacy choices.
+            Checkout is not measured.
+          </p>
+          <p>Never enter an API token there; the settings are rendered into every page, and the app embed refuses tokens.</p>
+          <a href="https://github.com/djedi/slimlytics/blob/main/docs/SHOPIFY.md">Read the Shopify guide</a>
+        </article>
         <article class="feature-card docs-card">
           <Bot size={22} aria-hidden="true" />
           <h2>MCP for agents</h2>
