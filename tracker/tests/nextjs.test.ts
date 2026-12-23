@@ -46,10 +46,26 @@ describe('Next.js integration', () => {
     expect(analytics.diagnostics()).toMatchObject({ status: 'active', pageViews: 3, duplicatesSkipped: 2, lastRoute: '/' });
   });
 
-  it('does not patch history itself, leaving routing to the App Router hooks', () => {
+  it.each(['pushState', 'replaceState'] as const)('honours hash-only %s without tracking history as pages', async method => {
     const push = history.pushState;
-    getNextAnalytics({ writeKey, transport: send });
+    const replace = history.replaceState;
+    const analytics = getNextAnalytics({ writeKey, transport: send });
+    analytics.route('/');
+    await analytics.flush();
+    history[method](null, '', '/#slimlytics-ignore=on');
+    navigate('/private');
+    analytics.route('/private');
+    analytics.event('private');
+    await analytics.flush();
+    expect(sentEvents(send)).toHaveLength(1);
+    history[method](null, '', '/private#slimlytics-ignore=off');
+    navigate('/public');
+    await analytics.flush();
+    expect(sentEvents(send)).toHaveLength(1);
+    expect(analytics.route('/public')).toBeDefined();
+    analytics.destroy();
     expect(history.pushState).toBe(push);
+    expect(history.replaceState).toBe(replace);
   });
 
   it('sends optional custom events with redacted URLs', async () => {

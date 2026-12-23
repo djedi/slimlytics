@@ -56,7 +56,8 @@ useEffect(() => {
 * **First screen:** one page view after hydration.
 * **Navigation:** one page view per distinct path + query. Fragments are ignored. StrictMode double
   effects, re-renders, remounts and Next's scroll-restoration `replaceState` do not create duplicates.
-  The integration does not patch `history` (`autoTrack: false`); the router drives page views.
+  Only the router drives page views (`autoTrack: false`). The active adapter wraps `history.pushState`
+  and `history.replaceState` solely to process opt-out toggles on hash-only navigations.
 * **Custom events (optional):** `analytics().event('signup_click', { plan: 'pro' })`, or `track()`
   from the example.
 * Sensitive query parameters are redacted by the core tracker before sending.

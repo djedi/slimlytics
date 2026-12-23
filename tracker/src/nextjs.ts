@@ -5,11 +5,11 @@
  * component in `examples/nextjs/app/slimlytics.tsx` feeds it `usePathname()` +
  * `useSearchParams()`; Pages Router apps call `route()` from `router.events`.
  *
- * Routing comes from Next.js rather than history patching (`autoTrack: false`), and each
+ * Page views come only from Next.js (`autoTrack: false`), and each
  * route is recorded once per tracker even across StrictMode double effects, re-renders and
  * scroll-restoration `replaceState` calls.
  */
-import { createTracker, type Consent, type EventProperties, type Tracker, type TrackerOptions } from './index';
+import { applyIgnoreToggle, createTracker, type Consent, type EventProperties, type Tracker, type TrackerOptions } from './index';
 
 export interface NextAnalyticsOptions extends Omit<TrackerOptions, 'writeKey' | 'autoTrack'> {
   /** The site's public write key (`NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY`). Never an API token. */
@@ -83,6 +83,28 @@ function hasScriptInstall(): boolean {
   });
 }
 
+// Next Link can change only the fragment without firing hashchange or rerunning route hooks.
+// Consume privacy markers synchronously before a subsequent navigation can erase them.
+function observePrivacyFragments() {
+  let active = true;
+  const cleanups = (['pushState', 'replaceState'] as const).map(method => {
+    const previous = history[method];
+    const wrapped: History[typeof method] = function (this: History, ...args) {
+      previous.apply(this, args);
+      if (active && location.hash) applyIgnoreToggle();
+    };
+    history[method] = wrapped;
+    return () => {
+      // Never overwrite a router wrapper installed after ours.
+      if (history[method] === wrapped) history[method] = previous;
+    };
+  });
+  return () => {
+    active = false;
+    cleanups.forEach(cleanup => cleanup());
+  };
+}
+
 function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
   const endpoint = options.endpoint ?? '/api/collect';
   const check = validatePublicWriteKey(options.writeKey);
@@ -107,6 +129,7 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
     console.warn(describeDiagnostics({ status, reason, endpoint, consent: consentState, pageViews, duplicatesSkipped }));
   }
 
+  const stopObserving = tracker && observePrivacyFragments();
   const record = () => {
     const id = tracker?.page();
     lastRecorded = id;
@@ -153,6 +176,7 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
       };
     },
     destroy() {
+      stopObserving?.();
       tracker?.consent(false); // Core destroy flushes; never drain a superseded configuration.
       tracker?.destroy();
       status = 'destroyed';
