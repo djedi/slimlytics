@@ -40,7 +40,7 @@
     "test": "vitest",
     "check": "tsc --noEmit",
     "lint": "tsc --noEmit",
-    "build": "vite build && vite build -c vite.nextjs.config.ts && vite build -c vite.sveltekit.config.ts && vite build -c vite.astro.config.ts && vite build -c vite.nuxt.config.ts && vite build -c vite.laravel.config.ts && vite build -c vite.django.config.ts && vite build -c vite.wordpress.config.ts && tsc -p tsconfig.build.json"
+    "build": "vite build && vite build -c vite.nextjs.config.ts && vite build -c vite.sveltekit.config.ts && vite build -c vite.astro.config.ts && vite build -c vite.nuxt.config.ts && vite build -c vite.laravel.config.ts && vite build -c vite.django.config.ts && vite build -c vite.wordpress.config.ts && vite build -c vite.shopify.config.ts && tsc -p tsconfig.build.json"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

@@ -1,0 +1,4 @@
+[[extensions]]
+name = "Slimlytics"
+handle = "slimlytics"
+type = "theme"
