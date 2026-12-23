@@ -1,20 +1,47 @@
 <script lang="ts">
-  import type { StripeRevenueStatus } from '#lib/api.ts';
+  import type { ProviderRevenueStatus, RevenueProvider } from '#lib/api.ts';
 
   let {
+    provider = 'stripe',
     load,
     onConnect,
     onDisconnect,
     apiOrigin
   }: {
-    load: () => Promise<StripeRevenueStatus>;
-    /** `null` issues the endpoint URL; a string stores the signing secret. */
-    onConnect: (signingSecret: string | null, liveMode: boolean) => Promise<StripeRevenueStatus>;
-    onDisconnect: () => Promise<StripeRevenueStatus>;
+    /** Which receive-only billing adapter this panel configures. */
+    provider?: RevenueProvider;
+    load: () => Promise<ProviderRevenueStatus>;
+    /** `null` issues the endpoint URL; a string stores the endpoint secret. */
+    onConnect: (secret: string | null, liveMode: boolean) => Promise<ProviderRevenueStatus>;
+    onDisconnect: () => Promise<ProviderRevenueStatus>;
     apiOrigin: string;
   } = $props();
 
-  let status = $state<StripeRevenueStatus | null>(null);
+  const copy = {
+    stripe: {
+      name: 'Stripe',
+      secretLabel: 'Webhook signing secret',
+      secretNoun: 'signing secret',
+      sandbox: 'Sandbox (test mode)',
+      instructions:
+        'In Stripe, open Developers → Webhooks, add an endpoint with the URL and events above, then paste its signing secret here. Events are refused until you do.',
+      invalid: 'Paste the endpoint signing secret that starts with whsec_. Never paste an API key.',
+      valid: (v: string) => /^whsec_[A-Za-z0-9_]{10,250}$/.test(v)
+    },
+    paddle: {
+      name: 'Paddle',
+      secretLabel: 'Notification secret key',
+      secretNoun: 'secret key',
+      sandbox: 'Sandbox account',
+      instructions:
+        'In Paddle, open Developer tools → Notifications → New destination, choose Webhook, use the URL above and select the events above, then paste the destination’s secret key here. Events are refused until you do.',
+      invalid: 'Paste the notification destination secret key. Never paste a Paddle API key.',
+      valid: (v: string) => !v.includes('apikey') && /^[A-Za-z0-9_]{32,256}$/.test(v)
+    }
+  } as const;
+  const c = $derived(copy[provider]);
+
+  let status = $state<ProviderRevenueStatus | null>(null);
   let loadFailed = $state(false);
   let secret = $state('');
   let liveMode = $state(false);
@@ -57,8 +84,8 @@
     event.preventDefault();
     error = '';
     const value = secret.trim();
-    if (!/^whsec_[A-Za-z0-9_]{10,250}$/.test(value)) {
-      error = 'Paste the endpoint signing secret that starts with whsec_. Never paste an API key.';
+    if (!c.valid(value)) {
+      error = c.invalid;
       return;
     }
     busy = true;
@@ -66,14 +93,14 @@
       status = await onConnect(value, status?.liveMode ?? liveMode);
       secret = '';
     } catch {
-      error = 'Could not save the signing secret. Please try again.';
+      error = `Could not save the ${c.secretNoun}. Please try again.`;
     } finally {
       busy = false;
     }
   }
 
   async function disconnect() {
-    if (!confirm('Disconnect Stripe? Pending refunds will be deleted and new events refused. Recorded revenue is kept.')) return;
+    if (!confirm(`Disconnect ${c.name}? Pending refunds will be deleted and new events refused. Recorded revenue is kept.`)) return;
     busy = true;
     error = '';
     try {
@@ -81,19 +108,19 @@
       secret = '';
       liveMode = false;
     } catch {
-      error = 'Could not disconnect Stripe. Please try again.';
+      error = `Could not disconnect ${c.name}. Please try again.`;
     } finally {
       busy = false;
     }
   }
 </script>
 
-<section class="panel insight-section stripe-revenue" aria-labelledby="stripe-revenue-title">
+<section class="panel insight-section provider-revenue" aria-labelledby="{provider}-revenue-title">
   <div class="panel-head">
     <div>
-      <h2 id="stripe-revenue-title">Stripe sales and refunds</h2>
+      <h2 id="{provider}-revenue-title">{c.name} sales and refunds</h2>
       <p class="panel-sub">
-        Optional. Slimlytics only receives signed webhooks from your Stripe account. It holds no API key, so it never
+        Optional. Slimlytics only receives signed webhooks from your {c.name} account. It holds no API key, so it never
         changes subscriptions and never charges customers.
       </p>
     </div>
@@ -101,16 +128,16 @@
 
   {#if loadFailed}
     <p role="alert">
-      Stripe status could not be loaded.
+      {c.name} status could not be loaded.
       <button class="secondary button" onclick={() => void refresh()}>Retry</button>
     </p>
   {/if}
   {#if error}<p role="alert">{error}</p>{/if}
 
   {#if status?.connected}
-    <dl class="stripe-status">
+    <dl class="provider-status">
       <dt>Mode</dt>
-      <dd>{status.liveMode ? 'Live' : 'Sandbox (test mode)'}</dd>
+      <dd>{status.liveMode ? 'Live' : c.sandbox}</dd>
       {#if status.canEdit}
       <dt>Webhook endpoint</dt>
       <dd><code>{`${apiOrigin}${status.webhookPath}`}</code></dd>
@@ -139,18 +166,15 @@
     {#if status.canEdit}
         <form onsubmit={saveSecret}>
           {#if status.secretConfigured}
-            <p>Replace the secret to correct or rotate it without changing the URL or losing pending refunds.</p>
+            <p>Replace the {c.secretNoun} to correct or rotate it without changing the URL or losing pending refunds.</p>
           {:else}
-          <p>
-            In Stripe, open Developers → Webhooks, add an endpoint with the URL and events above, then paste its
-            signing secret here. Events are refused until you do.
-          </p>
+          <p>{c.instructions}</p>
           {/if}
           <label>
-            Webhook signing secret
+            {c.secretLabel}
             <input type="password" autocomplete="off" spellcheck="false" bind:value={secret} />
           </label>
-          <button class="button" type="submit" disabled={busy}>{status.secretConfigured ? 'Replace' : 'Save'} signing secret</button>
+          <button class="button" type="submit" disabled={busy}>{status.secretConfigured ? 'Replace' : 'Save'} {c.secretNoun}</button>
         </form>
       <button class="secondary button" disabled={busy} onclick={() => void disconnect()}>Disconnect</button>
     {/if}
@@ -158,13 +182,13 @@
     <p>Not connected.</p>
     {#if status.canEdit}
       <label><input type="checkbox" bind:checked={liveMode} /> Live mode (otherwise only sandbox events count)</label>
-      <button class="button" disabled={busy} onclick={() => void begin()}>Connect Stripe</button>
+      <button class="button" disabled={busy} onclick={() => void begin()}>Connect {c.name}</button>
     {/if}
   {/if}
 </section>
 
 <style>
-  .stripe-status { overflow-wrap: anywhere; }
+  .provider-status { overflow-wrap: anywhere; }
   dt { font-weight: 600; }
   dd { margin: 0 0 0.75rem; }
 </style>
