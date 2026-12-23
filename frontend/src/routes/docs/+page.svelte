@@ -121,6 +121,17 @@
           <p>Never put an API token in that setting; it is rendered into every page, and the app refuses tokens.</p>
           <a href="https://github.com/djedi/slimlytics/blob/main/docs/DJANGO.md">Read the Django guide</a>
         </article>
+        <article id="wordpress" class="feature-card docs-card">
+          <Code2 size={22} aria-hidden="true" />
+          <h2>WordPress</h2>
+          <p>
+            Upload the Slimlytics plugin, activate it, and paste the site write key under
+            <strong>Settings → Slimlytics</strong>. It records full page loads and in-page navigation once, supports custom
+            events, the WP Consent API and disabling, and reports installation problems in <strong>Site Health</strong>.
+          </p>
+          <p>Never paste an API token there; the settings are rendered into every page, and the plugin refuses tokens.</p>
+          <a href="https://github.com/djedi/slimlytics/blob/main/docs/WORDPRESS.md">Read the WordPress guide</a>
+        </article>
         <article class="feature-card docs-card">
           <Bot size={22} aria-hidden="true" />
           <h2>MCP for agents</h2>

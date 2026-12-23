@@ -1,0 +1,63 @@
+# Local demo only. start.sh generates the database password in .env.
+name: slimlytics-wordpress-example
+
+x-wordpress-env: &wordpress-env
+  WORDPRESS_DB_HOST: db
+  WORDPRESS_DB_NAME: wordpress
+  WORDPRESS_DB_USER: wordpress
+  WORDPRESS_DB_PASSWORD: ${DB_PASSWORD:?}
+
+x-wordpress-volumes: &wordpress-volumes
+  - wordpress:/var/www/html
+  - ../../wordpress/slimlytics:/var/www/html/wp-content/plugins/slimlytics:ro
+  - ./slimlytics-demo:/var/www/html/wp-content/plugins/slimlytics-demo:ro
+
+services:
+  db:
+    image: mariadb:11.4
+    environment:
+      MARIADB_DATABASE: wordpress
+      MARIADB_USER: wordpress
+      MARIADB_PASSWORD: ${DB_PASSWORD:?}
+      MARIADB_RANDOM_ROOT_PASSWORD: "yes"
+    volumes:
+      - db:/var/lib/mysql
+    healthcheck:
+      test: ["CMD", "healthcheck.sh", "--connect", "--innodb_initialized"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+  wordpress:
+    image: wordpress:${WORDPRESS_TAG:-php8.3-apache}
+    depends_on:
+      db:
+        condition: service_healthy
+    environment: *wordpress-env
+    ports:
+      - "127.0.0.1:${WORDPRESS_PORT:-8088}:80"
+    volumes: *wordpress-volumes
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "-o", "/dev/null", "http://localhost/wp-includes/images/blank.gif"]
+      interval: 3s
+      timeout: 5s
+      retries: 40
+
+  cli:
+    image: wordpress:cli-php8.3
+    profiles: [cli]
+    # www-data in the Apache image, which owns the shared files.
+    user: "33:33"
+    depends_on:
+      wordpress:
+        condition: service_healthy
+    environment: *wordpress-env
+    volumes:
+      - wordpress:/var/www/html
+      - ../../wordpress/slimlytics:/var/www/html/wp-content/plugins/slimlytics:ro
+      - ./slimlytics-demo:/var/www/html/wp-content/plugins/slimlytics-demo:ro
+      - ../../wordpress/tests:/slimlytics-tests:ro
+
+volumes:
+  db:
+  wordpress:

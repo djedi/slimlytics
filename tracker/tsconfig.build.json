@@ -2,5 +2,5 @@
   "extends": "./tsconfig.json",
   "compilerOptions": { "rootDir": "src", "emitDeclarationOnly": true, "types": [] },
   "include": ["src"],
-  "exclude": ["src/django.ts", "src/django-static.ts"]
+  "exclude": ["src/django.ts", "src/django-static.ts", "src/wordpress.ts", "src/wordpress-static.ts"]
 }
