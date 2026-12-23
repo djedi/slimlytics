@@ -114,6 +114,58 @@ Slimlytics uses these values only to derive the rotating visitor ID, then discar
 - The adapter reads a direct payment intent or a single paid entry in `payments.data`. If an invoice lacks an unambiguous payment intent, its sale is keyed by invoice ID. A refund of that sale cannot be linked to it and stays in the pending-refunds count. Disconnecting clears pending refunds.
 - The conversion window is 7 days. Stripe retries for up to 3 days, so normal retries fit.
 
+## Paddle adapter
+
+If you sell through Paddle Billing, you can connect a Paddle notification destination. Like the Stripe adapter it is **off until you connect it**, uses the same pipeline (validation, idempotency, refund rules, currencies, opt-in attribution, held out-of-order refunds), and is configured per site.
+
+Slimlytics never asks for or stores a Paddle API key and never calls Paddle. It only receives notifications that Paddle signs, so it **cannot change subscriptions, issue refunds or charge customers**.
+
+### Setup
+
+Owners and editors use **Insights → Paddle sales and refunds** (viewers see status only).
+
+1. Click **Connect Paddle**. Leave **Live mode** unchecked to use your Paddle **sandbox** account first. Slimlytics shows `https://…/api/integrations/paddle/{connectionId}/webhook`.
+2. In Paddle (sandbox first), open **Developer tools → Notifications → New destination**, choose **Webhook**, paste that URL, and select `transaction.completed`, `adjustment.created` and `adjustment.updated`.
+3. Copy the destination's **secret key** and paste it into **Notification secret key**. Every notification is refused until you do. Values containing `apikey` (Paddle API keys) are rejected.
+4. Use Paddle's **Send test** / notification simulator. The panel shows the last notification's type, time and outcome and any refunds waiting for their sale.
+
+Paddle sandbox and live are separate accounts with separate secret keys, and notifications do not say which environment sent them, so the mode is the connection's. To go live, disconnect and connect again with **Live mode** checked, then create a destination in the live account. Sandbox sales use `test:` keys and are excluded from reports. **Disconnect** deletes the connection, the encrypted key and Paddle's held refunds (a Stripe connection on the same site is untouched); the URL then returns `404` and recorded revenue is kept.
+
+```text
+GET    /api/sites/{siteId}/integrations/paddle
+PUT    /api/sites/{siteId}/integrations/paddle   {"liveMode": false}                     → issues webhookPath
+PUT    /api/sites/{siteId}/integrations/paddle   {"secretKey": "…", "liveMode": false}
+DELETE /api/sites/{siteId}/integrations/paddle
+POST   /api/integrations/paddle/{connectionId}/webhook    (Paddle-Signature required)
+```
+
+Permissions, secret rotation (a new `secretKey` in the same mode keeps the URL and held refunds) and responses that never include the secret work as for Stripe.
+
+### How notifications map
+
+| Paddle notification | Recorded as |
+| --- | --- |
+| `transaction.completed` with `status=completed` and a positive `details.totals.grand_total` (or `total`) | Conversion `purchase`, or `subscription_payment` when it has a `subscription_id` / recurring origin; key `paddle:{txn id}`; completion `occurred_at` (fallback `billed_at`) |
+| `adjustment.created` / `adjustment.updated` with `action` `refund` or `chargeback` and `status=approved` | Refund, key `paddle:{adj id}`, `refundOf` `paddle:{transaction_id}`, amount `totals.total` |
+| Everything else (pending-approval or rejected adjustments, credits, zero-total transactions, other types) | Ignored with `200` |
+
+Paddle amounts are strings in the currency's lowest denomination and are converted with the same exponents as Stripe (JPY and KRW are whole units). Currencies are never converted into each other. `customer_id` is stored only as the site-keyed HMAC.
+
+### Delivery, retries and ordering
+
+- **Authenticity.** Requests need a valid `Paddle-Signature` (`ts=…;h1=…`, HMAC-SHA256 of `ts:body` with the connection's secret key) with `ts` within 5 minutes. Several `h1` values are accepted during Paddle's secret rotation. Missing, forged, tampered or stale requests get `400`; unknown or disconnected endpoints get `404`.
+- **Tenant isolation, retries, out-of-order refunds and permanent failures** behave as described for Stripe: redeliveries are `duplicate`; `adjustment.created` then `adjustment.updated` for the same adjustment counts once; an approved refund before its transaction is held (`deferred`) and applied when the sale arrives; rule violations return `200` with `status: "rejected"`, while database failures return `5xx` so Paddle retries.
+
+### Attribution
+
+Paddle sales are `unknown` unless attribution is enabled and you pass the buyer's request IP and User-Agent as transaction `custom_data` keys `slimlytics_client_ip` and `slimlytics_user_agent` (for example via Paddle.js `customData` or when creating the transaction server-side). The same consent caveats as Stripe metadata apply: these values live in your Paddle account.
+
+### Limits
+
+- Only Paddle Billing notifications are read; Paddle Classic alerts are not supported.
+- Credits, credit-note-only adjustments and `chargeback_reverse` are ignored, so a reversed chargeback stays counted as a refund.
+- The conversion window is 7 days; Paddle's retry schedule fits within it.
+
 ## Opt-in first-party attribution
 
 Attribution is **off by default**. While it is off, every conversion is recorded with the `unknown` channel. Owners and editors can turn it on or off with **Enable attribution** in the panel, or with:
@@ -145,5 +197,7 @@ cargo test --manifest-path backend/Cargo.toml --lib revenue
 TEST_DATABASE_URL=postgres://… cargo test --manifest-path backend/Cargo.toml --test revenue_attribution -- --include-ignored
 cargo test --manifest-path backend/Cargo.toml --lib stripe_revenue
 TEST_DATABASE_URL=postgres://… cargo test --manifest-path backend/Cargo.toml --test stripe_revenue -- --include-ignored
-cd frontend && npm test -- tests/revenue-attribution.test.ts tests/stripe-revenue.test.ts
+cargo test --manifest-path backend/Cargo.toml --lib paddle_revenue
+TEST_DATABASE_URL=postgres://… cargo test --manifest-path backend/Cargo.toml --test paddle_revenue -- --include-ignored
+cd frontend && npm test -- tests/revenue-attribution.test.ts tests/stripe-revenue.test.ts tests/paddle-revenue.test.ts
 ```

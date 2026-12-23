@@ -112,7 +112,10 @@ pub(super) enum Outcome {
 
 pub(super) enum Source {
     Direct,
-    Stripe { sandbox: bool },
+    /// A signed billing-provider adapter (Stripe, Paddle).
+    Provider {
+        sandbox: bool,
+    },
 }
 
 /// Validates and records a conversion or refund for `site`: idempotency, refund rules and
@@ -125,7 +128,7 @@ pub(super) async fn record(
     input: ConversionInput,
     source: Source,
 ) -> Result<Outcome, ApiError> {
-    let sandbox = matches!(source, Source::Stripe { sandbox: true });
+    let sandbox = matches!(source, Source::Provider { sandbox: true });
     let explicit_time = input.occurred_at.is_some();
     let mut c = validate_conversion(input, Utc::now())
         .map_err(|message| ApiError::BadRequest(message.into()))?;
@@ -159,9 +162,9 @@ pub(super) async fn record(
         if let Some(response) = existing(tx, site, &c.idempotency_key, &hash).await? {
             return Ok(response);
         }
-        // A signed refund can predate the Checkout notification for its payment.
+        // A signed refund can predate the provider's sale notification for its payment.
         // Preserve the original timestamp in the retry hash, not the reporting floor.
-        if matches!(source, Source::Stripe { .. }) {
+        if matches!(source, Source::Provider { .. }) {
             c.occurred_at = c.occurred_at.max(sold_at);
         } else if c.occurred_at < sold_at {
             return Err(ApiError::BadRequest(

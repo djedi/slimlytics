@@ -362,14 +362,16 @@ export interface RevenueAttributionReport {
   byCurrency: RevenueCurrencyReport[];
   limits: string[];
 }
-/** Setup status of the opt-in Stripe revenue adapter. The signing secret is never returned. */
-export interface StripeRevenueStatus {
+/** Billing providers with an opt-in, receive-only revenue adapter. */
+export type RevenueProvider = 'stripe' | 'paddle';
+/** Setup status of an opt-in provider revenue adapter. The secret is never returned. */
+export interface ProviderRevenueStatus {
   connected: boolean;
   canEdit: boolean;
-  /** False until the endpoint signing secret is pasted; events are refused until then. */
+  /** False until the endpoint secret is pasted; events are refused until then. */
   secretConfigured?: boolean;
   liveMode?: boolean;
-  /** Path on the API origin to paste into Stripe as the webhook endpoint. */
+  /** Path on the API origin to paste into the provider as the webhook endpoint. */
   webhookPath?: string;
   events?: string[];
   connectedAt?: string;
@@ -379,6 +381,7 @@ export interface StripeRevenueStatus {
   lastError?: string | null;
   pendingRefunds?: number;
 }
+export type StripeRevenueStatus = ProviderRevenueStatus;
 export type WebVitalMetric = 'LCP' | 'INP' | 'CLS';
 export type WebVitalRating = 'good' | 'needs-improvement' | 'poor';
 export interface WebVitalSummary {
@@ -957,6 +960,13 @@ export class ApiClient {
   stripeRevenue(id: string) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`); }
   connectStripeRevenue(id: string, signingSecret: string | null, liveMode: boolean) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`, { method: 'PUT', body: JSON.stringify({ signingSecret, liveMode }) }); }
   disconnectStripeRevenue(id: string) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`, { method: 'DELETE' }); }
+  providerRevenue(provider: RevenueProvider, id: string) { return this.request<ProviderRevenueStatus>(`/sites/${id}/integrations/${provider}`); }
+  /** `secret` is Stripe's signing secret or Paddle's notification secret key; `null` only issues the URL. */
+  connectProviderRevenue(provider: RevenueProvider, id: string, secret: string | null, liveMode: boolean) {
+    const field = provider === 'paddle' ? 'secretKey' : 'signingSecret';
+    return this.request<ProviderRevenueStatus>(`/sites/${id}/integrations/${provider}`, { method: 'PUT', body: JSON.stringify({ [field]: secret, liveMode }) });
+  }
+  disconnectProviderRevenue(provider: RevenueProvider, id: string) { return this.request<ProviderRevenueStatus>(`/sites/${id}/integrations/${provider}`, { method: 'DELETE' }); }
   setRevenueAttribution(id: string, enabled: boolean) { return this.request<{ enabled: boolean }>(`/sites/${id}/revenue-attribution`, { method: 'PUT', body: JSON.stringify({ enabled }) }); }
   aiVisibility(id: string, period: Period = 28) { return this.request<AiVisibilityReport>(`/sites/${id}/ai-visibility?${dateQuery(period, this.zone(id))}`); }
   searchLandings(id: string, period: Period = 28) { return this.request<SearchLandingsReport>(`/sites/${id}/reports/search-landings?${dateQuery(period, this.zone(id))}`); }
