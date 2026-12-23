@@ -65,6 +65,7 @@
     type RevenueAttributionReport,
     type WebVitalsFilter,
     type WebVitalsReport,
+    type RetentionCohortsReport,
     type ReportSubscription,
     type BingDimension,
     type BingRow,
@@ -146,6 +147,7 @@
   import RevenueAttribution from '#lib/components/insights/RevenueAttribution.svelte';
   import StripeRevenue from '#lib/components/insights/StripeRevenue.svelte';
   import WebVitals from '#lib/components/insights/WebVitals.svelte';
+  import RetentionCohorts from '#lib/components/insights/RetentionCohorts.svelte';
   import SearchConsoleView from '#lib/components/SearchConsoleView.svelte';
   import BingWebmasterView from '#lib/components/BingWebmasterView.svelte';
   import SeoOpportunities from '#lib/components/SeoOpportunities.svelte';
@@ -261,6 +263,8 @@
   let revenueAttribution = $state<RevenueAttributionReport | null>(null);
   let revenueFailed = $state(false);
   let revenueWindow = $state(0);
+  let retention = $state<RetentionCohortsReport | null>(null);
+  let retentionFailed = $state(false);
   let webVitals = $state<WebVitalsReport | null>(null);
   let webVitalsFailed = $state(false);
   /** Device/page filter for the Web Vitals panel, kept per site while browsing. */
@@ -987,7 +991,7 @@
       const id = site.id;
       const reconcileRevenue = revenueSettings.beginRead(id);
       const vitalsRequest = ++webVitalsRequest;
-      const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult, aiResult, revenueResult, vitalsResult] =
+      const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult, aiResult, revenueResult, vitalsResult, retentionResult] =
         await Promise.allSettled([
           api.journeys(id, period),
           api.attribution(id, period),
@@ -1003,9 +1007,13 @@
           ),
           demo ? Promise.resolve(null) : api.aiVisibility(id, period),
           demo ? Promise.resolve(null) : api.revenueAttribution(id, period),
-          demo ? Promise.resolve(null) : api.webVitals(id, period, vitalsFilterFor(id))
+          demo ? Promise.resolve(null) : api.webVitals(id, period, vitalsFilterFor(id)),
+          demo ? Promise.resolve(null) : api.retentionCohorts(id, period)
         ]);
       if (!current()) return;
+      retentionFailed = retentionResult.status === 'rejected';
+      if (retentionResult.status === 'fulfilled') retention = retentionResult.value;
+      else if (revenueWindow !== viewWindowStart) retention = null;
       // A newer filter change owns the panel; otherwise keep the last good report on failure.
       if (vitalsRequest === webVitalsRequest) {
         webVitalsFailed = vitalsResult.status === 'rejected';
@@ -2224,6 +2232,9 @@
               />
             {/key}
           {/if}
+        {/if}
+        {#if (retention || retentionFailed) && site && revenueWindow === viewWindowStart}
+          <RetentionCohorts report={retention} loadFailed={retentionFailed} onRetry={() => void loadView()} />
         {/if}
         {#if (webVitals || webVitalsFailed) && site && revenueWindow === viewWindowStart}
           <WebVitals

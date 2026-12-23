@@ -135,6 +135,7 @@ Returns the complete JavaScript tracker plus a site initializer targeting the ex
 - `GET|PUT|DELETE /api/sites/{siteId}/integrations/lemonsqueezy` (opt-in Lemon Squeezy adapter setup status, connect with `signingSecret`, disconnect) and `POST /api/integrations/lemonsqueezy/{connectionId}/webhook` (`X-Signature`-signed webhooks); see [REVENUE_ATTRIBUTION.md](REVENUE_ATTRIBUTION.md#lemon-squeezy-adapter)
 - `GET|PUT|DELETE /api/sites/{siteId}/integrations/revenuecat` (opt-in RevenueCat adapter setup status, connect with `authorizationHeader`, disconnect) and `POST /api/integrations/revenuecat/{connectionId}/webhook` (`Authorization`-authenticated webhooks); see [REVENUE_ATTRIBUTION.md](REVENUE_ATTRIBUTION.md#revenuecat-adapter)
 - `GET /api/sites/{siteId}/web-vitals?from=2026-07-01&to=2026-07-28[&device=mobile][&path=/pricing]` (p75 LCP, INP and CLS with samples and coverage, by device, page and day; p75 is null below 20 samples; see [WEB_VITALS.md](WEB_VITALS.md))
+- `GET /api/sites/{siteId}/retention-cohorts?from=2026-07-01&to=2026-07-28` (share of each UTC day's visitors who came back later that day; retention across days is always `unavailable`; see [RETENTION_COHORTS.md](RETENTION_COHORTS.md))
 - `GET /api/sites/{siteId}/visitors`
 - `GET /api/sites/{siteId}/events`
 

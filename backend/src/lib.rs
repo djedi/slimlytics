@@ -24,6 +24,7 @@ pub mod porkbun;
 pub mod privacy;
 pub mod report_query;
 pub mod reporting;
+pub mod retention_cohorts;
 pub mod revenue;
 pub mod revenuecat_revenue;
 pub mod search_console;
