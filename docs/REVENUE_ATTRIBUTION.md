@@ -78,7 +78,7 @@ PUT    /api/sites/{siteId}/integrations/stripe   {"signingSecret": "whsec_…", 
 DELETE /api/sites/{siteId}/integrations/stripe
 ```
 
-`PUT` with a new `signingSecret` replaces the secret but keeps the URL. Viewers get `403` on `PUT` and `DELETE`. Non-members get `404`. Responses never include the secret.
+Use **Replace signing secret** or `PUT` with a new `signingSecret` in the same mode to rotate it without losing the URL or pending refunds. Viewers cannot see the endpoint URL and get `403` on `PUT` and `DELETE`. Non-members get `404`. Responses never include the secret.
 
 ### How events map
 
@@ -96,7 +96,7 @@ Amounts are converted from Stripe's minor units with each currency's exponent. J
 - **Authenticity.** Every request must carry a valid `Stripe-Signature` for this connection's secret, with a timestamp within 5 minutes. Missing, forged, tampered or stale requests get `400`. Unknown or disconnected endpoints get `404`.
 - **Tenant isolation.** Each site has its own unguessable endpoint and its own secret, stored encrypted. An event can only be recorded for the site whose endpoint and secret it matches.
 - **Retries.** Stripe redeliveries use the same keys and payloads, so they are recorded as `duplicate`. `refund.created` followed by `refund.updated` for the same refund counts once.
-- **Out-of-order refunds.** A refund that arrives before its sale is held (`deferred`) and applied as soon as the sale arrives.
+- **Out-of-order refunds.** A refund that arrives before its sale is held (`deferred`) and applied as soon as the sale arrives. If Stripe created the refund before generating the paid Checkout notification, the refund is reported at the recorded sale time, never before it.
 - **Permanent failures**, such as a refund that would exceed its sale, a currency mismatch, or a sale older than the 7-day conversion window, return `200` with `status: "rejected"` so Stripe stops retrying. The reason appears in the setup status. Database failures return `5xx`, so Stripe retries those later.
 
 ### Attribution and missing attribution

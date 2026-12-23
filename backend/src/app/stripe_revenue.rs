@@ -1,7 +1,7 @@
 //! Opt-in Stripe adapter routes: per-site setup status, connect and disconnect, and the signed
 //! webhook receiver that feeds `revenue_attribution_routes::record`. Slimlytics never stores a
 //! Stripe API key and never calls Stripe. Mapping lives in `crate::stripe_revenue`.
-use super::revenue_attribution_routes::{record, Outcome};
+use super::revenue_attribution_routes::{record, Outcome, Source};
 use super::*;
 use crate::billing::verify_webhook_signature;
 use crate::revenue::ConversionInput;
@@ -62,7 +62,7 @@ async fn status_json(s: &AppState, site: Uuid, can_edit: bool) -> Result<Value, 
         "canEdit": can_edit,
         "secretConfigured": has_secret,
         "liveMode": live,
-        "webhookPath": format!("/api/integrations/stripe/{id}/webhook"),
+        "webhookPath": can_edit.then(|| format!("/api/integrations/stripe/{id}/webhook")),
         "events": ["checkout.session.completed", "checkout.session.async_payment_succeeded",
                    "invoice.paid", "refund.created", "refund.updated"],
         "connectedAt": created,
@@ -343,7 +343,7 @@ async fn record_or_reject(
     input: ConversionInput,
     sandbox: bool,
 ) -> Result<Result<Outcome, String>, ApiError> {
-    match record(tx, s, site, enabled, input, sandbox).await {
+    match record(tx, s, site, enabled, input, Source::Stripe { sandbox }).await {
         Ok(outcome) => Ok(Ok(outcome)),
         Err(ApiError::BadRequest(reason)) => Ok(Err(reason)),
         Err(other) => Err(other),

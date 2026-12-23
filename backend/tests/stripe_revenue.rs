@@ -138,7 +138,7 @@ async fn stripe_events_flow_through_the_conversion_pipeline() {
     let early_refund = stripe_event(
         "refund.created",
         json!({"id": format!("re_{}", Uuid::new_v4().simple()), "status": "succeeded",
-               "payment_intent": pi, "amount": 2000, "currency": "usd", "created": now}),
+               "payment_intent": pi, "amount": 2000, "currency": "usd", "created": now - 10}),
     );
     let (status, res) = deliver(
         &router,
@@ -149,12 +149,38 @@ async fn stripe_events_flow_through_the_conversion_pipeline() {
     .await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["status"], "deferred");
+    let secret = signing_secret();
+    let (_, rotated) = call(
+        &router,
+        "PUT",
+        &path,
+        Some(&owner),
+        Some(json!({"signingSecret": secret})),
+    )
+    .await;
+    assert_eq!(rotated["webhookPath"], hook);
+    assert_eq!(rotated["pendingRefunds"], 1);
+    assert_eq!(
+        deliver(&router, &hook, &sale, Some(&good)).await.0,
+        StatusCode::BAD_REQUEST
+    );
+    let good = sign(&sale, &secret, now);
 
     // The sale is attributed to search, and the held refund is applied with it.
     let (status, res) = deliver(&router, &hook, &sale, Some(&good)).await;
     assert_eq!(status, StatusCode::OK, "{res}");
     assert_eq!(res["status"], "recorded");
     assert_eq!(res["channel"], "search");
+    let (_, retry) = deliver(
+        &router,
+        &hook,
+        &early_refund,
+        Some(&sign(&early_refund, &secret, now)),
+    )
+    .await;
+    assert_eq!(retry["status"], "duplicate", "{retry}");
+    let (_, view) = call(&router, "GET", &path, Some(&viewer), None).await;
+    assert!(view["webhookPath"].is_null());
     // Stripe retries are idempotent.
     let (status, res) = deliver(&router, &hook, &sale, Some(&good)).await;
     assert_eq!(status, StatusCode::OK);

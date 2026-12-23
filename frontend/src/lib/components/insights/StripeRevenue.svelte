@@ -73,7 +73,7 @@
   }
 
   async function disconnect() {
-    if (!confirm('Disconnect Stripe? New Stripe events will be refused. Recorded revenue is kept.')) return;
+    if (!confirm('Disconnect Stripe? Pending refunds will be deleted and new events refused. Recorded revenue is kept.')) return;
     busy = true;
     error = '';
     try {
@@ -137,19 +137,21 @@
     {#if !status.liveMode}<p>Sandbox events are excluded from revenue reports.</p>{/if}
     <button class="secondary button" disabled={busy} onclick={() => void refresh()}>Refresh status</button>
     {#if status.canEdit}
-      {#if !status.secretConfigured}
         <form onsubmit={saveSecret}>
+          {#if status.secretConfigured}
+            <p>Replace the secret to correct or rotate it without changing the URL or losing pending refunds.</p>
+          {:else}
           <p>
             In Stripe, open Developers → Webhooks, add an endpoint with the URL and events above, then paste its
             signing secret here. Events are refused until you do.
           </p>
+          {/if}
           <label>
             Webhook signing secret
             <input type="password" autocomplete="off" spellcheck="false" bind:value={secret} />
           </label>
-          <button class="button" type="submit" disabled={busy}>Save signing secret</button>
+          <button class="button" type="submit" disabled={busy}>{status.secretConfigured ? 'Replace' : 'Save'} signing secret</button>
         </form>
-      {/if}
       <button class="secondary button" disabled={busy} onclick={() => void disconnect()}>Disconnect</button>
     {/if}
   {:else if status}

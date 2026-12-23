@@ -67,7 +67,7 @@ async fn record_conversion(
     let input: ConversionInput = serde_json::from_value(body)
         .map_err(|e| ApiError::BadRequest(format!("invalid conversion: {e}")))?;
     let mut tx = s.pool.begin().await?;
-    let outcome = record(&mut tx, &s, site, enabled, input, false).await?;
+    let outcome = record(&mut tx, &s, site, enabled, input, Source::Direct).await?;
     tx.commit().await?;
     Ok(match outcome {
         Outcome::Created { id, channel } => (
@@ -110,6 +110,11 @@ pub(super) enum Outcome {
     UnknownSale,
 }
 
+pub(super) enum Source {
+    Direct,
+    Stripe { sandbox: bool },
+}
+
 /// Validates and records a conversion or refund for `site`: idempotency, refund rules and
 /// opt-in first-party attribution. Shared by the conversion webhook and provider adapters.
 pub(super) async fn record(
@@ -118,10 +123,11 @@ pub(super) async fn record(
     site: Uuid,
     enabled: bool,
     input: ConversionInput,
-    sandbox: bool,
+    source: Source,
 ) -> Result<Outcome, ApiError> {
+    let sandbox = matches!(source, Source::Stripe { sandbox: true });
     let explicit_time = input.occurred_at.is_some();
-    let c = validate_conversion(input, Utc::now())
+    let mut c = validate_conversion(input, Utc::now())
         .map_err(|message| ApiError::BadRequest(message.into()))?;
     let site_str = site.to_string();
     let customer = c
@@ -153,7 +159,11 @@ pub(super) async fn record(
         if let Some(response) = existing(tx, site, &c.idempotency_key, &hash).await? {
             return Ok(response);
         }
-        if c.occurred_at < sold_at {
+        // A signed refund can predate the Checkout notification for its payment.
+        // Preserve the original timestamp in the retry hash, not the reporting floor.
+        if matches!(source, Source::Stripe { .. }) {
+            c.occurred_at = c.occurred_at.max(sold_at);
+        } else if c.occurred_at < sold_at {
             return Err(ApiError::BadRequest(
                 "refund cannot precede the conversion".into(),
             ));

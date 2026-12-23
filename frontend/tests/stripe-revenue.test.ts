@@ -50,7 +50,13 @@ describe('StripeRevenue', () => {
     await fireEvent.click(screen.getByRole('button', { name: 'Save signing secret' }));
     expect(onConnect).toHaveBeenLastCalledWith(value, false);
     await screen.findByText('Waiting for the first event.');
-    expect(screen.queryByLabelText('Webhook signing secret')).toBeNull();
+    const replacement = secret();
+    expect(input.value).toBe('');
+    onConnect.mockResolvedValueOnce({ ...pending, secretConfigured: true });
+    await fireEvent.input(screen.getByLabelText('Webhook signing secret'), { target: { value: replacement } });
+    await fireEvent.click(screen.getByRole('button', { name: 'Replace signing secret' }));
+    expect(onConnect).toHaveBeenLastCalledWith(replacement, false);
+    expect(input.value).toBe('');
     expect(document.body.textContent).not.toContain(value);
   });
 
