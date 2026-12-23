@@ -18,11 +18,12 @@ import { readLaravelConfig, resolveLaravelOptions } from './laravel';
 
 export type DjangoAnalyticsOptions = Omit<NextAnalyticsOptions, 'writeKeyVariable'>;
 
-/** `window.slimlytics`: the page API for templates and static scripts. */
-export interface DjangoBrowserApi extends Pick<NextAnalytics, 'event' | 'consent' | 'diagnostics'> {
+/** `window.slimlytics`: the page API for templates and static scripts (shared with `./wordpress`). */
+export interface PageBrowserApi extends Pick<NextAnalytics, 'event' | 'consent' | 'diagnostics'> {
   /** One-line installation status for the browser console. */
   status(): string;
 }
+export type DjangoBrowserApi = PageBrowserApi;
 
 const WRITE_KEY_SETTING = "SLIMLYTICS['WRITE_KEY']";
 /**
@@ -49,20 +50,26 @@ export function startDjangoTracking(options: DjangoAnalyticsOptions): NextAnalyt
   return analytics;
 }
 
-type SlimlyticsWindow = { slimlytics?: DjangoBrowserApi };
+type SlimlyticsWindow = { slimlytics?: PageBrowserApi };
 
-/** Start from the settings rendered by the template tag and expose `window.slimlytics`. */
-export function installFromPage(): void {
+/**
+ * Start from the rendered `<meta name="slimlytics-*">` settings and expose `window.slimlytics`.
+ * `writeKeySetting` names the server-side setting in diagnostics.
+ */
+export function installFromPage(
+  start: (options: DjangoAnalyticsOptions) => NextAnalytics = startDjangoTracking,
+  writeKeySetting = WRITE_KEY_SETTING
+): void {
   const page = window as unknown as SlimlyticsWindow;
   // A classic script included twice runs twice. An element with id="slimlytics" is not an install.
   if (typeof page.slimlytics?.diagnostics === 'function') return;
   try {
-    const analytics = startDjangoTracking(resolveLaravelOptions(readLaravelConfig(document)));
+    const analytics = start(resolveLaravelOptions(readLaravelConfig(document)));
     page.slimlytics = {
       event: analytics.event,
       consent: analytics.consent,
       diagnostics: analytics.diagnostics,
-      status: () => describeDiagnostics(analytics.diagnostics(), WRITE_KEY_SETTING)
+      status: () => describeDiagnostics(analytics.diagnostics(), writeKeySetting)
     };
   } catch (error) {
     // Configuration messages never contain the rejected value.

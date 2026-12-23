@@ -1,0 +1,45 @@
+name: WordPress integration
+
+on:
+  pull_request:
+    paths:
+      - tracker/**
+      - .github/workflows/wordpress-integration.yml
+  push:
+    branches: [main]
+    paths:
+      - tracker/**
+      - .github/workflows/wordpress-integration.yml
+
+permissions:
+  contents: read
+
+jobs:
+  wordpress:
+    # PR code (including forks) only runs on a fresh GitHub-hosted VM here.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # Oldest supported WordPress and PHP, then the current WordPress release.
+        tag: ["6.5-php8.1-apache", "php8.3-apache"]
+    env:
+      WORDPRESS_TAG: ${{ matrix.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build the plugin script
+        working-directory: tracker
+        run: npm ci --no-audit --no-fund && npm run build
+      - name: Test the plugin in a disposable WordPress
+        run: bash tracker/wordpress/tests/run.sh
+      - name: Show logs on failure
+        if: failure()
+        working-directory: tracker/examples/wordpress
+        run: docker compose logs --tail 100 wordpress
+      - name: Remove the disposable WordPress
+        if: always()
+        working-directory: tracker/examples/wordpress
+        run: docker compose down -v
