@@ -191,6 +191,18 @@ describe('Next.js integration', () => {
     expect(replacement).toHaveBeenCalledOnce();
   });
 
+  it('keeps a runtime grant across batching changes without granting another site', async () => {
+    const options = { writeKey, transport: send, consent: false };
+    getNextAnalytics(options).consent('granted');
+    const changed = getNextAnalytics({ ...options, batchSize: 10 });
+    changed.route('/');
+    changed.event('signup');
+    await changed.flush();
+    expect(sentEvents(send).map(event => event.type)).toEqual(['page', 'event']);
+    const other = getNextAnalytics({ ...options, writeKey: randomUUID() });
+    expect(other.route('/')).toBeUndefined();
+  });
+
   it('keeps a visitor refusal across unrelated configuration changes', async () => {
     getNextAnalytics({ writeKey, transport: send }).consent(false);
     const changed = getNextAnalytics({ writeKey, transport: send, batchSize: 2 });

@@ -161,7 +161,7 @@ function createNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
   };
 }
 
-let current: { signature: string; transport: TrackerOptions['transport']; deniedByDefault: boolean; analytics: NextAnalytics } | undefined;
+let current: { signature: string; transport: TrackerOptions['transport']; site: string | undefined; deniedByDefault: boolean; analytics: NextAnalytics } | undefined;
 
 /**
  * Reuse equivalent configuration across remounts. Custom transports must have stable identity.
@@ -181,12 +181,14 @@ export function getNextAnalytics(options: NextAnalyticsOptions): NextAnalytics {
     : value);
   if (current?.signature === signature && current.transport === transport
     && current.analytics.diagnostics().status !== 'destroyed') return current.analytics;
-  // Changing batching, listeners or transport is not a new grant of consent.
-  const keepDenied = current?.deniedByDefault === deniedByDefault
-    && current.analytics.diagnostics().consent === 'denied';
+  // Keep visitor choices across tuning changes, but never transfer a grant to another site.
+  const site = options.writeKey?.trim().toLowerCase();
+  const choice = current?.deniedByDefault === deniedByDefault
+    ? current.analytics.diagnostics().consent : undefined;
+  const consent = choice === 'denied' || current?.site === site ? choice ?? options.consent : options.consent;
   current?.analytics.destroy();
-  const analytics = createNextAnalytics(keepDenied ? { ...options, consent: false } : options);
-  current = { signature, transport, deniedByDefault, analytics };
+  const analytics = createNextAnalytics({ ...options, consent });
+  current = { signature, transport, site, deniedByDefault, analytics };
   return current.analytics;
 }
 
