@@ -54,6 +54,15 @@ describe('GA4 event mapping', () => {
 });
 
 describe('GA4 export validation', () => {
+  it('maps combined page dimensions and checks URLs even in unsupported columns', () => {
+    const secret = random();
+    const report = validateExport(`Page path + query string and screen class,Full page URL,Link URL,Views\n/checkout?%65mail=${secret},example.test/?token=${secret},/go?code=${secret},1`);
+    expect(report.redactedValues).toBe(3);
+    expect(report.columns.map(c => c.target)).toEqual(['Pages', 'Pages', undefined, 'Pageviews']);
+    expect(report.columns[2].status).toBe('unsupported');
+    expect(JSON.stringify(report)).not.toContain(secret);
+  });
+
   it('checks decoded query keys once per URL without inspecting values or fragments', () => {
     const secret = random();
     const report = validateExport(`Page location\nhttps://example.test/?%65mail=${secret}&%54oken=x\n/path?ref=y&access%5Ftoken=${secret}\n/?ref=%26email%3Dx\n/path#?email=x`);

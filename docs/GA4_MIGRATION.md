@@ -34,7 +34,8 @@ Code: `frontend/src/lib/ga4-migration.ts` (mapping and validation),
    - counts rejected records and lists the first 50 with line numbers (bad quotes, width,
      missing event names or invalid non-negative integer counts). An unclosed quote can
      consume the rest of a file. Split samples over 50,000 records, 256 columns or 250,000 cells;
-   - checks decoded query keys (`token`, `%65mail`, …) and counts each flagged URL cell once
+   - checks decoded query keys (`token`, `%65mail`, …) across all columns in accepted rows,
+     including unsupported dimensions, and counts each flagged cell once
      without displaying values. This warning is not a guarantee of tracker redaction;
    - totals events by name (using *Event count* when present, otherwise rows) and shows
      the top 200 with an explicit omission count. Use a single UTF-8 report per file.

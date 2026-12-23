@@ -231,6 +231,7 @@ const norm = (name: string) => name.toLowerCase().replace(/[^a-z0-9]/g, '');
 const URL_COLUMNS = {
   pagepath: 'Pages', pagepathandscreenclass: 'Pages', landingpage: 'Pages (entry)',
   landingpagequerystring: 'Pages (entry)',
+  pagepathquerystringandscreenclass: 'Pages', fullpageurl: 'Pages',
   pagepathquerystring: 'Pages', pagelocation: 'Pages', pagereferrer: 'Referrers', fullpagereferrer: 'Referrers',
 };
 
@@ -336,7 +337,8 @@ export function validateExport(text: string): ExportReport {
     row.fields.forEach((value, idx) => {
       if (!value.trim()) return;
       report.columns[idx].nonEmpty++;
-      if (Object.hasOwn(URL_COLUMNS, keys[idx]) && hasPrivateQuery(value)) report.redactedValues++;
+      // Unsupported and custom dimensions can contain URLs too.
+      if (value.includes('?') && hasPrivateQuery(value)) report.redactedValues++;
     });
     if (eventIdx >= 0) {
       const name = row.fields[eventIdx].trim();
