@@ -8,6 +8,7 @@ export const canonicalPaths = [
   '/tools/tracker-check',
   '/tools/utm-builder',
   '/tools/privacy-analytics-comparison',
+  '/tools/ai-crawler-checker',
   '/docs',
   '/docs/mcp',
   '/docs/cli',

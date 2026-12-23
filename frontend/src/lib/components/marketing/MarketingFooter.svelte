@@ -29,6 +29,7 @@
       <a href="/docs/api">API reference</a>
       <a href="/tools/tracker-check">Free tracker checker</a>
       <a href="/tools/utm-builder">Free UTM builder</a>
+      <a href="/tools/ai-crawler-checker">Free AI crawler checker</a>
       <a href="/tools/privacy-analytics-comparison">Privacy analytics comparison</a>
     </nav>
   </div>
