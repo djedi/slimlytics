@@ -27,6 +27,35 @@ makes no network requests.
 
 Logic: `frontend/src/lib/utm-builder.ts`. UI: `frontend/src/lib/components/marketing/UtmBuilder.svelte`.
 
+## AI crawler policy checker (`/tools/ai-crawler-checker`)
+
+Paste a robots.txt and, optionally, a path or full URL (default `/`). The checker shows whether
+the file allows or blocks each major AI agent for that path. It runs entirely in the browser:
+it does not fetch the site's robots.txt or send the pasted text anywhere.
+
+* **Agents.** GPTBot, OAI-SearchBot, ChatGPT-User, ClaudeBot, Claude-SearchBot, Claude-User,
+  Google-Extended, Applebot-Extended, PerplexityBot, Perplexity-User, CCBot and
+  meta-externalagent. Each row links to the vendor's own documentation and is labelled as model
+  training, AI search or user-requested fetch. Keep `AI_AGENTS` in `src/lib/ai-crawler-policy.ts`
+  in line with those pages.
+* **Precedence (RFC 9309).** User-agent tokens match case-insensitively and exactly (`Claude`
+  does not match `ClaudeBot`). Repeated groups for the same agent are merged. With no named group
+  the agent uses `User-agent: *`, and with neither everything is allowed. Within a group, the
+  longest matching pattern wins and `Allow` wins ties. An empty `Disallow:` matches nothing.
+* **Wildcards.** `*` matches any sequence and a trailing `$` anchors the end. The query string is
+  part of the path. Non-ASCII characters and `%xx` escapes are normalized before matching.
+  Matching searches literal segments without regex backtracking. Paths and URLs are limited to 8192 characters.
+* **Malformed input.** Lines without `:`, rules before any `User-agent`, misspelled directives,
+  paths not starting with `/` and HTML are flagged (first 20 problems shown with line numbers).
+  Files over 500 KiB are rejected.
+* **Results.** *Allowed* / *Blocked* follow the file. *Uncertain* means grouping is unclear, the applicable group has
+  problem lines, or the agent fetches for a person and its vendor says robots.txt may not apply.
+  The page states that robots.txt is a request and that allowing an agent does not guarantee
+  crawling, citations, ranking or traffic.
+
+Logic: `frontend/src/lib/ai-crawler-policy.ts`. UI: `frontend/src/lib/components/marketing/AiCrawlerChecker.svelte`.
+Tests: `cd frontend && npm test -- --run tests/ai-crawler-policy.test.ts`.
+
 ## Privacy analytics comparison (`/tools/privacy-analytics-comparison`)
 
 A table comparing Slimlytics, Plausible CE and Matomo On-Premise on three criteria: cookieless by default, open-source license, and officially
