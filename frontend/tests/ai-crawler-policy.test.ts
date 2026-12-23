@@ -129,6 +129,12 @@ describe('wildcards', () => {
 });
 
 describe('path input', () => {
+  it.each(['//private/report', '///private/report?q=1'])('preserves leading slashes in %s', path => {
+    const local = normalizePath(path);
+    expect(local).toEqual(normalizePath(`https://example.invalid${path}`));
+    expect(verdictFor('User-agent: *\nDisallow: //', 'GPTBot', local.path).status).toBe('blocked');
+  });
+
   it('normalizes full URLs and bare paths, keeps the query and drops the fragment', () => {
     expect(normalizePath('https://example.com/a?b=1#c')).toEqual({ path: '/a?b=1' });
     expect(normalizePath('docs')).toEqual({ path: '/docs' });

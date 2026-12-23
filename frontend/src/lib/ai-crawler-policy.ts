@@ -168,7 +168,8 @@ export function normalizePath(input: string): { path?: string; error?: string } 
   try {
     if (/^https?:\/\//i.test(value)) url = new URL(value);
     else if (/^[a-z][a-z0-9+.-]*:/i.test(value)) return { error: 'Enter a path such as /blog or a full http(s) address.' };
-    else url = new URL(value.startsWith('/') ? value : '/' + value, 'https://example.invalid');
+    // Append to a fixed origin so // remains path data, not a new authority.
+    else url = new URL('https://example.invalid' + (value.startsWith('/') ? value : '/' + value));
   } catch {
     return { error: 'That is not a valid path or address.' };
   }
