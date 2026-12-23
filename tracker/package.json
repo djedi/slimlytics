@@ -49,12 +49,12 @@
     "build": "vite build && vite build -c vite.nextjs.config.ts && vite build -c vite.sveltekit.config.ts && vite build -c vite.astro.config.ts && vite build -c vite.nuxt.config.ts && vite build -c vite.laravel.config.ts && vite build -c vite.django.config.ts && vite build -c vite.wordpress.config.ts && vite build -c vite.shopify.config.ts && vite build -c vite.react-native.config.ts && tsc -p tsconfig.build.json"
   },
   "devDependencies": {
-    "@noble/hashes": "1.8.0",
+    "@noble/hashes": "2.5.1",
     "@types/node": "^26.6.12",
     "base64-js": "1.5.1",
     "jsdom": "^31.3.0",
-    "typescript": "^7.0.2",
-    "vite": "^8.4.2",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4",
     "vitest": "^5.1.2"
   }
 }
