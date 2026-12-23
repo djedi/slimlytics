@@ -1,5 +1,5 @@
 /**
- * Next.js (App Router and Pages Router) integration core.
+ * Next.js (App Router and Pages Router) integration core, also reused by `./sveltekit`.
  *
  * Framework-free so it can be unit tested and used without a React dependency. The React
  * component in `examples/nextjs/app/slimlytics.tsx` feeds it `usePathname()` +
@@ -16,6 +16,8 @@ export interface NextAnalyticsOptions extends Omit<TrackerOptions, 'writeKey' | 
   writeKey: string | undefined;
   /** Turn collection off entirely, e.g. `process.env.NODE_ENV !== 'production'`. */
   disabled?: boolean;
+  /** Env variable named in diagnostics. Defaults to `NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY`. */
+  writeKeyVariable?: string;
 }
 
 export type NextAnalyticsStatus = 'active' | 'disabled' | 'misconfigured' | 'destroyed';
@@ -63,14 +65,16 @@ export function routeKey(pathname: string, search = ''): string {
 const MESSAGES: Record<NonNullable<NextAnalyticsDiagnostics['reason']>, string> = {
   disabled: 'collection is disabled by configuration',
   duplicateInstall: 'a possible Slimlytics script installation was found; remove one installation to avoid double counting',
-  missingWriteKey: 'set NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY to the site write key from Settings',
+  missingWriteKey: 'set {var} to the site write key from Settings',
   privateCredential: 'an API token was supplied; use the public site write key and keep tokens on the server',
   invalidWriteKey: 'the write key must be the site UUID shown in Settings',
   serverRender: 'not running in a browser'
 };
 
-export function describeDiagnostics(d: NextAnalyticsDiagnostics): string {
-  return d.reason ? `Slimlytics ${d.status}: ${MESSAGES[d.reason]}` : `Slimlytics ${d.status}`;
+export function describeDiagnostics(d: NextAnalyticsDiagnostics, writeKeyVariable = 'NEXT_PUBLIC_SLIMLYTICS_WRITE_KEY'): string {
+  return d.reason
+    ? `Slimlytics ${d.status}: ${MESSAGES[d.reason].replace('{var}', writeKeyVariable)}`
+    : `Slimlytics ${d.status}`;
 }
 
 function hasScriptInstall(): boolean {
@@ -133,7 +137,7 @@ function createNextAnalytics(options: NextAnalyticsOptions, prior?: RouteState):
   let lastRoute = prior?.lastRoute;
   let lastRecorded: string | undefined;
 
-  const { disabled: _disabled, writeKey: _writeKey, ...trackerOptions } = options;
+  const { disabled: _disabled, writeKey: _writeKey, writeKeyVariable, ...trackerOptions } = options;
   const tracker: Tracker | undefined = status === 'active'
     ? createTracker({ ...trackerOptions, writeKey: key!, endpoint, autoTrack: false }, {
       previous: prior?.tracker,
@@ -147,7 +151,7 @@ function createNextAnalytics(options: NextAnalyticsOptions, prior?: RouteState):
     })
     : undefined;
   if (status !== 'active' && typeof console !== 'undefined' && reason !== 'serverRender' && reason !== 'disabled') {
-    console.warn(describeDiagnostics({ status, reason, endpoint, consent: consentState, pageViews, duplicatesSkipped }));
+    console.warn(describeDiagnostics({ status, reason, endpoint, consent: consentState, pageViews, duplicatesSkipped }, writeKeyVariable));
   }
 
   const stopObserving = tracker && observePrivacyFragments();
