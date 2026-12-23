@@ -37,6 +37,16 @@
         'In Paddle, open Developer tools → Notifications → New destination, choose Webhook, use the URL above and select the events above, then paste the destination’s secret key here. Events are refused until you do.',
       invalid: 'Paste the notification destination secret key. Never paste a Paddle API key.',
       valid: (v: string) => !v.includes('apikey') && /^[A-Za-z0-9_]{32,256}$/.test(v)
+    },
+    lemonsqueezy: {
+      name: 'Lemon Squeezy',
+      secretLabel: 'Webhook signing secret',
+      secretNoun: 'signing secret',
+      sandbox: 'Test mode',
+      instructions:
+        'In Lemon Squeezy, open Settings → Webhooks, add a webhook with the URL above and the events above, choose a random signing secret of 16–40 characters, and paste the same secret here. Events are refused until you do.',
+      invalid: 'Paste the 16–40 character webhook signing secret. Never paste a Lemon Squeezy API key.',
+      valid: (v: string) => !v.startsWith('eyJ') && /^[\x21-\x7e]{16,40}$/.test(v)
     }
   } as const;
   const c = $derived(copy[provider]);

@@ -13,6 +13,7 @@ pub mod enrichment;
 pub mod error;
 pub mod goals;
 pub mod identity;
+pub mod lemonsqueezy_revenue;
 pub mod maintenance;
 pub mod marketing;
 pub mod models;

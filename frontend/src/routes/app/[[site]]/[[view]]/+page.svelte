@@ -2195,6 +2195,13 @@
                 onDisconnect={() => api.disconnectProviderRevenue('paddle', revenueSite)}
                 apiOrigin={api.apiOrigin}
               />
+              <StripeRevenue
+                provider="lemonsqueezy"
+                load={() => api.providerRevenue('lemonsqueezy', revenueSite)}
+                onConnect={(secret, liveMode) => api.connectProviderRevenue('lemonsqueezy', revenueSite, secret, liveMode)}
+                onDisconnect={() => api.disconnectProviderRevenue('lemonsqueezy', revenueSite)}
+                apiOrigin={api.apiOrigin}
+              />
             {/key}
           {/if}
         {/if}
