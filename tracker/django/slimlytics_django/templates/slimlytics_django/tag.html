@@ -1,0 +1,8 @@
+{% load static %}{# Public settings only. Autoescaping applies to every value. #}
+<meta name="slimlytics-write-key" content="{{ write_key }}">
+<meta name="slimlytics-endpoint" content="{{ endpoint }}">
+<meta name="slimlytics-append-write-key" content="{{ append_write_key|yesno:'true,false' }}">
+<meta name="slimlytics-require-consent" content="{{ require_consent|yesno:'true,false' }}">
+<meta name="slimlytics-disabled" content="{{ disabled|yesno:'true,false' }}">
+{% if gpc_mode %}<meta name="slimlytics-gpc-mode" content="{{ gpc_mode }}">{% endif %}
+<script defer src="{% static 'slimlytics_django/slimlytics.js' %}"{% if nonce %} nonce="{{ nonce }}"{% endif %}></script>

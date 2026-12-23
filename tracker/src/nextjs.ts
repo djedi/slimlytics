@@ -45,7 +45,8 @@ export interface NextAnalytics {
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const PRIVATE_PREFIXES = ['slyt_', 'slrt_', 'sk_', 'rk_'];
+/** Credential prefixes that must never be used as a public write key. */
+export const PRIVATE_PREFIXES = ['slyt_', 'slrt_', 'sk_', 'rk_'];
 
 export type WriteKeyCheck = { ok: true } | { ok: false; reason: 'missingWriteKey' | 'privateCredential' | 'invalidWriteKey' };
 

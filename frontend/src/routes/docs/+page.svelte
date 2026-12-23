@@ -109,6 +109,18 @@
           <p>Never put an API token in that config entry; it is rendered into every page, and the tracker refuses tokens.</p>
           <a href="https://github.com/djedi/slimlytics/blob/main/docs/LARAVEL.md">Read the Laravel guide</a>
         </article>
+        <article id="django" class="feature-card docs-card">
+          <Code2 size={22} aria-hidden="true" />
+          <h2>Django</h2>
+          <p>
+            Add <code>slimlytics_django</code> to <code>INSTALLED_APPS</code>, set <code>WRITE_KEY</code> in the
+            <code>SLIMLYTICS</code> setting, and put <code>{'{% slimlytics %}'}</code> in your base template. No
+            JavaScript bundler is needed. It records full page loads and htmx or Turbo navigations once, supports custom
+            events, consent and disabling, and reports misconfiguration through <code>manage.py check</code>.
+          </p>
+          <p>Never put an API token in that setting; it is rendered into every page, and the app refuses tokens.</p>
+          <a href="https://github.com/djedi/slimlytics/blob/main/docs/DJANGO.md">Read the Django guide</a>
+        </article>
         <article class="feature-card docs-card">
           <Bot size={22} aria-hidden="true" />
           <h2>MCP for agents</h2>
