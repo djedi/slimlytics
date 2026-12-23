@@ -339,17 +339,25 @@ export interface Tracker {
   event(name: string, properties?: EventProperties): string | undefined;
   /** Records a `404` event for the current page (once per page) when `autoEvents.notFound` is on. */
   notFound(): string | undefined;
-  /** Page IDs waiting for transport, excluding batches already in flight. */
-  queuedPageIds(): string[];
+  /** Reconcile privacy changes before router deduplication. */
+  syncPrivacy(): void;
   consent(value: Consent): void;
   flush(): Promise<boolean>;
   destroy(): void;
 }
 
-// Only transfer unsent events between live trackers with identical collection boundaries.
-const pending = new WeakMap<Tracker, (target: string, options: TrackerOptions) => TrackerEvent[] | undefined>();
+interface Delivery {
+  sending?: Promise<boolean>;
+  failures: number;
+  epoch: number;
+  enabled(): boolean;
+  finish(events: TrackerEvent[], ok: boolean, valid: () => boolean): void;
+}
+// A request already in progress must settle against the latest compatible queue.
+const pending = new WeakMap<Tracker, (target: string, options: TrackerOptions) => { items: TrackerEvent[]; delivery: Delivery } | undefined>();
 
-export function createTracker(options: TrackerOptions, handoff?: { previous: Tracker; accepted(): void }): Tracker {
+export function createTracker(options: TrackerOptions, handoff?: { previous?: Tracker; accepted?(): void; discarded(ids: string[]): void }): Tracker {
+  const discarded = handoff?.discarded;
   if (!options.writeKey?.trim()) throw new Error('Slimlytics: writeKey is required');
   const endpoint = collectorUrl(options.endpoint ?? '/api/collect', options.writeKey, options.appendWriteKey);
   const transport = options.transport ?? defaultTransport;
@@ -362,9 +370,7 @@ export function createTracker(options: TrackerOptions, handoff?: { previous: Tra
   let cancelVitals: (() => void) | undefined;
   let allowed = options.consent !== false && options.consent !== 'denied';
   let destroyed = false;
-  let sending: Promise<boolean> | undefined;
   let timer: number | undefined;
-  let consecutiveFailures = 0;
 
   const clearTimer = () => {
     if (timer !== undefined) {
@@ -391,14 +397,18 @@ export function createTracker(options: TrackerOptions, handoff?: { previous: Tra
   };
   // Drop anything retained from before an opt-out so resuming later cannot replay it.
   let queueGeneration = optOutGeneration;
+  const discardQueue = () => {
+    discarded?.(queue.filter(item => item.type === 'page').map(item => item.id));
+    queue.length = 0;
+    queuedIds.clear();
+    clearTimer();
+  };
   const discardIfIgnored = (force = false) => {
     if (force || isIgnored()) optOutGeneration += 1;
     if (queueGeneration === optOutGeneration) return false;
     cancelVitals?.();
     queueGeneration = optOutGeneration;
-    queue.length = 0;
-    queuedIds.clear();
-    clearTimer();
+    discardQueue();
     return true;
   };
   const enqueue = (event: TrackerEvent): string | undefined => {
@@ -475,44 +485,39 @@ export function createTracker(options: TrackerOptions, handoff?: { previous: Tra
     if (on('notFound')) detectNotFound();
     return sent;
   };
+  const finish: Delivery['finish'] = (events, ok, valid) => {
+    if (ok || discardIfIgnored() || !valid() || ++delivery.failures > MAX_RETRIES) {
+      delivery.failures = 0;
+      events.forEach(item => queuedIds.delete(item.id));
+      scheduleFlush();
+      return;
+    }
+    queue.unshift(...events);
+    events.forEach(item => queuedIds.add(item.id));
+    queue.splice(MAX_QUEUE_SIZE).forEach(item => queuedIds.delete(item.id));
+    scheduleFlush(batchInterval * Math.min(8, 2 ** (delivery.failures - 1)));
+  };
+  let delivery: Delivery = { failures: 0, epoch: 0, enabled, finish };
   const flush = async (): Promise<boolean> => {
     // Before the in-flight early return, so a pending opt-out invalidates the batch being sent.
     if (typeof window !== 'undefined') applyIgnoreToggle();
     discardIfIgnored();
-    if (sending) return sending;
+    if (delivery.sending) return delivery.sending;
     clearTimer();
     if (!enabled() || queue.length === 0) return false;
     const events = queue.splice(0, batchSize);
     const epoch = optOutGeneration;
-    const consentAtSend = consentEpoch;
-    const valid = () => epoch === optOutGeneration && consentAtSend === consentEpoch && enabled();
-    const requeue = () => {
-      consecutiveFailures += 1;
-      if (discardIfIgnored() || !valid() || consecutiveFailures > MAX_RETRIES) {
-        events.forEach((item) => queuedIds.delete(item.id));
-        if (consecutiveFailures > MAX_RETRIES) consecutiveFailures = 0;
-      } else {
-        queue.unshift(...events);
-        if (queue.length > MAX_QUEUE_SIZE) {
-          queue.splice(MAX_QUEUE_SIZE).forEach((item) => queuedIds.delete(item.id));
-        }
-        scheduleFlush(batchInterval * Math.min(8, 2 ** (consecutiveFailures - 1)));
-      }
-    };
-    sending = Promise.resolve(transport(endpoint, { sentAt: new Date().toISOString(), events }, valid))
+    const owner = delivery;
+    const consentAtSend = owner.epoch;
+    const valid = () => epoch === optOutGeneration && consentAtSend === owner.epoch && owner.enabled();
+    owner.sending = Promise.resolve(transport(endpoint, { sentAt: new Date().toISOString(), events }, valid))
+      .catch(() => false)
       .then((ok) => {
-        if (ok) {
-          consecutiveFailures = 0;
-          events.forEach((item) => queuedIds.delete(item.id));
-          if (queue.length > 0) scheduleFlush();
-        } else {
-          requeue();
-        }
+        owner.finish(events, ok, valid);
         return ok;
       })
-      .catch(() => { requeue(); return false; })
-      .finally(() => { sending = undefined; });
-    return sending;
+      .finally(() => { owner.sending = undefined; });
+    return owner.sending;
   };
 
   // Process opt-out fragments even without auto-tracking so manual page()/event() calls respect them.
@@ -842,23 +847,30 @@ export function createTracker(options: TrackerOptions, handoff?: { previous: Tra
     disposers.push(() => document.removeEventListener('visibilitychange', onHidden));
   }
 
-  if (handoff && enabled()) {
-    const items = pending.get(handoff.previous)?.(endpoint, options);
-    if (items) {
-      handoff.accepted();
-      items.forEach(enqueue);
+  if (handoff?.previous && enabled()) {
+    const prior = pending.get(handoff.previous)?.(endpoint, options);
+    if (prior) {
+      delivery = Object.assign(prior.delivery, { enabled, finish });
+      handoff.accepted?.();
+      prior.items.forEach(enqueue);
+      scheduleFlush();
     }
   }
   const instance: Tracker = {
     page,
     event,
     notFound,
-    queuedPageIds: () => queue.filter(event => event.type === 'page').map(event => event.id),
+    syncPrivacy() { discardIfIgnored(); },
     consent(value) {
       allowed = value === true || value === 'granted';
-      if (!allowed) { cancelVitals?.(); consentEpoch += 1; queue.length = 0; queuedIds.clear(); clearTimer(); }
+      if (!allowed) { cancelVitals?.(); consentEpoch += 1; delivery.epoch += 1; discardQueue(); }
     },
-    flush,
+    async flush() {
+      // An explicit router flush also covers events queued behind a successful request.
+      const waiting = discarded !== undefined && delivery.sending && queue.length > 0;
+      const ok = await flush();
+      return waiting && ok && queue.length > 0 ? flush() : ok;
+    },
     destroy() {
       if (destroyed) return;
       void flush();
@@ -872,7 +884,9 @@ export function createTracker(options: TrackerOptions, handoff?: { previous: Tra
       || discardIfIgnored() || !enabled()) return undefined;
     const items = queue.splice(0);
     items.forEach(item => queuedIds.delete(item.id));
-    return items;
+    const prior = { items, delivery };
+    delivery = { failures: 0, epoch: 0, enabled, finish };
+    return prior;
   });
   return instance;
 }

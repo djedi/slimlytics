@@ -148,6 +148,33 @@ describe('Next.js integration', () => {
     expect(send).not.toHaveBeenCalled();
   });
 
+  it('allows the same route after opt-out discarded its queued view', async () => {
+    const analytics = getNextAnalytics({ writeKey, transport: send });
+    analytics.route('/');
+    navigate('/#slimlytics-ignore=on');
+    navigate('/#slimlytics-ignore=off');
+    expect(analytics.diagnostics().pageViews).toBe(0);
+    expect(analytics.route('/')).toBeDefined();
+    await analytics.flush();
+    expect(sentEvents(send)).toHaveLength(1);
+  });
+
+  it.each([false, true])('retries in-flight data across tuning unless revoked (%s)', async revoked => {
+    send.mockResolvedValueOnce(false);
+    const options = { writeKey, transport: send };
+    const first = getNextAnalytics(options);
+    first.route('/');
+    first.event('signup');
+    const flight = first.flush();
+    getNextAnalytics({ ...options, batchSize: 4 });
+    const next = getNextAnalytics({ ...options, batchSize: 3 });
+    if (revoked) { next.consent(false); next.consent(true); }
+    await flight;
+    await next.flush();
+    expect(send).toHaveBeenCalledTimes(revoked ? 1 : 2);
+    if (!revoked) expect(send.mock.calls[1][1].events).toEqual(send.mock.calls[0][1].events);
+  });
+
   it('honours the visitor opt-out fragment', async () => {
     navigate('/#slimlytics-ignore=on');
     const analytics = getNextAnalytics({ writeKey, transport: send });

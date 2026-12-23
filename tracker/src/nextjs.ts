@@ -134,10 +134,14 @@ function createNextAnalytics(options: NextAnalyticsOptions, prior?: RouteState):
 
   const { disabled: _disabled, writeKey: _writeKey, ...trackerOptions } = options;
   const tracker: Tracker | undefined = status === 'active'
-    ? createTracker({ ...trackerOptions, writeKey: key!, endpoint, autoTrack: false }, prior && {
-      previous: prior.tracker,
+    ? createTracker({ ...trackerOptions, writeKey: key!, endpoint, autoTrack: false }, {
+      previous: prior?.tracker,
       accepted() {
-        ({ pageViews, duplicatesSkipped, lastRoute, lastRecorded } = prior);
+        if (prior) ({ pageViews, duplicatesSkipped, lastRoute, lastRecorded } = prior);
+      },
+      discarded(ids) {
+        pageViews -= ids.length;
+        if (lastRecorded && ids.includes(lastRecorded)) lastRecorded = undefined;
       }
     })
     : undefined;
@@ -156,6 +160,7 @@ function createNextAnalytics(options: NextAnalyticsOptions, prior?: RouteState):
   const analytics: NextAnalytics = {
     route(pathname, search) {
       if (!tracker) return undefined;
+      tracker.syncPrivacy();
       const next = routeKey(pathname, search);
       if (next === lastRoute && lastRecorded) { duplicatesSkipped += 1; return undefined; }
       lastRoute = next;
@@ -167,12 +172,7 @@ function createNextAnalytics(options: NextAnalyticsOptions, prior?: RouteState):
     consent(value) {
       if (!tracker) return;
       consentState = value === true || value === 'granted' ? 'granted' : 'denied';
-      // Revocation clears unsent events. Never replay a dispatched page or a custom event.
-      if (consentState === 'denied') {
-        const discarded = tracker.queuedPageIds();
-        pageViews -= discarded.length;
-        if (lastRecorded && discarded.includes(lastRecorded)) lastRecorded = undefined;
-      }
+      tracker.syncPrivacy();
       tracker.consent(value);
       // The visitor accepted on this screen: count it once, without waiting for navigation.
       if (consentState === 'granted' && lastRoute !== undefined && !lastRecorded) record();
@@ -181,6 +181,7 @@ function createNextAnalytics(options: NextAnalyticsOptions, prior?: RouteState):
       return tracker ? tracker.flush() : Promise.resolve(true);
     },
     diagnostics() {
+      tracker?.syncPrivacy();
       return {
         status,
         ...(reason ? { reason } : {}),

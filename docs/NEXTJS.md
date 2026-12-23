@@ -72,7 +72,9 @@ useEffect(() => {
   creates no tracker and sends nothing.
 * Changing batching or interaction settings preserves pending events and route deduplication while
   both trackers allow collection with the same write key, resolved endpoint and transport. Keep custom
-  transports stable. Changing destinations, switching transports or disabling discards pending events.
+  transports stable. An in-flight batch retains its retry budget across compatible changes. Changing
+  destinations, switching transports or disabling discards pending events. Opting out clears queued
+  views; after resuming, the next router notification can count a discarded screen again.
 * Do Not Track, Global Privacy Control (`gpcMode`) and the visitor opt-out (`#slimlytics-ignore=on`)
   apply as with the script tag.
 
