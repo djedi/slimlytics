@@ -47,6 +47,19 @@
         'In Lemon Squeezy, open Settings → Webhooks, add a webhook with the URL above and the events above, choose a random signing secret of 16–40 characters, and paste the same secret here. Events are refused until you do.',
       invalid: 'Paste the 16–40 character webhook signing secret. Never paste a Lemon Squeezy API key.',
       valid: (v: string) => !v.startsWith('eyJ') && /^[\x21-\x7e]{16,40}$/.test(v)
+    },
+    revenuecat: {
+      name: 'RevenueCat',
+      secretLabel: 'Authorization header value',
+      secretNoun: 'authorization value',
+      sandbox: 'Sandbox environment',
+      instructions:
+        'In RevenueCat, open Project settings → Integrations → Webhooks, add a webhook with the URL above (all events, both environments), generate a random authorization header value of at least 32 characters, and paste the same value here. Events are refused until you do.',
+      invalid: 'Paste the 32–256 character authorization header value. Never paste a RevenueCat API key.',
+      valid: (v: string) => {
+        const token = v.startsWith('Bearer ') ? v.slice(7) : v;
+        return !/^(sk|atk|appl|goog|amzn|strp|rcb)_/.test(token) && /^[\x21-\x7e]{32,256}$/.test(token);
+      }
     }
   } as const;
   const c = $derived(copy[provider]);
@@ -130,7 +143,7 @@
     <div>
       <h2 id="{provider}-revenue-title">{c.name} sales and refunds</h2>
       <p class="panel-sub">
-        Optional. Slimlytics only receives signed webhooks from your {c.name} account. It holds no API key, so it never
+        Optional. Slimlytics only receives authenticated webhooks from your {c.name} account. It holds no API key, so it never
         changes subscriptions and never charges customers.
       </p>
     </div>

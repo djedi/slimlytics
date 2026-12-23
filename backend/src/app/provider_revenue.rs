@@ -1,8 +1,8 @@
-//! Opt-in billing-provider adapters (Stripe, Paddle, Lemon Squeezy): per-site setup status,
-//! connect and disconnect, and the signed webhook receivers that feed
+//! Opt-in billing-provider adapters (Stripe, Paddle, Lemon Squeezy, RevenueCat): per-site setup
+//! status, connect and disconnect, and the authenticated webhook receivers that feed
 //! `revenue_attribution_routes::record`. Slimlytics never stores a provider API key and never
-//! calls a provider. Mapping lives in `crate::stripe_revenue`, `crate::paddle_revenue` and
-//! `crate::lemonsqueezy_revenue`.
+//! calls a provider. Mapping lives in `crate::stripe_revenue`, `crate::paddle_revenue`,
+//! `crate::lemonsqueezy_revenue` and `crate::revenuecat_revenue`.
 use super::revenue_attribution_routes::{record, Outcome, Source};
 use super::*;
 use crate::revenue::ConversionInput;
@@ -11,7 +11,12 @@ use axum::body::Bytes;
 
 pub(super) fn routes() -> Router<AppState> {
     let mut router = Router::new();
-    for p in [Provider::Stripe, Provider::Paddle, Provider::LemonSqueezy] {
+    for p in [
+        Provider::Stripe,
+        Provider::Paddle,
+        Provider::LemonSqueezy,
+        Provider::RevenueCat,
+    ] {
         router = router
             .route(
                 &format!("/api/sites/{{site_id}}/integrations/{}", p.name()),
@@ -32,6 +37,7 @@ pub(super) enum Provider {
     Stripe,
     Paddle,
     LemonSqueezy,
+    RevenueCat,
 }
 
 impl Provider {
@@ -40,6 +46,7 @@ impl Provider {
             Self::Stripe => "stripe",
             Self::Paddle => "paddle",
             Self::LemonSqueezy => "lemonsqueezy",
+            Self::RevenueCat => "revenuecat",
         }
     }
     fn label(self) -> &'static str {
@@ -47,6 +54,7 @@ impl Provider {
             Self::Stripe => "Stripe",
             Self::Paddle => "Paddle",
             Self::LemonSqueezy => "Lemon Squeezy",
+            Self::RevenueCat => "RevenueCat",
         }
     }
     /// Static table name; never derived from input.
@@ -55,6 +63,7 @@ impl Provider {
             Self::Stripe => "stripe_connections",
             Self::Paddle => "paddle_connections",
             Self::LemonSqueezy => "lemonsqueezy_connections",
+            Self::RevenueCat => "revenuecat_connections",
         }
     }
     fn events(self) -> &'static [&'static str] {
@@ -68,6 +77,7 @@ impl Provider {
             ],
             Self::Paddle => crate::paddle_revenue::EVENTS,
             Self::LemonSqueezy => crate::lemonsqueezy_revenue::EVENTS,
+            Self::RevenueCat => crate::revenuecat_revenue::EVENTS,
         }
     }
     fn sealing_key(self, identity_secret: &[u8]) -> [u8; 32] {
@@ -78,6 +88,7 @@ impl Provider {
             Self::Stripe => b"slimlytics-stripe-revenue-signing-secret".as_slice(),
             Self::Paddle => b"slimlytics-paddle-revenue-secret-key".as_slice(),
             Self::LemonSqueezy => b"slimlytics-lemonsqueezy-revenue-signing-secret".as_slice(),
+            Self::RevenueCat => b"slimlytics-revenuecat-revenue-authorization".as_slice(),
         });
         mac.finalize().into_bytes().into()
     }
@@ -86,6 +97,7 @@ impl Provider {
             Self::Stripe => crate::stripe_revenue::valid_signing_secret(secret),
             Self::Paddle => crate::paddle_revenue::valid_secret_key(secret),
             Self::LemonSqueezy => crate::lemonsqueezy_revenue::valid_signing_secret(secret),
+            Self::RevenueCat => crate::revenuecat_revenue::valid_authorization(secret),
         }
     }
     fn invalid_secret_message(self) -> &'static str {
@@ -98,6 +110,9 @@ impl Provider {
             }
             Self::LemonSqueezy => {
                 "signingSecret must be the Lemon Squeezy webhook signing secret (16-40 characters), not an API key"
+            }
+            Self::RevenueCat => {
+                "authorizationHeader must be a random value of 32-256 characters, not a RevenueCat API key"
             }
         }
     }
@@ -127,6 +142,9 @@ impl Provider {
             Self::LemonSqueezy => {
                 crate::lemonsqueezy_revenue::verify_signature(body, header("x-signature"), secret)
             }
+            Self::RevenueCat => {
+                crate::revenuecat_revenue::verify_authorization(header("authorization"), secret)
+            }
         }
     }
     fn event_type(self, event: &Value) -> String {
@@ -134,6 +152,7 @@ impl Provider {
             Self::Stripe => &event["type"],
             Self::Paddle => &event["event_type"],
             Self::LemonSqueezy => &event["meta"]["event_name"],
+            Self::RevenueCat => &event["event"]["type"],
         };
         field
             .as_str()
@@ -147,6 +166,7 @@ impl Provider {
             Self::Stripe => crate::stripe_revenue::map_event(event, live_mode),
             Self::Paddle => crate::paddle_revenue::map_event(event),
             Self::LemonSqueezy => crate::lemonsqueezy_revenue::map_event(event, live_mode),
+            Self::RevenueCat => crate::revenuecat_revenue::map_event(event, live_mode),
         }
     }
 }
@@ -230,9 +250,10 @@ async fn status(
 #[serde(rename_all = "camelCase")]
 struct ConnectBody {
     /// Omitted on the first step, which only issues the endpoint URL. Stripe calls it a
-    /// signing secret, Paddle a secret key.
+    /// signing secret, Paddle a secret key, RevenueCat an authorization header value.
     #[serde(default, alias = "secretKey")]
     signing_secret: Option<String>,
+    authorization_header: Option<String>,
     #[serde(default)]
     live_mode: bool,
 }
@@ -245,7 +266,14 @@ async fn connect(
     Json(body): Json<ConnectBody>,
 ) -> Result<Json<Value>, ApiError> {
     require_site(&s.pool, u, site, true).await?;
-    let sealed = match body.signing_secret.as_deref().map(str::trim) {
+    let value = match (p, body.authorization_header, body.signing_secret) {
+        (Provider::RevenueCat, value, None) => value,
+        (Provider::RevenueCat, _, Some(_)) | (_, Some(_), _) => {
+            return Err(ApiError::BadRequest(p.invalid_secret_message().into()));
+        }
+        (_, None, value) => value,
+    };
+    let sealed = match value.as_deref().map(str::trim) {
         None => None,
         Some(secret) if p.valid_secret(secret) => Some(
             encrypt_token(&p.sealing_key(&s.identity_secret), secret)

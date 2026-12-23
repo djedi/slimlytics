@@ -363,7 +363,7 @@ export interface RevenueAttributionReport {
   limits: string[];
 }
 /** Billing providers with an opt-in, receive-only revenue adapter. */
-export type RevenueProvider = 'stripe' | 'paddle' | 'lemonsqueezy';
+export type RevenueProvider = 'stripe' | 'paddle' | 'lemonsqueezy' | 'revenuecat';
 /** Setup status of an opt-in provider revenue adapter. The secret is never returned. */
 export interface ProviderRevenueStatus {
   connected: boolean;
@@ -961,9 +961,9 @@ export class ApiClient {
   connectStripeRevenue(id: string, signingSecret: string | null, liveMode: boolean) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`, { method: 'PUT', body: JSON.stringify({ signingSecret, liveMode }) }); }
   disconnectStripeRevenue(id: string) { return this.request<StripeRevenueStatus>(`/sites/${id}/integrations/stripe`, { method: 'DELETE' }); }
   providerRevenue(provider: RevenueProvider, id: string) { return this.request<ProviderRevenueStatus>(`/sites/${id}/integrations/${provider}`); }
-  /** `secret` is the Stripe or Lemon Squeezy signing secret or Paddle's notification secret key; `null` only issues the URL. */
+  /** `secret` is the Stripe or Lemon Squeezy signing secret, Paddle's notification secret key or RevenueCat's authorization header value; `null` only issues the URL. */
   connectProviderRevenue(provider: RevenueProvider, id: string, secret: string | null, liveMode: boolean) {
-    const field = provider === 'paddle' ? 'secretKey' : 'signingSecret';
+    const field = provider === 'paddle' ? 'secretKey' : provider === 'revenuecat' ? 'authorizationHeader' : 'signingSecret';
     return this.request<ProviderRevenueStatus>(`/sites/${id}/integrations/${provider}`, { method: 'PUT', body: JSON.stringify({ [field]: secret, liveMode }) });
   }
   disconnectProviderRevenue(provider: RevenueProvider, id: string) { return this.request<ProviderRevenueStatus>(`/sites/${id}/integrations/${provider}`, { method: 'DELETE' }); }
