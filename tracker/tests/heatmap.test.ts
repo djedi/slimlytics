@@ -88,6 +88,25 @@ describe('page eligibility fixtures', () => {
 });
 
 describe('heatmap collection', () => {
+  it.each(['initial', 'settle', 'scroll', 'resize'])('discards an unfocused sensitive surface at %s even after removal', (phase) => {
+    vi.useFakeTimers();
+    try {
+      const field = document.createElement('input');
+      field.autocomplete = 'cc-number';
+      if (phase === 'initial') document.body.append(field);
+      start({ autoTrack: true });
+      if (phase !== 'initial') document.body.append(field);
+      if (phase === 'settle') {
+        window.dispatchEvent(new Event('load'));
+        vi.advanceTimersByTime(500);
+      } else if (phase !== 'initial') window.dispatchEvent(new Event(phase));
+      field.remove();
+      if (phase === 'settle' || phase === 'scroll') history.pushState({}, '', '/about');
+      hide();
+      expect(heat()).toEqual([]);
+    } finally { vi.useRealTimers(); }
+  });
+
   it('discards a visit when a password dialog opens and closes', () => {
     start();
     const field = el('<input type="password">');

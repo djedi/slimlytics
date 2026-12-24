@@ -67,7 +67,8 @@ for rate limiting and to drop bot traffic, and does not store them with heatmap 
   `data-slimlytics-ignore`. Add that attribute to any other element you want left out.
 - Keyboard activations and right clicks.
 - **The whole page view** if a password, payment-card or one-time-code field is detected,
-  including inside nested open shadow roots. Custom elements without an accessible shadow
+  including inside nested open shadow roots. Detection at startup or before a scroll measurement
+  discards the visit even if the field disappears before navigation. Custom elements without an accessible shadow
   root also suppress the sample. Browsers do not expose closed roots on ordinary elements;
   never enable a page with private embedded content, even if it is normally hidden.
 

@@ -81,7 +81,7 @@ const SENSITIVE_ELEMENTS = 'input,textarea,select,option,label,form,fieldset,ifr
 const SENSITIVE_PAGE = 'input[type="password"],[autocomplete*="cc-"],[autocomplete*="one-time-code"],'
   + '[autocomplete*="current-password"],[autocomplete*="new-password"]';
 
-// Selectors do not cross shadow boundaries. Check at interaction and send time, never per scroll.
+// Selectors do not cross shadow boundaries. Inspect only active sampled views.
 function sensitivePage(): boolean {
   const roots: (Document | ShadowRoot)[] = [document];
   while (roots.length) {
@@ -168,8 +168,10 @@ export function startHeatmap(options: HeatmapOptions | undefined, host: HeatmapH
         if (document.readyState === 'complete') settle();
       }
     }
-    if (state.visit && (!host.allowed() || !pages.has(state.visit.path)
-      || /^#!?\//.test(location.hash) || heatmapViewport(window.innerWidth) !== state.visit.viewport)) drop();
+    // Every measurement follows sync. Keep the path key after dropping so removing a
+    // sensitive field cannot revive this visit or release its bins on SPA navigation.
+    if (state.visit && (!pages.has(state.visit.path) || /^#!?\//.test(location.hash)
+      || heatmapViewport(window.innerWidth) !== state.visit.viewport || !usable())) drop();
     return state.visit;
   };
 
@@ -177,7 +179,6 @@ export function startHeatmap(options: HeatmapOptions | undefined, host: HeatmapH
     const visit = sync();
     // Keyboard and scripted activations have no meaningful position.
     if (!visit || !(event instanceof MouseEvent) || event.button !== 0 || event.detail === 0) return;
-    if (!usable()) return drop();
     measure(visit);
     const path = event.composedPath().filter((node) => node instanceof Element);
     const target = path[0];
