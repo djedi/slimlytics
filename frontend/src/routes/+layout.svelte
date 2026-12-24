@@ -40,7 +40,7 @@
     <meta property="og:title" content="Slimlytics · Privacy-first web analytics" />
     <meta
       property="og:description"
-      content="Know what works. Skip the noise. Privacy-first, open-source web analytics with real-time insights and AI-agent setup. Self-host or use our cloud."
+      content="Stop checking your analytics. Start acting on them. Private, open-source web analytics that ranks what changed across your sites, for you and your coding agent."
     />
     <meta property="og:image" content={`${page.url.origin}/og-image.jpg`} />
     <meta property="og:image:width" content="1200" />

@@ -107,6 +107,8 @@
       if (trackPage) {
         const tracker = document.createElement('script');
         tracker.async = true;
+        // Only elements named with data-slimlytics-cta are measured; see docs/POSITIONING.md.
+        tracker.dataset.autoEvents = 'cta';
         tracker.src = '/5186630f9a8b.js';
         document.head.appendChild(tracker);
       }

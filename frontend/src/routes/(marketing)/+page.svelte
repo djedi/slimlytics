@@ -1,12 +1,10 @@
 <script lang="ts">
-  import { PUBLIC_DEMO_MODE } from '$app/env/public';
   import {
     Activity,
     ArrowRight,
+    Bot,
     Check,
     CircleDot,
-    Eye,
-    FileText,
     Globe2,
     Goal,
     Play,
@@ -14,30 +12,23 @@
     Server,
     Shield,
     ShieldCheck,
-    TrendingUp,
-    Users
+    TrendingUp
   } from '@lucide/svelte';
   import PricingCards from '#lib/components/marketing/PricingCards.svelte';
-  import { howItWorks, privacyHighlights, productFeatures } from '#lib/marketing/features.ts';
-  import { sparklinePoints } from '#lib/ui.ts';
+  import { evidenceText, kindLabels } from '#lib/attention.ts';
+  import { demoAttention } from '#lib/marketing/demo-portfolio.ts';
+  import { howItWorks, positioningPillars, privacyHighlights, productFeatures } from '#lib/marketing/features.ts';
 
-  const demo = PUBLIC_DEMO_MODE === 'true';
-  const trend = [42, 48, 45, 61, 58, 72, 68, 80, 76, 88, 84, 95];
-  const previous = [38, 40, 44, 47, 46, 52, 55, 57, 60, 62, 61, 66];
+  const findings = demoAttention(7, 'priority').findings;
+  const pillarIcons = [TrendingUp, ShieldCheck, Bot];
   const featureIcons = [ShieldCheck, Radio, TrendingUp, Goal, Globe2, Server];
-  const topPages = [
-    { path: '/', views: '2,184', width: 1 },
-    { path: '/pricing', views: '1,206', width: 0.56 },
-    { path: '/docs/mcp', views: '864', width: 0.4 },
-    { path: '/blog/launch', views: '512', width: 0.24 }
-  ];
 </script>
 
 <svelte:head>
-  <title>Slimlytics · Private web analytics</title>
+  <title>Slimlytics · Stop checking your analytics. Start acting on them.</title>
   <meta
     name="description"
-    content="Privacy-first, cookieless web analytics with real-time Spy, multi-site reports, MCP agent setup, and self-hosting. Know what works — skip the noise."
+    content="Private, cookieless web analytics that ranks what needs attention across your sites, says what to do next and gives your coding agent the same findings. Try the demo."
   />
 </svelte:head>
 
@@ -45,65 +36,39 @@
   <div class="mkt-hero-band">
     <section class="mkt-hero">
       <div class="mkt-hero-copy">
-        <h1>Private, real-time web analytics</h1>
+        <h1>Stop checking your analytics. <em>Start acting on them.</em></h1>
         <p class="mkt-lead">
-          See which pages people visit, where they came from, and which visits lead to goals like
-          signups. Follow activity as it happens, without tracking cookies.
+          Slimlytics watches all your sites without tracking cookies, ranks what changed and tells
+          you what to do next. Your coding agent can read the same findings.
         </p>
         <div class="mkt-hero-actions">
-          <a class="primary" href="/register">Start free in the cloud <ArrowRight class="mkt-arrow" size={17} aria-hidden="true" /></a>
-          <a class="secondary" href="/docs#self-hosting">Self-hosting guide</a>
-          {#if demo}
-            <a class="secondary" href="/login">Explore demo</a>
-          {/if}
+          <a class="primary" href="/register" data-slimlytics-cta="home_hero_start">Start free in the cloud <ArrowRight class="mkt-arrow" size={17} aria-hidden="true" /></a>
+          <a class="secondary" href="/demo" data-slimlytics-cta="home_hero_demo">Try the demo</a>
         </div>
-        <p class="mkt-hero-note">No card required. Self-hosting is free.</p>
+        <p class="mkt-hero-note">
+          No card required. Self-hosting is free: read the <a href="/docs#self-hosting">self-hosting guide</a>.
+        </p>
         <a class="mkt-tour-link" href="#tour">See the 30-second tour <ArrowRight size={16} aria-hidden="true" /></a>
       </div>
 
-      <aside class="mkt-hero-preview mkt-mascot-preview" aria-label="Sample dashboard">
+      <aside class="mkt-hero-preview mkt-mascot-preview" aria-label="Sample findings">
         <div class="mkt-hero-mascot" aria-hidden="true">
           <img src="/images/mascot/meerkat-wave.webp" width="160" height="240" alt="" fetchpriority="high" />
         </div>
         <div class="mkt-preview-card">
           <div class="mkt-preview-top">
-            <strong>Sample dashboard</strong>
-            <span>Last 28 days</span>
+            <strong>Needs attention</strong>
+            <span>Sample data · last 7 full days</span>
           </div>
-          <div class="mkt-preview-metrics">
-            <div><small>Visitors</small><strong>3,421</strong><span>+12.8%</span></div>
-            <div><small>Page views</small><strong>8,754</strong><span>+9.4%</span></div>
-            <div><small>Bounce</small><strong>38%</strong><span>−3.1 pts</span></div>
-          </div>
-          <svg class="mkt-preview-chart" viewBox="0 0 300 70" preserveAspectRatio="none" role="img" aria-label="Sample traffic trend rising over 28 days">
-            <defs>
-              <linearGradient id="mkt-fade" x1="0" y1="0" x2="0" y2="1">
-                <stop offset="0" stop-color="#34d399" stop-opacity=".35" />
-                <stop offset="1" stop-color="#34d399" stop-opacity="0" />
-              </linearGradient>
-            </defs>
-            <polygon points={`0,70 ${sparklinePoints(trend, 300, 64)} 300,70`} fill="url(#mkt-fade)" />
-            <polyline class="line-2" points={sparklinePoints(previous, 300, 64)} />
-            <polyline class="line" points={sparklinePoints(trend, 300, 64)} />
-          </svg>
-          <div class="mkt-preview-split">
-            <div>
-              <p class="mkt-preview-label">Top pages</p>
-              <ul class="mkt-bars">
-                {#each topPages as page}
-                  <li style={`--w:${page.width}`}><span>{page.path}</span><b>{page.views}</b></li>
-                {/each}
-              </ul>
-            </div>
-            <div>
-              <p class="mkt-preview-label">Example activity</p>
-              <ul class="mkt-preview-feed">
-                <li><Eye size={16} aria-hidden="true" /><span><strong>/pricing</strong><small>Berlin · pageview</small></span></li>
-                <li><FileText size={16} aria-hidden="true" /><span><strong>/docs</strong><small>Austin · pageview</small></span></li>
-                <li><Users size={16} aria-hidden="true" /><span><strong>signup</strong><small>Tokyo · goal</small></span></li>
-              </ul>
-            </div>
-          </div>
+          <ol class="mkt-preview-findings">
+            {#each findings as finding (finding.kind)}
+              <li class={finding.severity}>
+                <small>{kindLabels[finding.kind]} · {finding.siteName}</small>
+                <strong>{finding.title}</strong>
+                <span>{evidenceText(finding)}</span>
+              </li>
+            {/each}
+          </ol>
           <p class="mkt-preview-privacy"><ShieldCheck size={16} aria-hidden="true" /> 0 tracking cookies</p>
         </div>
       </aside>
@@ -117,6 +82,26 @@
       <li><a href="/docs/mcp"><strong>Coding agents</strong><span>can install and verify tracking</span></a></li>
       <li><strong>$0</strong><span>to run it yourself</span></li>
     </ul>
+  </section>
+
+  <section class="mkt-section" aria-labelledby="decisions-title">
+    <div class="mkt-section-head">
+      <h2 id="decisions-title">From numbers to decisions</h2>
+      <p>Open one list instead of a dashboard for every site.</p>
+    </div>
+    <div class="why-grid">
+      {#each positioningPillars as pillar, index}
+        {@const Icon = pillarIcons[index] ?? Activity}
+        <article class="feature-card">
+          <span class="feature-icon"><Icon size={22} aria-hidden="true" /></span>
+          <h3>{pillar.title}</h3>
+          <p>{pillar.body}</p>
+          <a class="mkt-feature-link" href={pillar.href}
+            >{pillar.linkLabel} <ArrowRight class="mkt-arrow" size={15} aria-hidden="true" /></a
+          >
+        </article>
+      {/each}
+    </div>
   </section>
 
   <section id="tour" class="mkt-section mkt-video-section" aria-labelledby="tour-title">
@@ -202,7 +187,7 @@
           <li><Check size={18} aria-hidden="true" />Returns Caddy, Nginx, or Apache proxy routes plus the script tag</li>
           <li><Check size={18} aria-hidden="true" />Query reports and marketing briefs straight from the terminal</li>
         </ul>
-        <a class="primary" href="/docs/mcp">Read the agent guide <ArrowRight class="mkt-arrow" size={17} aria-hidden="true" /></a>
+        <a class="primary" href="/docs/mcp" data-slimlytics-cta="home_agent_guide">Read the agent guide <ArrowRight class="mkt-arrow" size={17} aria-hidden="true" /></a>
       </div>
       <div class="mkt-agent-demo">
         <img class="mkt-agent-mascot" src="/images/mascot/meerkat-helper.webp" width="576" height="736" alt="" loading="lazy" decoding="async" />
@@ -274,10 +259,13 @@
   <section class="mkt-section mkt-cta">
     <div class="mkt-cta-inner">
       <img class="mkt-team-mascot" src="/images/mascot/meerkat-team.webp" width="736" height="496" alt="" loading="lazy" decoding="async" />
-      <h2>Start measuring your site</h2>
-      <p>Create an account, add your site, and see private, useful analytics in minutes.</p>
+      <h2>Find out what to fix first</h2>
+      <p>
+        Create an account, add your site and install one script tag. Live activity shows up first;
+        findings follow once there is enough history to compare.
+      </p>
       <div class="mkt-hero-actions">
-        <a class="primary" href="/register">Start free in the cloud</a>
+        <a class="primary" href="/register" data-slimlytics-cta="home_footer_start">Start free in the cloud</a>
         <a class="secondary" href="/docs">Read the docs</a>
       </div>
       <ul class="mkt-cta-stats" aria-label="Product highlights">

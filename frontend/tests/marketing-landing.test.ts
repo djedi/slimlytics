@@ -21,7 +21,7 @@ describe('marketing landing page', () => {
   it('renders the hero pitch and primary signup CTA', () => {
     render(Page);
 
-    expect(screen.getByRole('heading', { level: 1, name: /private, real-time web analytics/i })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 1, name: 'Stop checking your analytics. Start acting on them.' })).toBeInTheDocument();
     expect(screen.getAllByRole('link', { name: /start free in the cloud/i })[0]).toHaveAttribute(
       'href',
       '/register'
@@ -29,10 +29,11 @@ describe('marketing landing page', () => {
     expect(screen.getAllByRole('link', { name: /self-hosting guide/i })[0]).toHaveAttribute('href', '/docs#self-hosting');
   });
 
-  it('labels the sample dashboard and activity', () => {
+  it('labels the sample findings as sample data', () => {
     render(Page);
-    const preview = screen.getByRole('complementary', { name: 'Sample dashboard' });
-    expect(preview).toHaveTextContent('Example activity');
+    const preview = screen.getByRole('complementary', { name: 'Sample findings' });
+    expect(preview).toHaveTextContent('Sample data');
+    expect(preview.querySelectorAll('li')).toHaveLength(3);
     expect(preview).not.toHaveTextContent('online now');
   });
 

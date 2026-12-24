@@ -1,8 +1,8 @@
 # Slimlytics
 
-**Private, real-time web analytics. Know what works, skip the noise.**
+**Stop checking your analytics. Start acting on them.** Private, real-time web analytics that ranks what needs attention across your sites, for you and your coding agent.
 
-[Website](https://slimlytics.com) · [Start free (hosted)](https://slimlytics.com/register) · [Pricing](https://slimlytics.com/pricing) · [Docs](https://slimlytics.com/docs) · [Agent setup](https://slimlytics.com/docs/mcp) · [Privacy model](https://slimlytics.com/privacy)
+[Website](https://slimlytics.com) · [Demo](https://slimlytics.com/demo) · [Start free (hosted)](https://slimlytics.com/register) · [Pricing](https://slimlytics.com/pricing) · [Docs](https://slimlytics.com/docs) · [Agent setup](https://slimlytics.com/docs/mcp) · [Privacy model](https://slimlytics.com/privacy)
 
 [![Watch the 30-second Slimlytics tour](https://slimlytics.com/video/slimlytics-promo-poster.jpg)](https://slimlytics.com/#tour)
 

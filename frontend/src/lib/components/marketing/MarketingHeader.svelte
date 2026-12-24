@@ -32,6 +32,7 @@
 
     <nav id="mkt-nav" class="mkt-nav" data-mkt-nav aria-label="Marketing">
       <a href="/#features">Features</a>
+      <a href="/demo">Demo</a>
       <a href="/docs/mcp">Agents</a>
       <a href="/pricing">Pricing</a>
       <a href="/privacy">Privacy</a>

@@ -164,6 +164,7 @@
   import ExcludedPathsSettingsCard from '#lib/components/ExcludedPathsSettings.svelte';
   import HeatmapSettingsCard from '#lib/components/HeatmapSettings.svelte';
   import ShareLinksSettingsCard from '#lib/components/ShareLinksSettings.svelte';
+  import { trackActivation } from '#lib/activation.ts';
   import MilestoneReport from '#lib/components/MilestoneReport.svelte';
   import SpyView, { type StreamState } from '#lib/components/spy/SpyView.svelte';
   import VisitorDrawer from '#lib/components/spy/VisitorDrawer.svelte';
@@ -1736,6 +1737,7 @@
   async function addSite() {
     if (!siteName.trim() || !siteDomain.trim()) return;
     siteError = '';
+    const first = sites.length === 0;
     try {
       const raw = siteDomain.trim().replace(/\/$/, '');
       const origin = /^https?:\/\//i.test(raw) ? new URL(raw).origin : `https://${raw}`;
@@ -1745,6 +1747,7 @@
         domain,
         allowedOrigins: [origin]
       });
+      if (first) trackActivation('first_site_added');
       const overview = await api.overview(created.id, range);
       invalidateSnapshot();
       // A background refresh may already have listed it.
