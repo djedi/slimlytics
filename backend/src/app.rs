@@ -2463,7 +2463,7 @@ async fn collect(
         if class == "human"
             && input.privacy_control.is_none()
             && !headers.contains_key("sec-gpc")
-            && !headers.contains_key("dnt")
+            && headers.get_all("dnt").iter().all(|value| value == "0")
             && parsed.query().is_none()
             && parsed.fragment().is_none()
         {

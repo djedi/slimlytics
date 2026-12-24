@@ -262,6 +262,14 @@ describe('heatmap collection', () => {
 });
 
 describe('heatmap opt-out', () => {
+  it('honours DNT for heatmaps even when other analytics ignore it', () => {
+    Object.defineProperty(navigator, 'doNotTrack', { value: '1', configurable: true });
+    start({ respectDnt: false });
+    click(el('<p>x</p>'));
+    hide();
+    expect(heat()).toHaveLength(0);
+  });
+
   it('honours GPC, DNT, automation and ignored documents', () => {
     const block: Array<() => void> = [
       () => Object.defineProperty(navigator, 'globalPrivacyControl', { value: true, configurable: true }),

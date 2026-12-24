@@ -101,7 +101,8 @@ Counts are page views, not people: one person who reloads a page can be counted 
 
 ## Opting out
 
-**Visitors.** Nothing is recorded with Do Not Track (unless the site sets `respectDnt: false`),
+**Visitors.** Heatmaps always honor Do Not Track, even when other analytics use `respectDnt: false`.
+Nothing is recorded with Do Not Track,
 Global Privacy Control, `#slimlytics-ignore`, or without consent. Opting out also discards what the
 current page view had recorded but not sent. After consent is revoked, recording resumes only on the
 next page. Because stored counts are not linked to anyone, past contributions cannot be found or removed
@@ -110,7 +111,7 @@ individually.
 **Site owners.** Remove a page from the list, or choose **Turn off and delete data**. Collection
 stops immediately, whatever the tracker still sends, and the counters are deleted.
 Remove the tracker attribute too to stop browser requests. The collector also drops requests
-carrying a GPC or DNT header.
+carrying GPC or `DNT: 1`. Only an absent DNT header or `DNT: 0` passes the DNT check.
 
 ![Heatmap settings on a synthetic site](heatmap-settings.png)
 API: `PUT /api/sites/{siteId}/heatmap-pages` with `{"paths": []}` (owners and admins; `sites:write`).

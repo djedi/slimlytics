@@ -777,7 +777,8 @@ export function createTracker(options: TrackerOptions, handoff?: { previous?: Tr
     const heatmapAllowed = () => {
       applyIgnoreToggle();
       discardIfIgnored();
-      return enabled() && !signals().gpc && !automated() && !documentIgnored();
+      const privacy = signals();
+      return enabled() && !privacy.dnt && !privacy.gpc && !automated() && !documentIgnored();
     };
     heatmap = startHeatmap(options.heatmap, {
       key: endpoint,

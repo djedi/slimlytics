@@ -357,14 +357,17 @@ async fn ineligible_samples_are_dropped_and_malformed_ones_refused() {
     let f = Fixture::new().await;
     f.enable(&f.owner, json!(["/", "/pricing"])).await;
     let good = f.sample("/pricing", "25", 3);
-    for signal in ["sec-gpc", "dnt"] {
-        let request = Request::post(format!("/api/collect/{}", f.write_key))
+    let signaled = |signal: &'static str, value: &'static str| {
+        Request::post(format!("/api/collect/{}", f.write_key))
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ORIGIN, format!("https://{}", f.domain))
             .header(header::USER_AGENT, DESKTOP)
-            .header(signal, "1")
+            .header(signal, value)
             .body(Body::from(good.to_string()))
-            .unwrap();
+            .unwrap()
+    };
+    for signal in ["sec-gpc", "dnt"] {
+        let request = signaled(signal, "1");
         assert_eq!(send(&f.router, request).await.0, StatusCode::ACCEPTED);
         assert_eq!(f.stored().await, 0);
     }
@@ -406,13 +409,23 @@ async fn ineligible_samples_are_dropped_and_malformed_ones_refused() {
         .execute(&f.pool)
         .await
         .unwrap();
-    assert_eq!(f.collect(DESKTOP, good).await, StatusCode::ACCEPTED);
+    assert_eq!(f.collect(DESKTOP, good.clone()).await, StatusCode::ACCEPTED);
     assert_eq!(f.stored().await, 0);
     let www = format!("https://www.{}/", f.domain);
     let mut home = f.sample("/", "25", 3);
     home["url"] = json!(www);
     assert_eq!(f.collect(DESKTOP, home).await, StatusCode::ACCEPTED);
     assert_eq!(f.stored().await, 2, "www is the same public site");
+    sqlx::query("UPDATE sites SET excluded_paths='{}' WHERE id=$1")
+        .bind(f.site)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        send(&f.router, signaled("dnt", "0")).await.0,
+        StatusCode::ACCEPTED
+    );
+    assert_eq!(f.stored().await, 4, "DNT: 0 is not an opt-out");
 }
 
 #[tokio::test]
