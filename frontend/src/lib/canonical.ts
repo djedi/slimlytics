@@ -5,6 +5,7 @@ export const canonicalPaths = [
   '/privacy',
   '/terms',
   '/about',
+  '/demo',
   '/tools/tracker-check',
   '/tools/utm-builder',
   '/tools/privacy-analytics-comparison',

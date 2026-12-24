@@ -3,6 +3,7 @@
   import { goto } from '$app/navigation';
   import { PUBLIC_API_BASE_URL, PUBLIC_DEMO_MODE } from '$app/env/public';
   import { CircleDot, Eye, EyeOff, KeyRound, ShieldCheck, TrendingUp, Zap } from '@lucide/svelte';
+  import { trackActivation } from '#lib/activation.ts';
   import { ApiClient, browserSession } from '#lib/api.ts';
   import { getPasskey, passkeyErrorMessage, passkeysSupported } from '#lib/webauthn.ts';
 
@@ -70,6 +71,7 @@
           ? await api.login(email, password)
           : await api.register(email, password, name);
       if (!(response.accessToken ?? response.token)) throw new Error('The server did not return an access token.');
+      if (mode === 'register') trackActivation('signup');
       await continueAfterAuth();
     } catch (reason) {
       authError = reason instanceof Error ? reason.message : 'Could not sign in.';

@@ -68,7 +68,7 @@ describe('share helpers', () => {
     const script = html.split('<!-- Slimlytics first-party tracker (dogfood) -->')[1].split('</script>')[0];
     for (const path of ['/share/test', '/embed/test', '/%73hare/test', '/app']) {
       const appendChild = vi.fn();
-      Function('location', 'document', script.split('<script>')[1])({ pathname: path }, { createElement: () => ({}), head: { appendChild } });
+      Function('location', 'document', script.split('<script>')[1])({ pathname: path }, { createElement: () => ({ dataset: {} }), head: { appendChild } });
       expect(appendChild).toHaveBeenCalledTimes(path === '/app' ? 1 : 0);
     }
   });

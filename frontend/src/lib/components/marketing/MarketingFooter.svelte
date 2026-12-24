@@ -11,6 +11,7 @@
     <nav aria-label="Footer product">
       <strong>Product</strong>
       <a href="/#features">Features</a>
+      <a href="/demo">Demo</a>
       <a href="/pricing">Pricing</a>
       <a href="/privacy">Privacy</a>
       <a href="/terms">Terms</a>

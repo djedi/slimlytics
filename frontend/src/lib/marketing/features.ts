@@ -1,3 +1,28 @@
+/** The homepage's three promises. `evidence` lists the docs that describe the shipped behavior. */
+export const positioningPillars = [
+  {
+    title: 'Decide across every site',
+    body: 'Needs attention checks your sites for tracking outages, traffic swings, declining organic pages and conversion drops. Each finding has its evidence and a next step.',
+    href: '/demo',
+    linkLabel: 'See how findings are ranked',
+    evidence: ['docs/ATTENTION.md', 'docs/PORTFOLIO.md']
+  },
+  {
+    title: 'Keep visitors private',
+    body: 'Findings come from aggregate counts, not people. There are no tracking cookies, captured form values or cross-site profiles, and Do Not Track is respected.',
+    href: '/privacy',
+    linkLabel: 'See what is collected',
+    evidence: ['docs/PRIVACY.md', 'docs/ATTENTION.md']
+  },
+  {
+    title: 'Hand the work to your agent',
+    body: 'Claude Code, Codex and Hermes connect through your browser and read the same findings with read-only tools. Ask for a fix or an issue draft, then review it.',
+    href: '/docs/mcp#recipes-title',
+    linkLabel: 'Browse agent recipes',
+    evidence: ['docs/MCP.md', 'docs/PORTFOLIO_INTELLIGENCE.md']
+  }
+] as const;
+
 export const productFeatures = [
   {
     title: 'Cookieless by default',

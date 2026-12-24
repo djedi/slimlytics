@@ -1,4 +1,5 @@
 <script lang="ts">
+  import type { Snippet } from 'svelte';
   import {
     attentionHref,
     attentionState,
@@ -7,6 +8,7 @@
     partialReasons,
     scopeAttention,
     type AttentionDays,
+    type AttentionFinding,
     type AttentionReport,
     type AttentionSort
   } from '#lib/attention.ts';
@@ -15,8 +17,11 @@
   let {
     load,
     membershipKey,
-    siteIds = null
+    siteIds = null,
+    action
   }: {
+    /** Replaces each finding's dashboard link, for example in the public demo. */
+    action?: Snippet<[AttentionFinding]>;
     /** Fetches the report; errors are shown in place with a retry. */
     load: (days: AttentionDays, sort: AttentionSort) => Promise<AttentionReport>;
     /** Sites in the current portfolio view, or null for every site. */
@@ -102,7 +107,11 @@
             <strong>{finding.title}</strong>
             <p class="evidence">{evidenceText(finding)}</p>
             <p class="recommendation">{finding.recommendation}</p>
-            <a href={attentionHref(finding)}>Open {finding.link.view}{finding.link.filter ? ` for ${finding.link.filter.value}` : ''}</a>
+            {#if action}
+              {@render action(finding)}
+            {:else}
+              <a href={attentionHref(finding)}>Open {finding.link.view}{finding.link.filter ? ` for ${finding.link.filter.value}` : ''}</a>
+            {/if}
           </li>
         {/each}
       </ol>
