@@ -209,6 +209,8 @@ async fn openapi_document_covers_every_public_backend_route() {
         ("/api/account/integrations/porkbun", "delete"),
         ("/api/sites/{siteId}/web-vitals", "get"),
         ("/api/sites/{siteId}/retention-cohorts", "get"),
+        ("/api/sites/{siteId}/heatmaps", "get"),
+        ("/api/sites/{siteId}/heatmap-pages", "put"),
         ("/api/sites/{siteId}/alerts", "get"),
         ("/api/sites/{siteId}/alerts/{kind}", "put"),
         ("/api/account/notifications", "get"),

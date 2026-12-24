@@ -113,7 +113,7 @@ export const pricingFaqs = [
   {
     question: 'How does Slimlytics compare to Clicky?',
     answer:
-      'Clicky is mature and has extras Slimlytics does not offer yet, such as heatmaps and uptime monitoring. Slimlytics is open source and self-hostable, built in Rust, includes an MCP server so AI agents can install and query it, and costs less at every tier with no features held back.'
+      'Clicky is mature and has extras Slimlytics does not offer yet, such as uptime monitoring. Slimlytics is open source and self-hostable, built in Rust, includes an MCP server so AI agents can install and query it, and costs less at every tier with no features held back.'
   },
   {
     question: 'What happens if I go over my daily page views?',

@@ -257,6 +257,7 @@ See `SECURITY.md` for reporting and deployment guidance.
 - `docs/openapi.json`
 - `docs/PRIVACY.md`
 - `docs/RETENTION_COHORTS.md`
+- `docs/HEATMAPS.md`
 - `docs/PERFORMANCE.md`
 - `docs/FIRST_PARTY_PROXY.md`
 - `docs/SERVER_INGESTION.md`
@@ -269,7 +270,7 @@ See `SECURITY.md` for reporting and deployment guidance.
 
 ## Project status
 
-The current release includes collection diagnostics, marketing insights, sequential funnels, privacy-preserving same-day return cohorts, Search Console sync, and scoped REST/MCP access for agents. Heatmaps, uptime monitoring, scheduled notification delivery, white-labeling, and a plugin marketplace remain later features.
+The current release includes collection diagnostics, marketing insights, sequential funnels, privacy-preserving same-day return cohorts, opt-in aggregate heatmaps, Search Console sync, and scoped REST/MCP access for agents. Uptime monitoring, scheduled notification delivery, white-labeling, and a plugin marketplace remain later features.
 
 ## Contributing
 

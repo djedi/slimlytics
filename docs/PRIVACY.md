@@ -8,6 +8,7 @@ Slimlytics is cookieless by default and designed to answer site-analytics questi
 - No device fingerprinting
 - No form-field capture
 - No session replay
+- [Heatmaps](HEATMAPS.md) are off by default and only for public pages a site lists: sampled, coarse click and scroll counts per day, without page content or visitor identifiers, never collected with Global Privacy Control, hidden below minimum counts and deleted after at most 90 days
 - Visitor identifiers are site-scoped and derived from privacy-reduced inputs with a rotating server secret
 - Visitor identifiers are replaced at every UTC midnight and never linked, so [return cohorts](RETENTION_COHORTS.md) cover a single day, leave out visitors with Global Privacy Control, and report retention across days as unavailable
 - Sensitive query parameters are removed before URLs are stored

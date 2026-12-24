@@ -13,8 +13,8 @@ use slimlytics_backend::{
     briefs::process_due_reports,
     enrichment::{AsnDb, GeoIp},
     maintenance::{
-        classify_rapid_visitors, prune_auth_state, prune_expired_events, prune_oauth_state,
-        prune_stream_events, refresh_daily_rollups_with_cutoff,
+        classify_rapid_visitors, prune_auth_state, prune_expired_events, prune_heatmaps,
+        prune_oauth_state, prune_stream_events, refresh_daily_rollups_with_cutoff,
     },
 };
 use sqlx::postgres::PgPoolOptions;
@@ -109,6 +109,11 @@ async fn main() -> Result<()> {
             }
             if total > 0 {
                 tracing::info!(removed = total, "expired events pruned");
+            }
+            match prune_heatmaps(&maintenance_pool).await {
+                Ok(0) => {}
+                Ok(removed) => tracing::info!(removed, "expired heatmap counters pruned"),
+                Err(error) => tracing::error!(%error, "heatmap retention pruning failed"),
             }
             match prune_oauth_state(&maintenance_pool).await {
                 Ok(0) => {}

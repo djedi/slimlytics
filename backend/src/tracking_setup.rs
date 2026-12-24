@@ -228,6 +228,7 @@ mod tests {
             icon_updated_at: None,
             internal_domains: Vec::new(),
             excluded_paths: Vec::new(),
+            heatmap_paths: Vec::new(),
             created_at: Utc::now(),
         }
     }

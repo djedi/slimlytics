@@ -34,6 +34,7 @@ pub fn required_scope(method: &str, path: &str) -> &'static str {
         "/sites/summary",
         "/overview",
         "/web-vitals",
+        "/heatmaps",
         "/retention-cohorts",
         "/reports/",
         "/visitors",

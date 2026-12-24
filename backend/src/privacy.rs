@@ -111,6 +111,11 @@ fn safe_path(path: &str) -> &str {
     }
 }
 
+/// True when the path has only short, plain segments and none that names a credential flow.
+pub(crate) fn is_safe_path(path: &str) -> bool {
+    safe_path(path) == path
+}
+
 fn clean_field(field: Field, value: &serde_json::Value) -> Option<serde_json::Value> {
     use serde_json::Value;
     let text = value.as_str();

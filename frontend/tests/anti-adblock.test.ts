@@ -50,6 +50,7 @@ describe('automatic event opt-ins', () => {
     const source = trackerBootstrapSource('/* tracker */', site.writeKey, config.beaconPath);
     expect(source).toContain('autoEventOptionsFromScript(document.currentScript)');
     expect(source).toContain('webVitalsOptionsFromScript(document.currentScript)');
+    expect(source).toContain('heatmapOptionsFromScript(document.currentScript)');
     expect(source).toContain('dataset.consent');
   });
 });

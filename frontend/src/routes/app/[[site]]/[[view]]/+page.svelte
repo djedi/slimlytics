@@ -66,6 +66,8 @@
     type WebVitalsFilter,
     type WebVitalsReport,
     type RetentionCohortsReport,
+    type HeatmapFilter,
+    type HeatmapReport,
     type ReportSubscription,
     type BingDimension,
     type BingRow,
@@ -148,6 +150,7 @@
   import StripeRevenue from '#lib/components/insights/StripeRevenue.svelte';
   import WebVitals from '#lib/components/insights/WebVitals.svelte';
   import RetentionCohorts from '#lib/components/insights/RetentionCohorts.svelte';
+  import Heatmap from '#lib/components/insights/Heatmap.svelte';
   import SearchConsoleView from '#lib/components/SearchConsoleView.svelte';
   import BingWebmasterView from '#lib/components/BingWebmasterView.svelte';
   import SeoOpportunities from '#lib/components/SeoOpportunities.svelte';
@@ -159,6 +162,7 @@
   import SiteIconSettingsCard from '#lib/components/SiteIconSettings.svelte';
   import InternalDomainsSettingsCard from '#lib/components/InternalDomainsSettings.svelte';
   import ExcludedPathsSettingsCard from '#lib/components/ExcludedPathsSettings.svelte';
+  import HeatmapSettingsCard from '#lib/components/HeatmapSettings.svelte';
   import ShareLinksSettingsCard from '#lib/components/ShareLinksSettings.svelte';
   import MilestoneReport from '#lib/components/MilestoneReport.svelte';
   import SpyView, { type StreamState } from '#lib/components/spy/SpyView.svelte';
@@ -285,6 +289,27 @@
       webVitalsFailed = false;
     } catch {
       if (request === webVitalsRequest && site?.id === id) webVitalsFailed = true;
+    }
+  }
+  let heatmap = $state<HeatmapReport | null>(null);
+  let heatmapFailed = $state(false);
+  /** Page and screen width of the heatmap panel, kept per site while browsing. */
+  let heatmapFilter: { site: string; value: HeatmapFilter } | null = null;
+  let heatmapRequest = 0;
+  const heatmapFilterFor = (id: string): HeatmapFilter => (heatmapFilter?.site === id ? heatmapFilter.value : {});
+  async function filterHeatmap(value: HeatmapFilter) {
+    if (!site) return;
+    const id = site.id;
+    heatmapFilter = { site: id, value };
+    const span = dates(range.period, site.timezone);
+    const request = ++heatmapRequest;
+    try {
+      const next = await api.heatmap(id, customPeriod(span.from, span.to), value);
+      if (request !== heatmapRequest || site?.id !== id) return;
+      heatmap = next;
+      heatmapFailed = false;
+    } catch {
+      if (request === heatmapRequest && site?.id === id) heatmapFailed = true;
     }
   }
   let collectionHealth = $state<CollectionHealth | null>(null);
@@ -991,7 +1016,8 @@
       const id = site.id;
       const reconcileRevenue = revenueSettings.beginRead(id);
       const vitalsRequest = ++webVitalsRequest;
-      const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult, aiResult, revenueResult, vitalsResult, retentionResult] =
+      const mapRequest = ++heatmapRequest;
+      const [journeysResult, attributionResult, anomaliesResult, funnelsResult, reportsResult, aiResult, revenueResult, vitalsResult, retentionResult, heatmapResult] =
         await Promise.allSettled([
           api.journeys(id, period),
           api.attribution(id, period),
@@ -1008,9 +1034,15 @@
           demo ? Promise.resolve(null) : api.aiVisibility(id, period),
           demo ? Promise.resolve(null) : api.revenueAttribution(id, period),
           demo ? Promise.resolve(null) : api.webVitals(id, period, vitalsFilterFor(id)),
-          demo ? Promise.resolve(null) : api.retentionCohorts(id, period)
+          demo ? Promise.resolve(null) : api.retentionCohorts(id, period),
+          demo ? Promise.resolve(null) : api.heatmap(id, period, heatmapFilterFor(id))
         ]);
       if (!current()) return;
+      if (mapRequest === heatmapRequest) {
+        heatmapFailed = heatmapResult.status === 'rejected';
+        if (heatmapResult.status === 'fulfilled') heatmap = heatmapResult.value;
+        else if (revenueWindow !== viewWindowStart) heatmap = null;
+      }
       retentionFailed = retentionResult.status === 'rejected';
       if (retentionResult.status === 'fulfilled') retention = retentionResult.value;
       else if (revenueWindow !== viewWindowStart) retention = null;
@@ -1268,6 +1300,16 @@
     invalidateSnapshot();
     sites = sites.map((item) => (item.id === updated.id ? { ...item, excludedPaths: updated.excludedPaths } : item));
     if (site?.id === updated.id) site = { ...site, excludedPaths: updated.excludedPaths };
+  }
+  async function saveHeatmapPages(paths: string[]) {
+    if (!site) return;
+    const updated = await api.updateHeatmapPages(site.id, paths);
+    // The panel may show a page that is now off; its data is gone, so load it afresh.
+    heatmapFilter = null;
+    heatmap = null;
+    invalidateSnapshot();
+    sites = sites.map((item) => (item.id === updated.id ? { ...item, heatmapPaths: updated.heatmapPaths } : item));
+    if (site?.id === updated.id) site = { ...site, heatmapPaths: updated.heatmapPaths };
   }
   async function saveInternalDomains(domains: string[]) {
     if (!site) return;
@@ -2244,6 +2286,14 @@
             onFilter={(filter) => void filterWebVitals(filter)}
           />
         {/if}
+        {#if (heatmap || heatmapFailed) && site && revenueWindow === viewWindowStart}
+          <Heatmap
+            report={heatmap}
+            loadFailed={heatmapFailed}
+            onRetry={() => void loadView()}
+            onFilter={(filter) => void filterHeatmap(filter)}
+          />
+        {/if}
       {:else if
         [
           'pages',
@@ -2423,6 +2473,7 @@
           <SiteIconSettingsCard {site} {apiBase} save={saveSiteIcon} />
           {#key site.id}<InternalDomainsSettingsCard {site} save={saveInternalDomains} />{/key}
           {#key site.id}<ExcludedPathsSettingsCard {site} save={saveExcludedPaths} />{/key}
+          {#key site.id}<HeatmapSettingsCard {site} save={saveHeatmapPages} />{/key}
           {#key site.id}<ShareLinksSettingsCard siteId={site.id} canManage={site.canManageKeys !== false && !demo} {api} origin={page.url.origin} {apiBase} brands={brandsForSite(portfolio.groups, site.id)} />{/key}
           {#key site.id}
             {@const checkedSite = site.id}

@@ -218,6 +218,63 @@
         }
       }
     },
+    "/api/sites/{siteId}/heatmaps": {
+      "get": {
+        "tags": ["Reporting"],
+        "summary": "Aggregate click and scroll heatmap of one enabled page and viewport class",
+        "description": "Built from opt-in, sampled page views as daily counters; no clicks, visitors or page content are stored. Nothing is shown below `minViews` sampled views, bins below `minCount` views are withheld, and counts are rounded down to a multiple of `minCount`. Without `path`, the first enabled page is returned; without `viewport`, the class with the most views. See docs/HEATMAPS.md.",
+        "operationId": "getHeatmap",
+        "parameters": [
+          {"name": "siteId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}},
+          {"name": "from", "in": "query", "required": true, "schema": {"type": "string", "format": "date"}},
+          {"name": "to", "in": "query", "required": true, "schema": {"type": "string", "format": "date"}},
+          {"name": "path", "in": "query", "required": false, "description": "One of the site's `heatmapPaths`", "schema": {"type": "string", "pattern": "^/", "maxLength": 512}},
+          {"name": "viewport", "in": "query", "required": false, "schema": {"$ref": "#/components/schemas/HeatmapViewport"}}
+        ],
+        "responses": {
+          "200": {"description": "Thresholded bins", "content": {"application/json": {"schema": {"type": "object", "required": ["from", "to", "pages", "path", "viewport", "viewports", "columns", "rows", "minViews", "minCount", "retentionDays", "sufficient", "views", "clicks", "clicksWithheld", "scroll"], "properties": {
+            "from": {"type": "string", "format": "date"},
+            "to": {"type": "string", "format": "date"},
+            "pages": {"type": "array", "description": "Enabled pages", "items": {"type": "string"}},
+            "path": {"type": ["string", "null"], "description": "Null when no page is enabled"},
+            "viewport": {"$ref": "#/components/schemas/HeatmapViewport"},
+            "viewports": {"type": "array", "items": {"type": "object", "required": ["viewport", "views"], "properties": {"viewport": {"$ref": "#/components/schemas/HeatmapViewport"}, "views": {"type": ["integer", "null"]}}}},
+            "columns": {"type": "integer"},
+            "rows": {"type": "integer"},
+            "minViews": {"type": "integer"},
+            "minCount": {"type": "integer"},
+            "retentionDays": {"type": "integer", "description": "Older days are deleted and never reported"},
+            "sufficient": {"type": "boolean"},
+            "views": {"type": ["integer", "null"], "description": "Sampled page views; null below `minViews`"},
+            "clicks": {"type": "array", "items": {"type": "object", "required": ["row", "column", "views"], "properties": {"row": {"type": "integer"}, "column": {"type": "integer"}, "views": {"type": "integer", "description": "Sampled views with at least one click in the cell"}}}},
+            "clicksWithheld": {"type": "boolean", "description": "Some clicked cells were below `minCount`"},
+            "scroll": {"type": "array", "items": {"type": "object", "required": ["row", "views"], "properties": {"row": {"type": "integer"}, "views": {"type": ["integer", "null"], "description": "Sampled views that saw this row; null below `minCount`"}}}}
+          }}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
+    "/api/sites/{siteId}/heatmap-pages": {
+      "put": {
+        "tags": ["Sites"],
+        "summary": "Choose the public pages with aggregate heatmaps",
+        "description": "Replaces the exact page paths whose sampled click and scroll bins are kept. Pages that are no longer listed stop collecting and their heatmap data is deleted at once; an empty list turns heatmaps off. Wildcards, excluded pages and sign-in, account, checkout and other private pages are refused. Owners and admins only; at most 20 pages.",
+        "operationId": "updateHeatmapPages",
+        "parameters": [
+          {"name": "siteId", "in": "path", "required": true, "schema": {"type": "string", "format": "uuid"}}
+        ],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"type": "object", "required": ["paths"], "properties": {"paths": {"type": "array", "maxItems": 20, "items": {"type": "string", "example": "/pricing"}}}}}}},
+        "responses": {
+          "200": {"description": "Updated site", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Site"}}}},
+          "400": {"$ref": "#/components/responses/BadRequest"},
+          "401": {"$ref": "#/components/responses/Unauthorized"},
+          "403": {"description": "Credential lacks permission", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
+          "404": {"$ref": "#/components/responses/NotFound"}
+        }
+      }
+    },
     "/api/sites/{siteId}/retention-cohorts": {
       "get": {
         "tags": ["Reporting"],
@@ -8620,9 +8677,17 @@
           "iconUpdatedAt",
           "internalDomains",
           "excludedPaths",
+          "heatmapPaths",
           "createdAt"
         ],
         "properties": {
+          "heatmapPaths": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Exact public pages with aggregate heatmaps; empty means off."
+          },
           "excludedPaths": {
             "type": "array",
             "items": {
@@ -9158,6 +9223,11 @@
             }
           }
         }
+      },
+      "HeatmapViewport": {
+        "type": "string",
+        "enum": ["mobile", "tablet", "desktop", "wide"],
+        "description": "Browser window width: under 768, 768-1023, 1024-1599, and 1600 px or more"
       },
       "RetentionCell": {
         "type": "object",
