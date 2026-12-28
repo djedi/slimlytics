@@ -205,6 +205,7 @@
   .warnings { color: #7a3e00; }
   .scroll { overflow-x: auto; }
   table { border-collapse: collapse; width: 100%; font-size: 0.95rem; }
+  table td:last-child { width: auto; }
   th, td { text-align: left; vertical-align: top; padding: 0.45rem; border-bottom: 1px solid var(--line, #dde); }
   pre { background: var(--surface-2, #f3f4ff); padding: 1rem; border-radius: 10px; overflow-x: auto; white-space: pre-wrap; }
   code { font-family: ui-monospace, monospace; }
