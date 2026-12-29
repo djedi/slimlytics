@@ -1,4 +1,6 @@
 import { cleanup, fireEvent, render, screen } from '@testing-library/svelte';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { beforeEach, describe, expect, it } from 'vitest';
 import Assistant from '../src/lib/components/marketing/Ga4MigrationAssistant.svelte';
 import Page from '../src/routes/(marketing)/tools/ga4-migration/+page.svelte';
@@ -16,6 +18,11 @@ import {
 const random = () => crypto.randomUUID().replace(/-/g, '');
 
 describe('GA4 event mapping', () => {
+  it('lets the final mapping column size to its explanatory content', () => {
+    const component = readFileSync(resolve(__dirname, '../src/lib/components/marketing/Ga4MigrationAssistant.svelte'), 'utf8');
+    expect(component).toMatch(/table td:last-child\s*\{\s*width:\s*auto;\s*\}/);
+  });
+
   it('maps automatic, opt-in and custom events', () => {
     expect(mapEvent('page_view')).toMatchObject({ status: 'automatic', slimlytics: 'pageview' });
     expect(mapEvent('file_download')).toMatchObject({ status: 'opt-in', slimlytics: 'download', autoEvent: 'downloads' });
